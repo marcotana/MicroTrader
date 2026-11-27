@@ -1,0 +1,132 @@
+import { describe, expect, it } from 'vitest'
+import { atr, ema, et, rsi, sessionVwap, sma } from './indicators'
+import { checkOrder, sizeShares, type GuardInput } from './risk'
+import { backtest } from './backtest'
+import { openingRangeBreakout, reboundSwing, rsi2Dip, vwapReclaim } from './bots'
+import { DEFAULT_LIMITS, type Bar } from './types'
+import { cleanSettings } from './settings'
+
+/** 5-minute bars for one ET session starting 9:30 (14:30 UTC in winter), from closes; tight highs/lows. */
+function session(day: string, closes: number[], vols?: number[], start = '14:30'): Bar[] {
+  const t0 = Date.parse(`${day}T${start}:00Z`)
+  return closes.map((c, i) => {
+    const o = i ? closes[i - 1] : c
+    return { t: t0 + i * 300_000, o, h: Math.max(o, c) + 0.01, l: Math.min(o, c) - 0.01, c, v: vols?.[i] ?? 1000 }
+  })
+}
+
+describe('indicators', () => {
+  it('reads Eastern time, averages and RSI', () => {
+    expect(et(Date.parse('2026-12-01T14:30:00Z'))).toMatchObject({ day: '2026-12-01', min: 570, dow: 2 })
+    expect(et(Date.parse('2026-07-01T13:30:00Z')).min).toBe(570) // summer: EDT
+    expect(sma([1, 2, 3, 4], 2).slice(1)).toEqual([1.5, 2.5, 3.5])
+    expect(ema([1, 1, 1, 4], 3)[3]).toBeCloseTo(2.5)
+    expect(rsi([5, 4, 3, 2, 1], 2)[4]).toBe(0)
+    expect(rsi([1, 2, 3, 4, 5], 2)[4]).toBe(100)
+    const bars = session('2026-12-01', [10, 11, 12])
+    expect(atr(bars, 2)[1]).toBeGreaterThan(0)
+    // VWAP restarts each day.
+    const two = [...session('2026-12-01', [10, 10]), ...session('2026-12-02', [20, 20])]
+    expect(sessionVwap(two)[2]).toBeCloseTo(20, 1)
+  })
+})
+
+describe('sizing and the order guard', () => {
+  it('sizes by risk, capped by the position limit', () => {
+    expect(sizeShares(10, 9, DEFAULT_LIMITS)).toBe(150) // $150 risk / $1
+    expect(sizeShares(10, 9.9, DEFAULT_LIMITS)).toBe(200) // capped at $2,000
+    expect(sizeShares(10, 10, DEFAULT_LIMITS)).toBe(0)
+  })
+
+  const ok: GuardInput = { symbol: 'SOUN', entry: 10, stop: 9, shares: 150, style: 'intraday', createdAt: 0, now: 60_000, lastPrice: 10.02, paper: true, liveUnlocked: false, halted: false, dayPnl: 0, exposure: 0, tradesToday: 0, openSymbols: [], netLiq: 50_000, dayTrades5d: 0 }
+  it('passes a proposal inside every limit', () => {
+    expect(checkOrder(ok, DEFAULT_LIMITS)).toEqual({ ok: true, blocks: [], warnings: [] })
+  })
+  it('blocks live accounts, the kill switch, limits and stale prices', () => {
+    const b = (g: Partial<GuardInput>) => checkOrder({ ...ok, ...g }, DEFAULT_LIMITS).blocks.join(' | ')
+    expect(b({ paper: false })).toMatch(/live trading is locked/)
+    expect(checkOrder({ ...ok, paper: false, liveUnlocked: true }, DEFAULT_LIMITS).ok).toBe(true)
+    expect(b({ halted: true })).toMatch(/kill switch/)
+    expect(b({ shares: 250 })).toMatch(/over the \$2,000 limit/)
+    expect(b({ exposure: 5000 })).toMatch(/over the \$6,000 total/)
+    expect(b({ dayPnl: -300 })).toMatch(/daily stop/)
+    expect(b({ tradesToday: 6 })).toMatch(/6 trades today/)
+    expect(b({ openSymbols: ['SOUN'] })).toMatch(/already a position/)
+    expect(b({ now: 11 * 60_000 })).toMatch(/minutes old/)
+    expect(b({ lastPrice: 10.1 })).toMatch(/moved 1.00%/)
+    expect(b({ netLiq: 10_000, dayTrades5d: 3 })).toMatch(/Pattern-day-trader/)
+    expect(checkOrder({ ...ok, netLiq: 10_000, dayTrades5d: 1 }, DEFAULT_LIMITS).warnings[0]).toMatch(/Day trade 2 of 3/)
+  })
+})
+
+describe('the bots and the backtester', () => {
+  it('opening-range breakout: first close above the range on volume, stop at the range low', () => {
+    // 6 opening bars around 10, then a breakout bar at 10.40 on 3× volume.
+    const closes = [10, 10.1, 9.95, 10.05, 10.1, 10.0, 10.4, 10.5, 10.6]
+    const vols = [1000, 1000, 1000, 1000, 1000, 1000, 3000, 1000, 1000]
+    const bars = session('2026-12-01', closes, vols)
+    const p = { ...openingRangeBreakout.defaults, marketFilter: 0 }
+    expect(openingRangeBreakout.evaluate(bars, 5, p)).toBeNull() // still inside the range
+    const sig = openingRangeBreakout.evaluate(bars, 6, p)!
+    expect(sig.entry).toBe(10.4)
+    expect(sig.stop).toBeGreaterThanOrEqual(9.94)
+    expect(sig.target).toBeCloseTo(10.4 + 2 * (10.4 - sig.stop), 2)
+    expect(sig.why[0]).toMatch(/above the first 30 minutes’ high of \$10\.11/)
+    expect(openingRangeBreakout.evaluate(bars, 7, p)).toBeNull() // not the first break
+    // The market filter blocks it when QQQ is below its VWAP.
+    expect(openingRangeBreakout.evaluate(bars, 6, { ...p, marketFilter: 1 }, { marketOk: false })).toBeNull()
+  })
+
+  it('VWAP reclaim needs a flush first', () => {
+    const closes = [10, 9.9, 9.6, 9.2, 9.0, 9.1, 9.3, 9.5, 9.6, 9.7, 9.8, 9.9, 10.2]
+    const bars = [...session('2026-11-30', Array(30).fill(10)), ...session('2026-12-01', closes)]
+    const p = { ...vwapReclaim.defaults, marketFilter: 0, dipAtr: 0.5, startMin: 15 }
+    const hits = bars.map((_, i) => vwapReclaim.evaluate(bars, i, p)).filter(Boolean)
+    expect(hits.length).toBe(1)
+    expect(hits[0]!.why[0]).toMatch(/below VWAP earlier today/)
+  })
+
+  it('RSI-2 buys after a run of down closes and sells above the 5-day average', () => {
+    const t0 = Date.parse('2026-01-05T14:30:00Z')
+    const closes = [...Array.from({ length: 30 }, (_, i) => 20 + (i % 2 ? 0.5 : -0.5)), 19, 18, 17, 16, 17, 18, 19, 20, 20, 20]
+    const bars: Bar[] = closes.map((c, i) => ({ t: t0 + i * 864e5, o: c, h: c + 0.3, l: c - 0.3, c, v: 1e6 }))
+    const p = rsi2Dip.defaults
+    expect(rsi2Dip.evaluate(bars, 33, p)).not.toBeNull()
+    const r = backtest(rsi2Dip, bars, p, DEFAULT_LIMITS)
+    expect(r.trades.length).toBeGreaterThanOrEqual(1)
+    const t = r.trades[0]
+    expect(t.reason).toMatch(/Closed above the 5-day average|Target/)
+    expect(t.pnl).toBeGreaterThan(0)
+  })
+
+  it('reads the stop before the target in the same bar, and closes intraday trades at the day’s end', () => {
+    const bars = session('2026-12-01', [10, 10, 10, 10, 10, 10, 10.4, 10.4, 10.4])
+    bars[7] = { ...bars[7], h: 20, l: 1 } // both hit in one bar
+    const bot = { ...openingRangeBreakout, evaluate: (_b: Bar[], i: number) => (i === 6 ? { entry: 10.4, stop: 10, target: 11, why: ['test'] } : null) }
+    const [t] = backtest(bot, bars, {}, DEFAULT_LIMITS).trades
+    expect(t.reason).toBe('Stop')
+    expect(t.pnl).toBeLessThan(0)
+    const calm = session('2026-12-01', [10, 10, 10, 10, 10, 10, 10.4, 10.45, 10.5])
+    const [u] = backtest(bot, calm, {}, DEFAULT_LIMITS).trades
+    expect(u.reason).toMatch(/end of the data|3:55/)
+  })
+
+  it('rebound swing waits for a deep decline and a turn on volume', () => {
+    const t0 = Date.parse('2026-06-01T13:30:00Z')
+    const closes = [...Array.from({ length: 40 }, () => 30), ...Array.from({ length: 22 }, (_, i) => 30 - i), 9.5, 16]
+    const bars: Bar[] = closes.map((c, i) => ({ t: t0 + i * 864e5, o: c, h: c + 0.2, l: c - 0.2, c, v: i === closes.length - 1 ? 5e6 : 1e6 }))
+    const sig = reboundSwing.evaluate(bars, bars.length - 1, reboundSwing.defaults)!
+    expect(sig).not.toBeNull()
+    expect(sig.why[0]).toMatch(/Fell \d+% from its 60-day high/)
+    expect(reboundSwing.evaluate(bars, bars.length - 2, reboundSwing.defaults)).toBeNull()
+  })
+
+  it('keeps settings in range', () => {
+    const s = cleanSettings({ limits: { maxPosition: -5, riskPerTrade: 150 }, watchlist: ['soun', 'bad symbol!', 'RXRX'], port: 1234, liveUnlocked: 'yes' })
+    expect(s.limits.maxPosition).toBe(50)
+    expect(s.watchlist).toEqual(['SOUN', 'RXRX'])
+    expect(s.port).toBe(7497)
+    expect(s.liveUnlocked).toBe(false)
+    expect(s.bots.orb.params.orMinutes).toBe(30)
+  })
+})

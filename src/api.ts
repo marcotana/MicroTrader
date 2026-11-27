@@ -1,0 +1,86 @@
+import { reactive } from 'vue'
+import type { BtStats, BtTrade } from './core/backtest'
+import type { Settings } from './core/settings'
+
+export interface Proposal {
+  id: string
+  createdAt: number
+  symbol: string
+  bot: string
+  style: 'intraday' | 'swing'
+  entry: number
+  stop: number
+  target: number
+  shares: number
+  why: string[]
+  source: string
+  status: string
+  note: string | null
+}
+export interface Trade {
+  id: string
+  symbol: string
+  bot: string
+  style: string
+  shares: number
+  limit: number
+  stop: number
+  target: number
+  openedAt: number
+  status: string
+  exitNote: string | null
+}
+export interface IbView {
+  status: 'off' | 'connecting' | 'connected'
+  port: number
+  account: string | null
+  paper: boolean
+  netLiq: number | null
+  cash: number | null
+  dayPnl: number | null
+  unrealized: number | null
+  positions: { symbol: string; shares: number; avgCost: number; marketPrice: number | null; marketValue: number | null; unrealized: number | null }[]
+  orders: { orderId: number; parentId: number; symbol: string; action: string; type: string; qty: number; limit: number | null; stop: number | null; status: string; filled: number }[]
+  error: string | null
+}
+export interface AppState {
+  settings: Settings
+  ib: IbView
+  clock: { open: boolean; label: string; day: string }
+  scanner: { lastScan: number; scanning: boolean; lastError: string | null; sources: Record<string, string> }
+  proposals: Proposal[]
+  trades: Trade[]
+  log: { at: number; level: string; msg: string }[]
+}
+export interface BacktestResult {
+  bot: string
+  params: Record<string, number>
+  rows: { symbol: string; source: string; stats: BtStats; trades: BtTrade[]; error?: string }[]
+  overall: BtStats
+  costs: { slipPct: number; commissionPerShare: number; minCommission: number }
+}
+
+export async function call<T = AppState>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(`/api${path}`, { method, headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined, body: body !== undefined ? JSON.stringify(body) : undefined })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error ?? `Request failed (${res.status})`)
+  return data as T
+}
+
+/** The page's copy of the server state, refreshed every few seconds. */
+export const app = reactive<{ state: AppState | null; error: string | null }>({ state: null, error: null })
+export async function refresh() {
+  try {
+    app.state = await call('GET', '/state')
+    app.error = null
+  } catch (e) {
+    app.error = (e as Error).message
+  }
+}
+export const take = (s: Partial<AppState>) => {
+  if (s.settings && app.state) app.state = { ...app.state, ...s } as AppState
+}
+
+export const usd = (v: number | null | undefined, d = 2) => (v == null ? '–' : `${v < 0 ? '−' : ''}$${Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d })}`)
+export const signed = (v: number | null | undefined) => (v == null ? '–' : `${v > 0 ? '+' : ''}${usd(v)}`)
+export const time = (t: number) => new Date(t).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })

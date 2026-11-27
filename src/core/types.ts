@@ -1,0 +1,81 @@
+/** One price bar. `t` is the bar's start, epoch milliseconds. */
+export interface Bar {
+  t: number
+  o: number
+  h: number
+  l: number
+  c: number
+  v: number
+}
+
+export type Timeframe = '5m' | '1d'
+
+/** A number a bot reads; every one is adjustable in the Bots page. */
+export interface BotParam {
+  key: string
+  label: string
+  min: number
+  max: number
+  step: number
+  hint: string
+}
+
+/** What a bot wants to do, decided at the close of bar `i`. Long only. */
+export interface Signal {
+  entry: number
+  stop: number
+  target: number
+  /** Plain-language reasons, shown on the proposal card */
+  why: string[]
+}
+
+export interface BotContext {
+  /** Intraday: whether the market (QQQ) is above its session VWAP at this bar. undefined = unknown. */
+  marketOk?: boolean
+}
+
+export interface Bot {
+  id: string
+  name: string
+  timeframe: Timeframe
+  /** intraday trades are closed by 3:55 pm ET; swing trades are held for days */
+  style: 'intraday' | 'swing'
+  summary: string
+  /** How it decides, step by step */
+  rules: string[]
+  params: BotParam[]
+  defaults: Record<string, number>
+  /** A signal at the close of bar i, or null. Must look only at bars[0..i]. */
+  evaluate(bars: Bar[], i: number, p: Record<string, number>, ctx?: BotContext): Signal | null
+  /** Optional exit before stop/target, checked at each bar's close while in a trade (e.g. close above the 5-day average). */
+  exitAt?(bars: Bar[], i: number, p: Record<string, number>, entry: number): string | null
+  /** Most bars to hold (swing) before exiting at the close */
+  maxHold?(p: Record<string, number>): number
+}
+
+export interface Limits {
+  /** Largest position, dollars */
+  maxPosition: number
+  /** All open positions and pending entries together, dollars */
+  maxTotal: number
+  /** Stop for the day once the day's P&L reaches minus this */
+  dailyLoss: number
+  /** Most a trade may lose if its stop is hit, dollars */
+  riskPerTrade: number
+  /** Most new trades in a day */
+  maxTradesPerDay: number
+  /** A proposal older than this can't be approved, minutes */
+  proposalTtlMin: number
+  /** Price may have moved this far from the proposal's entry and still be approved, percent */
+  maxDriftPct: number
+}
+
+export const DEFAULT_LIMITS: Limits = {
+  maxPosition: 2000,
+  maxTotal: 6000,
+  dailyLoss: 300,
+  riskPerTrade: 150,
+  maxTradesPerDay: 6,
+  proposalTtlMin: 10,
+  maxDriftPct: 0.5,
+}

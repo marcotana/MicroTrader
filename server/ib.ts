@@ -1,0 +1,209 @@
+import { BarSizeSetting, ConnectionState, IBApiNext, MarketDataType, OrderAction, OrderType, Stock, TimeInForce, WhatToShow, type Order } from '@stoqey/ib'
+import type { Subscription } from 'rxjs'
+import type { Bar, Timeframe } from '../src/core/types.ts'
+
+/**
+ * The connection to Trader Workstation (TWS) on this PC, through IBKR's socket API. TWS must be running and logged
+ * in, with Configure → API → Settings → "Enable ActiveX and Socket Clients" on. Paper TWS listens on 7497, live on
+ * 7496. IBKR paper account ids start with "D" (e.g. DU1234567): that is how the order guard tells them apart.
+ */
+
+export interface IbPosition {
+  symbol: string
+  shares: number
+  avgCost: number
+  marketPrice: number | null
+  marketValue: number | null
+  unrealized: number | null
+}
+export interface IbOrder {
+  orderId: number
+  parentId: number
+  symbol: string
+  action: string
+  type: string
+  qty: number
+  limit: number | null
+  stop: number | null
+  status: string
+  filled: number
+  avgFill: number | null
+  ref: string
+}
+export interface IbState {
+  status: 'off' | 'connecting' | 'connected'
+  host: string
+  port: number
+  account: string | null
+  paper: boolean
+  netLiq: number | null
+  cash: number | null
+  dayPnl: number | null
+  unrealized: number | null
+  realized: number | null
+  positions: IbPosition[]
+  orders: IbOrder[]
+  error: string | null
+  updatedAt: number
+}
+
+const num = (v: unknown): number | null => {
+  const n = typeof v === 'string' ? Number(v) : typeof v === 'number' ? v : NaN
+  return Number.isFinite(n) && Math.abs(n) < 1e300 ? n : null
+}
+const stock = (symbol: string) => new Stock(symbol, 'SMART', 'USD')
+
+export function createIb() {
+  let api: IBApiNext | null = null
+  let subs: Subscription[] = []
+  const state: IbState = { status: 'off', host: '127.0.0.1', port: 7497, account: null, paper: false, netLiq: null, cash: null, dayPnl: null, unrealized: null, realized: null, positions: [], orders: [], error: null, updatedAt: 0 }
+  const touch = () => (state.updatedAt = Date.now())
+
+  function disconnect() {
+    subs.forEach((s) => s.unsubscribe())
+    subs = []
+    api?.disconnect()
+    api = null
+    Object.assign(state, { status: 'off', account: null, paper: false, positions: [], orders: [], netLiq: null, cash: null, dayPnl: null })
+    touch()
+  }
+
+  function connect(port: number, clientId: number, host = '127.0.0.1') {
+    disconnect()
+    state.host = host
+    state.port = port
+    state.status = 'connecting'
+    state.error = null
+    const a = new IBApiNext({ host, port, reconnectInterval: 15_000 })
+    api = a
+    subs.push(
+      a.error.subscribe((e) => {
+        // 2104/2106/2158: "market data farm is OK" style notices, not errors.
+        const code = (e as { code?: number }).code ?? 0
+        if ([2104, 2106, 2107, 2108, 2158, 2119].includes(code)) return
+        state.error = `${code ? `${code}: ` : ''}${e.error?.message ?? String(e.error)}`
+        touch()
+      }),
+      a.connectionState.subscribe((s) => {
+        state.status = s === ConnectionState.Connected ? 'connected' : s === ConnectionState.Connecting ? 'connecting' : 'off'
+        touch()
+        if (s === ConnectionState.Connected) void onConnected(a)
+      }),
+    )
+    a.connect(clientId)
+  }
+
+  async function onConnected(a: IBApiNext) {
+    try {
+      const accounts = await a.getManagedAccounts()
+      state.account = accounts[0] ?? null
+      state.paper = !!state.account && /^D/i.test(state.account)
+      // Real-time where the account has a subscription, delayed otherwise.
+      a.setMarketDataType(MarketDataType.DELAYED_FROZEN)
+      subs.push(
+        a.getAccountSummary('All', 'NetLiquidation,TotalCashValue').subscribe((u) => {
+          const acct = state.account ? u.all.get(state.account) : u.all.values().next().value
+          state.netLiq = num(acct?.get('NetLiquidation')?.get('USD')?.value)
+          state.cash = num(acct?.get('TotalCashValue')?.get('USD')?.value)
+          touch()
+        }),
+        a.getPositions().subscribe((u) => {
+          const list = state.account ? (u.all.get(state.account) ?? []) : [...u.all.values()].flat()
+          state.positions = list
+            .filter((p) => p.pos !== 0)
+            .map((p) => ({ symbol: p.contract.symbol ?? '?', shares: p.pos, avgCost: p.avgCost ?? 0, marketPrice: num(p.marketPrice), marketValue: num(p.marketValue), unrealized: num(p.unrealizedPNL) }))
+          touch()
+        }),
+        a.getOpenOrders().subscribe((u) => {
+          state.orders = u.all.map((o) => ({
+            orderId: o.orderId,
+            parentId: o.order.parentId ?? 0,
+            symbol: o.contract.symbol ?? '?',
+            action: String(o.order.action),
+            type: String(o.order.orderType),
+            qty: o.order.totalQuantity ?? 0,
+            limit: num(o.order.lmtPrice),
+            stop: num(o.order.auxPrice),
+            status: String(o.orderStatus?.status ?? o.orderState.status ?? ''),
+            filled: o.orderStatus?.filled ?? 0,
+            avgFill: num(o.orderStatus?.avgFillPrice),
+            ref: o.order.orderRef ?? '',
+          }))
+          touch()
+        }),
+      )
+      if (state.account)
+        subs.push(
+          a.getPnL(state.account).subscribe((p) => {
+            state.dayPnl = num(p.dailyPnL)
+            state.unrealized = num(p.unrealizedPnL)
+            state.realized = num(p.realizedPnL)
+            touch()
+          }),
+        )
+    } catch (e) {
+      state.error = (e as Error).message
+    }
+  }
+
+  const need = () => {
+    if (!api || state.status !== 'connected') throw new Error('Not connected to TWS')
+    return api
+  }
+
+  /** Bars from IBKR's history: 5-minute bars for the last 10 days, or daily bars for 2 years. Regular hours only. */
+  async function bars(symbol: string, tf: Timeframe): Promise<Bar[]> {
+    const raw = await need().getHistoricalData(stock(symbol), '', tf === '5m' ? '10 D' : '2 Y', tf === '5m' ? BarSizeSetting.MINUTES_FIVE : BarSizeSetting.DAYS_ONE, WhatToShow.TRADES, 1, 2)
+    return raw
+      .map((b) => {
+        const t = String(b.time ?? '')
+        // Intraday times come as epoch seconds; daily as YYYYMMDD (taken at 9:30 ET, the session's start).
+        const ms = /^\d{8}$/.test(t) ? Date.parse(`${t.slice(0, 4)}-${t.slice(4, 6)}-${t.slice(6)}T14:30:00Z`) : Number(t) * 1000
+        return { t: ms, o: b.open ?? NaN, h: b.high ?? NaN, l: b.low ?? NaN, c: b.close ?? NaN, v: Math.max(0, b.volume ?? 0) }
+      })
+      .filter((b) => Number.isFinite(b.t) && Number.isFinite(b.c))
+  }
+
+  /** The last price (real-time or delayed, whichever the account gets). */
+  async function price(symbol: string): Promise<number | null> {
+    const m = await need().getMarketDataSnapshot(stock(symbol), '', false)
+    const get = (k: number) => num((m as unknown as Map<number, { value?: number }>).get(k)?.value)
+    const last = get(4) ?? get(68)
+    if (last && last > 0) return last
+    const bid = get(1) ?? get(66)
+    const ask = get(2) ?? get(67)
+    return bid && ask && bid > 0 && ask > 0 ? (bid + ask) / 2 : (get(9) ?? null)
+  }
+
+  /**
+   * A bracket: a limit buy, then a take-profit limit and a protective stop that only work once the buy fills and
+   * cancel each other. The last order transmits all three together.
+   */
+  async function placeBracket(b: { symbol: string; shares: number; limit: number; stop: number; target: number; swing: boolean; ref: string }): Promise<number[]> {
+    const a = need()
+    if (!state.account) throw new Error('No account')
+    const id = await a.getNextValidOrderId()
+    const base: Partial<Order> = { account: state.account, totalQuantity: b.shares, orderRef: b.ref, outsideRth: false }
+    const parent: Order = { ...base, action: OrderAction.BUY, orderType: OrderType.LMT, lmtPrice: b.limit, tif: TimeInForce.DAY, transmit: false }
+    const exitTif = b.swing ? TimeInForce.GTC : TimeInForce.DAY
+    const take: Order = { ...base, action: OrderAction.SELL, orderType: OrderType.LMT, lmtPrice: b.target, tif: exitTif, parentId: id, transmit: false }
+    const stopO: Order = { ...base, action: OrderAction.SELL, orderType: OrderType.STP, auxPrice: b.stop, tif: exitTif, parentId: id, transmit: true }
+    a.placeOrder(id, stock(b.symbol), parent)
+    a.placeOrder(id + 1, stock(b.symbol), take)
+    a.placeOrder(id + 2, stock(b.symbol), stopO)
+    return [id, id + 1, id + 2]
+  }
+
+  /** Market sell (time exits and Flatten). */
+  async function sellMarket(symbol: string, shares: number, ref: string): Promise<number> {
+    const a = need()
+    const id = await a.getNextValidOrderId()
+    a.placeOrder(id, stock(symbol), { account: state.account ?? undefined, action: OrderAction.SELL, orderType: OrderType.MKT, totalQuantity: shares, tif: TimeInForce.DAY, orderRef: ref, transmit: true })
+    return id
+  }
+  const cancel = (orderId: number) => need().cancelOrder(orderId)
+  const cancelAll = () => need().cancelAllOrders()
+
+  return { state, connect, disconnect, bars, price, placeBracket, sellMarket, cancel, cancelAll }
+}
+export type Ib = ReturnType<typeof createIb>

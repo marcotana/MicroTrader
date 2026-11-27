@@ -1,0 +1,165 @@
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { join } from 'node:path'
+import { BACKTEST_DEFAULTS, backtest, stats, type BtTrade } from '../src/core/backtest.ts'
+import { BOTS, botById, botParams } from '../src/core/bots.ts'
+import { sessionVwap } from '../src/core/indicators.ts'
+import { MARKET_SYMBOL } from '../src/core/settings.ts'
+import { openDb } from './db.ts'
+import { createEngine, marketClock } from './engine.ts'
+import { createIb } from './ib.ts'
+
+/**
+ * The local API, mounted at /api by Vite. It only answers this PC: the server listens on 127.0.0.1 and every request
+ * must name localhost as its host (so a web page can't reach it through DNS tricks), and changes must come from the
+ * app's own page.
+ *
+ *   GET  /api/state                        everything the page shows
+ *   PUT  /api/settings  {settings}          limits, watchlist, bots, connection
+ *   POST /api/connect | /api/disconnect
+ *   POST /api/scan                          scan now (swing bots too)
+ *   POST /api/proposals/:id/approve | /reject
+ *   POST /api/halt | /api/resume | /api/flatten
+ *   POST /api/backtest  {bot, params?, symbols?}
+ */
+
+const LOCAL = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/
+
+export function createApi(root: string) {
+  const db = openDb(join(root, 'data', 'microtrader.db'))
+  const ib = createIb()
+  const engine = createEngine(db, ib)
+  engine.start()
+
+  const send = (res: ServerResponse, status: number, body: unknown) => {
+    res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+    res.end(JSON.stringify(body))
+  }
+  async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
+    if (req.method === 'GET') return {}
+    if (!String(req.headers['content-type'] ?? '').startsWith('application/json')) throw Object.assign(new Error('Expected JSON'), { status: 415 })
+    const chunks: Buffer[] = []
+    for await (const c of req) chunks.push(c as Buffer)
+    const s = Buffer.concat(chunks).toString('utf8')
+    return s ? JSON.parse(s) : {}
+  }
+
+  function state() {
+    return {
+      settings: engine.getSettings(),
+      ib: ib.state,
+      clock: marketClock(),
+      scanner: engine.status,
+      proposals: db.listProposals(),
+      trades: db.listTrades(),
+      log: db.listLog(),
+    }
+  }
+
+  async function runBacktest(b: Record<string, unknown>) {
+    const bot = botById(String(b.bot))
+    if (!bot) throw Object.assign(new Error('Unknown bot'), { status: 400 })
+    const s = engine.getSettings()
+    const p = botParams(bot, (b.params as Record<string, number>) ?? s.bots[bot.id]?.params)
+    const symbols = (Array.isArray(b.symbols) ? (b.symbols as string[]) : s.watchlist).filter((x) => s.watchlist.includes(x))
+    let marketOk: ((t: number) => boolean | undefined) | undefined
+    if (bot.style === 'intraday') {
+      try {
+        const { bars: q } = await engine.bars(MARKET_SYMBOL, '5m', 10 * 60_000)
+        const vw = sessionVwap(q)
+        const m = new Map(q.map((x, i) => [x.t, x.c > vw[i]]))
+        marketOk = (t) => m.get(t)
+      } catch {
+        /* no gauge: the filter lets everything through */
+      }
+    }
+    const rows: { symbol: string; source: string; stats: ReturnType<typeof stats>; trades: BtTrade[]; error?: string }[] = []
+    const all: BtTrade[] = []
+    for (const symbol of symbols) {
+      try {
+        const got = await engine.bars(symbol, bot.timeframe, 10 * 60_000)
+        const r = backtest(bot, got.bars, p, s.limits, { ...BACKTEST_DEFAULTS, marketOk })
+        all.push(...r.trades)
+        rows.push({ symbol, source: got.source, stats: r.stats, trades: r.trades.slice(-40) })
+      } catch (e) {
+        rows.push({ symbol, source: '', stats: stats([]), trades: [], error: (e as Error).message })
+      }
+    }
+    all.sort((a, c) => a.exitT - c.exitT)
+    return { bot: bot.id, params: p, rows, overall: stats(all), costs: BACKTEST_DEFAULTS }
+  }
+
+  async function route(req: IncomingMessage, res: ServerResponse, path: string) {
+    const m = req.method ?? 'GET'
+    const b = await body(req)
+    if (path === '/state' && m === 'GET') return send(res, 200, state())
+    if (path === '/bots' && m === 'GET') return send(res, 200, { bots: BOTS.map(({ id, name }) => ({ id, name })) })
+    if (path === '/settings' && m === 'PUT') {
+      const prev = engine.getSettings()
+      // The kill switch and the live lock change only through their own actions.
+      const next = engine.saveSettings({ ...(b.settings as object), halted: prev.halted, liveUnlocked: prev.liveUnlocked })
+      return send(res, 200, { settings: next })
+    }
+    if (path === '/live-lock' && m === 'POST') {
+      const unlock = b.unlock === true && b.confirm === 'TRADE LIVE'
+      if (b.unlock === true && !unlock) return send(res, 400, { error: 'Type TRADE LIVE to unlock live trading' })
+      engine.saveSettings({ ...engine.getSettings(), liveUnlocked: unlock })
+      db.log('warn', unlock ? 'Live trading UNLOCKED' : 'Live trading locked')
+      return send(res, 200, state())
+    }
+    if (path === '/connect' && m === 'POST') {
+      const s = engine.getSettings()
+      ib.connect(s.port, s.clientId)
+      db.log('info', `Connecting to TWS on port ${s.port} (${s.port === 7497 || s.port === 4002 ? 'paper' : 'LIVE'})`)
+      return send(res, 200, state())
+    }
+    if (path === '/disconnect' && m === 'POST') {
+      ib.disconnect()
+      return send(res, 200, state())
+    }
+    if (path === '/scan' && m === 'POST') {
+      const made = await engine.scan(true)
+      return send(res, 200, { made, ...state() })
+    }
+    const pr = path.match(/^\/proposals\/([\w-]{8,40})\/(approve|reject)$/)
+    if (pr && m === 'POST') {
+      if (pr[2] === 'reject') {
+        engine.reject(pr[1])
+        return send(res, 200, state())
+      }
+      const r = await engine.approve(pr[1])
+      return send(res, 200, { result: r, ...state() })
+    }
+    if (path === '/halt' && m === 'POST') {
+      engine.halt()
+      return send(res, 200, state())
+    }
+    if (path === '/resume' && m === 'POST') {
+      engine.resume()
+      return send(res, 200, state())
+    }
+    if (path === '/flatten' && m === 'POST') {
+      if (b.confirm !== true) return send(res, 400, { error: 'Confirm first' })
+      await engine.flatten()
+      return send(res, 200, state())
+    }
+    if (path === '/backtest' && m === 'POST') return send(res, 200, await runBacktest(b))
+    send(res, 404, { error: 'Not found' })
+  }
+
+  async function handle(req: IncomingMessage, res: ServerResponse, next: (e?: unknown) => void) {
+    const url = req.url ?? '/'
+    if (!url.startsWith('/api/')) return next()
+    try {
+      if (!LOCAL.test(String(req.headers.host ?? ''))) return send(res, 403, { error: 'Local use only' })
+      const origin = req.headers.origin
+      if (req.method !== 'GET' && origin && !LOCAL.test(new URL(origin).host)) return send(res, 403, { error: 'Cross-site request blocked' })
+      await route(req, res, url.slice(4).split('?')[0])
+    } catch (e) {
+      const status = (e as { status?: number }).status ?? 500
+      if (status === 500) db.log('error', (e as Error).stack ?? String(e))
+      send(res, status, { error: (e as Error).message })
+    }
+  }
+
+  return { handle, close: () => (engine.stop(), ib.disconnect(), db.close()) }
+}

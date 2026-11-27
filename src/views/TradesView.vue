@@ -1,0 +1,58 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+import { app, time, usd } from '../api'
+import { botById } from '../core/bots'
+
+const s = computed(() => app.state!)
+</script>
+
+<template>
+  <section class="card stack">
+    <h2>Bot trades</h2>
+    <p v-if="!s.trades.length" class="muted small">No trades yet. Approved proposals appear here, and follow TWS: working → open → closed.</p>
+    <div v-else class="scroll">
+      <table class="num">
+        <thead><tr><th>Opened</th><th>Symbol</th><th>Bot</th><th>Shares</th><th>Limit</th><th>Stop</th><th>Target</th><th>Status</th><th>Note</th></tr></thead>
+        <tbody>
+          <tr v-for="t in s.trades" :key="t.id">
+            <td>{{ time(t.openedAt) }}</td><td>{{ t.symbol }}</td><td>{{ botById(t.bot)?.name ?? t.bot }}</td><td>{{ t.shares }}</td>
+            <td>{{ usd(t.limit) }}</td><td>{{ usd(t.stop) }}</td><td>{{ usd(t.target) }}</td><td>{{ t.status }}</td><td class="muted">{{ t.exitNote }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="small muted">Fills and P&amp;L per trade are in TWS (Trades and Account windows).</p>
+  </section>
+  <section class="card stack">
+    <h2>Activity log</h2>
+    <ul class="log small">
+      <li v-for="(l, i) in s.log" :key="i" :class="`lv-${l.level}`">
+        <span class="muted num">{{ time(l.at) }}</span> <strong>{{ l.level }}</strong> {{ l.msg }}
+      </li>
+    </ul>
+  </section>
+</template>
+
+<style scoped>
+h2 {
+  font-size: 16px;
+}
+.log {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+  max-height: 60vh;
+  overflow: auto;
+}
+.lv-error strong {
+  color: var(--loss);
+}
+.lv-warn strong {
+  color: var(--warn);
+}
+.lv-order strong {
+  color: var(--primary);
+}
+</style>
