@@ -47,6 +47,8 @@ export interface TradeRow {
   exitNote: string | null
   closedAt: number | null
   timeExitSent: boolean
+  /** When a swing exit was sent, epoch ms; kept in time_exit_sent, where 1 means sent at an unknown time */
+  exitSentAt?: number | null
 }
 
 export const MIGRATIONS = [
@@ -117,7 +119,9 @@ const trade = (r: Raw): TradeRow => ({
   exitNote: (r.exit_note as string) ?? null,
   closedAt: r.closed_at == null ? null : Number(r.closed_at),
   timeExitSent: !!r.time_exit_sent,
+  exitSentAt: Number(r.time_exit_sent) > 1 ? Number(r.time_exit_sent) : null,
 })
+const exitCol = (t: Pick<TradeRow, 'timeExitSent' | 'exitSentAt'>) => (t.timeExitSent ? (t.exitSentAt ?? 1) : 0)
 
 export function openDb(path: string) {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true })
@@ -195,7 +199,7 @@ export function openDb(path: string) {
 
     addTrade(t: TradeRow) {
       db.prepare('INSERT INTO trades (id, symbol, bot, strategy, style, shares, lim, stop, target, order_ids, opened_at, day, status, exit_note, closed_at, time_exit_sent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
-        t.id, t.symbol, t.bot, t.strategy, t.style, t.shares, t.limit, t.stop, t.target, JSON.stringify(t.orderIds), t.openedAt, t.day, t.status, t.exitNote, t.closedAt, t.timeExitSent ? 1 : 0,
+        t.id, t.symbol, t.bot, t.strategy, t.style, t.shares, t.limit, t.stop, t.target, JSON.stringify(t.orderIds), t.openedAt, t.day, t.status, t.exitNote, t.closedAt, exitCol(t),
       )
     },
     listTrades(limit = 100): TradeRow[] {
@@ -211,11 +215,11 @@ export function openDb(path: string) {
     dayTradesSince(day: string): number {
       return Number((db.prepare("SELECT COUNT(*) AS n FROM trades WHERE style = 'intraday' AND status = 'closed' AND day >= ?").get(day) as { n: number }).n)
     },
-    updateTrade(id: string, f: Partial<Pick<TradeRow, 'status' | 'exitNote' | 'closedAt' | 'timeExitSent'>>) {
+    updateTrade(id: string, f: Partial<Pick<TradeRow, 'status' | 'exitNote' | 'closedAt' | 'timeExitSent' | 'exitSentAt'>>) {
       const cur = db.prepare('SELECT * FROM trades WHERE id = ?').get(id) as Raw | undefined
       if (!cur) return
       const t = { ...trade(cur), ...f }
-      db.prepare('UPDATE trades SET status = ?, exit_note = ?, closed_at = ?, time_exit_sent = ? WHERE id = ?').run(t.status, t.exitNote, t.closedAt, t.timeExitSent ? 1 : 0, id)
+      db.prepare('UPDATE trades SET status = ?, exit_note = ?, closed_at = ?, time_exit_sent = ? WHERE id = ?').run(t.status, t.exitNote, t.closedAt, exitCol(t), id)
     },
 
     log(level: 'info' | 'warn' | 'error' | 'order', msg: string) {

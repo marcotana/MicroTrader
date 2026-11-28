@@ -138,8 +138,12 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     if (ib.state.status === 'connected') {
       try {
         const day = et(Date.now()).day
-        if (hit?.source === 'IBKR' && fullRead.get(key) === day) out = { bars: mergeBars(hit.bars, await ib.bars(symbol, tf, tf === '5m' ? '3600 S' : '5 D')), source: 'IBKR' }
-        else {
+        if (hit?.source === 'IBKR' && fullRead.get(key) === day) {
+          const tail = await ib.bars(symbol, tf, tf === '5m' ? '3600 S' : '5 D')
+          // The newest bars must overlap the cached ones; after a pause longer than the tail, bars in between would be missing.
+          if (tail.length && hit.bars.length && tail[0].t <= hit.bars[hit.bars.length - 1].t) out = { bars: mergeBars(hit.bars, tail), source: 'IBKR' }
+        }
+        if (!out) {
           out = { bars: await ib.bars(symbol, tf), source: 'IBKR' }
           fullRead.set(key, day)
         }
@@ -425,7 +429,15 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     return pos + working
   }
 
-  async function approve(id: string): Promise<{ ok: boolean; blocks: string[]; warnings: string[] }> {
+  let approving: Promise<unknown> = Promise.resolve()
+  /** One approval at a time, so two proposals for one symbol can't both pass the one-trade-per-symbol guard. */
+  function approve(id: string): Promise<{ ok: boolean; blocks: string[]; warnings: string[] }> {
+    const run = approving.then(() => approveNow(id))
+    approving = run.catch(() => undefined)
+    return run
+  }
+
+  async function approveNow(id: string): Promise<{ ok: boolean; blocks: string[]; warnings: string[] }> {
     const p = db.getProposal(id)
     if (!p) return { ok: false, blocks: ['No such proposal'], warnings: [] }
     if (p.status !== 'open') return { ok: false, blocks: [`This proposal is ${p.status}.`], warnings: [] }
@@ -488,7 +500,12 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     for (const t of db.activeTrades()) {
       const held = ib.state.positions.find((p) => p.symbol === t.symbol && p.shares > 0)
       const live = ib.state.orders.some((o) => t.orderIds.includes(o.orderId) && !/Filled|Cancel|Inactive/i.test(o.status))
-      if (held && t.status === 'working') {
+      // A filled swing exit closes its trade even when more shares of the symbol are held (bought outside the app).
+      const exited = t.timeExitSent && ib.state.orders.some((o) => o.ref === `mt:${t.id.slice(0, 8)}:exit` && o.action === 'SELL' && /^Filled/i.test(o.status))
+      if (exited) {
+        db.updateTrade(t.id, { status: 'closed', closedAt: Date.now() })
+        log('order', `${t.symbol} swing exit filled; trade closed`)
+      } else if (held && t.status === 'working') {
         db.updateTrade(t.id, { status: 'open' })
         log('order', `${t.symbol} entry filled`)
       } else if (!held && !live) {
@@ -541,7 +558,9 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
         const key = `${clock.day}:${t.id}`
         if (t.timeExitSent) {
           const selling = ib.state.orders.some((o) => o.symbol === t.symbol && o.action === 'SELL' && !/Filled|Cancel/i.test(o.status))
-          if (held && !selling && !exitResent.has(key)) {
+          // Only on a later day than the exit was sent: until then a sell may be filling while the position still shows.
+          const sentToday = t.exitSentAt != null && et(t.exitSentAt).day === clock.day
+          if (held && !selling && !sentToday && !exitResent.has(key)) {
             exitResent.add(key)
             log('error', `Swing exit for ${t.symbol} didn't fill; selling again`)
             await ib.sellMarket(t.symbol, Math.min(held.shares, t.shares), ref).catch((e) => log('error', `Swing exit for ${t.symbol} failed: ${(e as Error).message}`))
@@ -556,7 +575,8 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
         const p = strategyParams(strat, bs?.params)
         let list: Bar[]
         try {
-          list = (await bars(t.symbol, '1d', 50_000, { dividends: strat.needsDividends })).bars
+          // Without dividends: no exit rule reads them, and an exit must not wait on Yahoo's dividend data.
+          list = (await bars(t.symbol, '1d', 50_000)).bars
         } catch (e) {
           exitChecked.delete(key) // try again on the next tick
           warnOnce(key, `Swing exit check for ${t.symbol} couldn't read bars (${(e as Error).message}); trying again`)
@@ -591,7 +611,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
           log('error', `Swing exit for ${t.symbol} failed (${(e as Error).message}); its stop and target are cancelled, trying again`)
           continue
         }
-        db.updateTrade(t.id, { timeExitSent: true, exitNote: why })
+        db.updateTrade(t.id, { timeExitSent: true, exitSentAt: now, exitNote: why })
         log('order', `Swing exit: ${t.symbol}, ${why}, sold ${n} at market`)
       }
     } finally {

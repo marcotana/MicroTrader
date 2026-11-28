@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { rsi2Dip } from '../src/core/bots.ts'
 import { sizeShares } from '../src/core/risk.ts'
 import type { BotSettings } from '../src/core/settings.ts'
@@ -246,6 +246,32 @@ describe('engine: bot instances', () => {
   })
 })
 
+describe('engine: approvals', () => {
+  it('approves only one of two proposals for the same symbol sent at once', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(Date.parse('2026-12-01T16:00:00Z')) // 11 am EST, a Tuesday
+    try {
+      const db = openDb(':memory:')
+      const sent: string[] = []
+      const ib = {
+        state: { status: 'connected', positions: [], orders: [], paper: true, dayPnl: 0, netLiq: 50_000 },
+        price: async () => 10,
+        placeBracket: async (b: { ref: string }) => (await new Promise((r) => setTimeout(r, 20)), sent.push(b.ref), [1, 2, 3]),
+      } as unknown as Ib
+      const e = realEngine(db, ib)
+      const prop = (id: string, bot: string) => db.addProposal({ id, createdAt: Date.now(), expiresAt: Date.now() + 600_000, symbol: 'AAA', bot, strategy: 'rsi2', style: 'swing', barT: 0, entry: 10, stop: 9.5, target: 11, shares: 10, why: [], source: 'test', status: 'open', note: null, decidedAt: null })
+      prop('p-aaaaaaaa', 'a')
+      prop('p-bbbbbbbb', 'b')
+      const r = await Promise.all([e.approve('p-aaaaaaaa'), e.approve('p-bbbbbbbb')])
+      expect(r.map((x) => x.ok)).toEqual([true, false])
+      expect(r[1].blocks.join(' ')).toMatch(/already a position or working order in AAA/)
+      expect(sent).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
 describe('engine: dividends', () => {
   it("an income bot skips a symbol whose dividends can't be read", async () => {
     const db = openDb(':memory:')
@@ -341,6 +367,38 @@ describe('engine: swing exits', () => {
     expect(db.listLog().map((l) => l.msg)).toContain("Swing exit for AAA didn't fill; selling again")
   })
 
+  it('never resends on the day the exit was sent, even after a restart', async () => {
+    const db = openDb(':memory:')
+    const { ib, calls } = exitIb(up)
+    db.addTrade(swingTrade('2026-12-02'))
+    await realEngine(db, ib).swingExits(AT_351)
+    await realEngine(db, ib).swingExits(AT_351 + 20_000) // same position still listed, no sell order seen yet
+    expect(calls.sell).toHaveLength(1)
+  })
+
+  it('closes the trade when its exit order fills, even with more shares still held', async () => {
+    const db = openDb(':memory:')
+    const { ib, calls } = exitIb(up)
+    ib.state.positions = [{ symbol: 'AAA', shares: 140, avgCost: 10 } as Ib['state']['positions'][number]]
+    const e = realEngine(db, ib)
+    db.addTrade(swingTrade('2026-12-02'))
+    await e.swingExits(AT_351)
+    ib.state.orders = [{ orderId: 99, symbol: 'AAA', action: 'SELL', status: 'Filled', qty: 50, filled: 50, ref: 'mt:tr-12345:exit' } as Ib['state']['orders'][number]]
+    e.syncTrades()
+    expect(db.listTrades()[0]).toMatchObject({ status: 'closed', exitNote: 'Closed above the 5-day average' })
+    await e.swingExits(AT_351 + 864e5)
+    expect(calls.sell).toHaveLength(1)
+  })
+
+  it("an income bot's exit runs while dividends can't be read", async () => {
+    const db = openDb(':memory:')
+    const { ib, calls } = exitIb(daysTo('2026-12-03', [...Array(29).fill(10), 11]))
+    const e = realEngine(db, ib, { fetchDividends: async () => { throw new Error('Yahoo down') } })
+    db.addTrade(swingTrade('2026-12-02', { bot: 'dividend', strategy: 'dividend' }))
+    await e.swingExits(AT_351)
+    expect(calls.sell).toEqual([['AAA', 40, 'mt:tr-12345:exit']])
+  })
+
   it('skips when the latest daily bar is not today', async () => {
     const db = openDb(':memory:')
     const { ib, calls } = exitIb(daysTo('2026-12-02', [...Array(29).fill(10), 11]))
@@ -362,6 +420,15 @@ describe('engine: scan limits', () => {
     expect((await e.bars('AAA', '5m', 0)).bars.map((b) => b.c)).toEqual([1, 2])
     expect((await e.bars('AAA', '5m', 0)).bars.map((b) => b.c)).toEqual([1, 2.5, 3])
     expect(asked).toEqual([undefined, '3600 S'])
+  })
+
+  it('reads the full history again when the newest bars leave a gap', async () => {
+    const asked: (string | undefined)[] = []
+    const db = openDb(':memory:')
+    const e = realEngine(db, fakeIb({ connected: true, bars: async (_s, _tf, d) => (asked.push(d), d ? [bar(50, 5)] : [bar(1, 1), bar(2, 2)]) }))
+    await e.bars('AAA', '5m', 0)
+    expect((await e.bars('AAA', '5m', 0)).bars.map((b) => b.c)).toEqual([1, 2])
+    expect(asked).toEqual([undefined, '3600 S', undefined])
   })
 
   it('uses the intraday limit from settings', () => {
