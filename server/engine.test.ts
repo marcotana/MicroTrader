@@ -106,7 +106,7 @@ describe('engine: scanning groups', () => {
     const e = createEngine(db, fakeIb(), { fetchBars: r.fetchBars })
     only(e, { rsi2: { groups: ['c-big'] } })
     const five = many('X', 5)
-    db.putSetting('shortlist', { day: marketClock().day, byBot: { rsi2: { from: 60, symbols: five } } })
+    db.putSetting('shortlist', { day: marketClock().day, byBot: { rsi2: { from: 60, key: many('X', 60).join(','), symbols: five } } })
     await e.scan(true)
     expect(r.asked.filter((s) => s !== 'QQQ').sort()).toEqual(five)
   })
@@ -118,9 +118,42 @@ describe('engine: scanning groups', () => {
     const r = recorder()
     const e = createEngine(db, fakeIb(), { fetchBars: r.fetchBars })
     only(e, { rsi2: { groups: ['c-a'] }, rebound: { groups: ['c-b'] } })
-    db.putSetting('shortlist', { day: marketClock().day, byBot: { rsi2: { from: 45, symbols: many('A', 35) }, rebound: { from: 45, symbols: many('B', 35) } } })
+    db.putSetting('shortlist', { day: marketClock().day, byBot: { rsi2: { from: 45, key: many('A', 45).join(','), symbols: many('A', 35) }, rebound: { from: 45, key: many('B', 45).join(','), symbols: many('B', 35) } } })
     await e.scan(true)
     expect(new Set(r.asked.filter((s) => s !== 'QQQ')).size).toBe(40)
+  })
+
+  it('logs when swing bots together are cut to 40', async () => {
+    const db = openDb(':memory:')
+    db.putGroup(custom('c-a', many('A', 30)))
+    db.putGroup(custom('c-b', many('B', 30)))
+    const r = recorder()
+    const e = createEngine(db, fakeIb(), { fetchBars: r.fetchBars })
+    only(e, { rsi2: { groups: ['c-a'] }, rebound: { groups: ['c-b'] } })
+    await e.scan(true)
+    expect(db.listLog().map((l) => l.msg)).toContain('Swing scan cut to 40 of 60 symbols')
+  })
+
+  it('ignores a shortlist built for a different universe', async () => {
+    const db = openDb(':memory:')
+    db.putGroup(custom('c-big', many('X', 60)))
+    db.putGroup(custom('c-small', ['AAA', 'BBB']))
+    const r = recorder()
+    const e = createEngine(db, fakeIb(), { fetchBars: r.fetchBars })
+    only(e, { rsi2: { groups: ['c-small'] } })
+    db.putSetting('shortlist', { day: marketClock().day, byBot: { rsi2: { from: 60, key: many('X', 60).join(','), symbols: many('X', 5) } } })
+    await e.scan(true)
+    expect(r.asked.filter((s) => s !== 'QQQ').sort()).toEqual(['AAA', 'BBB'])
+  })
+
+  it('leaves a bot out of the shortlist when Yahoo fails for many of its symbols', async () => {
+    const db = openDb(':memory:')
+    db.putGroup(custom('c-big', many('S', 45)))
+    const e = createEngine(db, fakeIb(), { fetchBars: async () => { throw new Error('429') }, pace: 0 })
+    only(e, { rsi2: { groups: ['c-big'] } })
+    await e.buildShortlist(Date.parse('2026-12-01T12:00:00Z'))
+    expect(e.shortlist()?.byBot.rsi2).toBeUndefined()
+    expect(db.listLog().map((l) => l.msg)).toContain('Swing shortlist for Oversold snap-back (RSI 2): 45 of 45 symbols could not be read from Yahoo; trying again later')
   })
 
   it('shortlists the symbols near a setup before the open', async () => {
@@ -131,7 +164,7 @@ describe('engine: scanning groups', () => {
     const e = createEngine(db, fakeIb(), { fetchBars: r.fetchBars, pace: 0 })
     only(e, { rsi2: { groups: ['c-big'] } })
     await e.buildShortlist(Date.parse('2026-12-01T12:00:00Z')) // 7:00 am EST
-    expect(e.shortlist()?.byBot.rsi2).toEqual({ from: 45, symbols: [symbols[3], symbols[7]].sort() })
+    expect(e.shortlist()?.byBot.rsi2).toEqual({ from: 45, key: symbols.join(','), symbols: [symbols[3], symbols[7]].sort() })
     expect(db.getSetting('shortlist')).toMatchObject({ day: '2026-12-01' })
   })
 
@@ -168,6 +201,19 @@ describe('engine: editing groups', () => {
     const e = createEngine(db, fakeIb())
     const s = e.getSettings()
     expect(() => e.saveSettings({ ...s, bots: { ...s.bots, orb: { ...s.bots.orb, groups: ['c-big'] } } })).toThrow(/limit is 30/)
+  })
+
+  it('lets changes through that lower an intraday load already over 30', () => {
+    const db = openDb(':memory:')
+    db.putGroup(custom('c-big', many('X', 20)))
+    const e = createEngine(db, fakeIb())
+    only(e, { orb: { groups: ['mine', 'c-big'] } }) // 7 + 20
+    db.putGroup(custom('c-big', many('X', 25))) // grew outside the editor, like an index refresh: 32
+    const s = e.getSettings()
+    expect(() => e.saveSettings({ ...s, scanner: false })).not.toThrow()
+    expect(() => e.updateGroup('mine', { name: 'Renamed' })).not.toThrow()
+    expect(() => e.updateGroup('mine', { symbols: db.getGroup('mine')!.symbols.slice(1) })).not.toThrow()
+    expect(() => e.updateGroup('mine', { symbols: [...db.getGroup('mine')!.symbols, 'NEWA', 'NEWB'] })).toThrow(/limit is 30/)
   })
 
   it('lets only custom groups change their symbols', () => {

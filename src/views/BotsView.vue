@@ -43,12 +43,20 @@ const toggleGroup = (id: string, gid: string, on: boolean) => {
 const symbolsText = (list: string[]) => list.join(', ')
 const setSymbols = (id: string, key: 'extra' | 'exclude', text: string) => (draft.value[id][key] = cleanSymbols(text.split(/[\s,;]+/)))
 
-// Intraday bots share TWS's data limit: the page refuses a selection the server would refuse.
+// Intraday bots share TWS's data limit: the page refuses a selection the server would refuse. Like the server, it
+// lets through a change that keeps or lowers a load already over the limit (an index refresh can grow a group).
 const intradayDraft = computed(() => BOTS.filter((b) => b.style === 'intraday' && draft.value[b.id].enabled).map((b) => draft.value[b.id]))
 const load = computed(() => intradayLoad(intradayDraft.value, byId.value))
+const savedLoad = computed(() => intradayLoad(BOTS.filter((b) => b.style === 'intraday' && s.value.settings.bots[b.id]?.enabled).map((b) => s.value.settings.bots[b.id]), byId.value))
 const over = computed(() => (groups.value.length ? checkBudget(intradayDraft.value, byId.value) : null))
+const blocked = computed(() => !!over.value && load.value > savedLoad.value)
 const watching = (id: string) => resolveUniverse(draft.value[id], byId.value).length
-const todayShortlist = (id: string) => (s.value.shortlist?.day === s.value.clock.day ? s.value.shortlist.byBot[id] : undefined)
+/** Today's shortlist for a bot, only while it matches the groups the bot is saved with. */
+const todayShortlist = (id: string) => {
+  const e = s.value.shortlist?.day === s.value.clock.day ? s.value.shortlist.byBot[id] : undefined
+  const saved = s.value.settings.bots[id]
+  return e && saved && e.key === resolveUniverse(saved, byId.value).join(',') ? e : undefined
+}
 const defaults = (id: string) => (draft.value[id].params = { ...BOTS.find((b) => b.id === id)!.defaults })
 </script>
 
@@ -59,7 +67,7 @@ const defaults = (id: string) => (draft.value[id].params = { ...BOTS.find((b) =>
       propose trades on the paper account for a few weeks before trusting it.
     </p>
     <div class="bar">
-      <button class="btn btn--primary" :disabled="!dirty || !!over" @click="save">Save changes</button>
+      <button class="btn btn--primary" :disabled="!dirty || blocked" @click="save">Save changes</button>
       <button class="btn" :disabled="!dirty" @click="reset">Undo</button>
       <span class="meter small" :class="{ 'meter--over': over }" :title="`TWS allows about 60 data requests per 10 minutes, and intraday bots scan every 5 minutes`">
         Intraday bots: <strong class="num">{{ load }}</strong> of {{ INTRADAY_BUDGET }} symbols

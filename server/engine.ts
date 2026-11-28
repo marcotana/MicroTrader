@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { BOTS, botParams } from '../src/core/bots.ts'
 import { CLOSE_MIN, OPEN_MIN, et, sessionVwap } from '../src/core/indicators.ts'
 import { checkOrder, proposalExpiry, sizeShares } from '../src/core/risk.ts'
-import { DAILY_SEEDS, INDEX_SOURCES, INTRADAY_BUDGET, SECTORS, SWING_CAP, checkBudget, cleanSymbols, resolveUniverse, sectorGroupId, type DailyScan, type Group, type Universe } from '../src/core/groups.ts'
+import { DAILY_SEEDS, INDEX_SOURCES, INTRADAY_BUDGET, SECTORS, SWING_CAP, checkBudget, cleanSymbols, intradayLoad, resolveUniverse, sectorGroupId, type DailyScan, type Group, type Universe } from '../src/core/groups.ts'
 import { MARKET_SYMBOL, MY_WATCHLIST, START_WATCHLIST, cleanSettings, migrateLegacy, type Settings } from '../src/core/settings.ts'
 import type { Bar, Timeframe } from '../src/core/types.ts'
 import type { Db } from './db.ts'
@@ -43,8 +43,13 @@ const INDEX_MAX_AGE_MS = 30 * 864e5
 /** Per trading day, the symbols each swing bot with a big group reads near the close, closest to a setup first. */
 export interface Shortlist {
   day: string
-  byBot: Record<string, { from: number; symbols: string[] }>
+  /** `key`: the universe the entry was built from; an entry whose bot now watches something else is ignored. */
+  byBot: Record<string, { from: number; key: string; symbols: string[] }>
 }
+/** A bot's shortlist is skipped for the day when more than this share of its symbols couldn't be read. */
+const SHORTLIST_MAX_FAILED = 0.1
+/** Minimum wait between shortlist attempts, so a rate-limited Yahoo isn't asked again every tick. */
+const SHORTLIST_RETRY_MS = 15 * 60_000
 const fail = (status: number, message: string) => Object.assign(new Error(message), { status })
 const clamp = (v: unknown, lo: number, hi: number, d: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d)
 
@@ -83,11 +88,18 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
    */
   function saveSettings(next: unknown, { check = true } = {}) {
     const clean = cleanSettings(next, knownGroups())
-    const over = check ? checkBudget(intradayUniverses(clean), groupMap()) : null
-    if (over) throw fail(400, over)
+    if (check) refuseOverBudget(intradayUniverses(clean), groupMap())
     settings = clean
     db.putSetting('settings', settings)
     return settings
+  }
+  /**
+   * Throws when a change leaves the intraday bots over the budget. A load already over it (an index refresh grew a
+   * group) doesn't block changes that keep or lower it, so the scanner switch and risk limits always save.
+   */
+  function refuseOverBudget(universes: Universe[], groups: ReadonlyMap<string, Group>) {
+    const over = checkBudget(universes, groups)
+    if (over && intradayLoad(universes, groups) > intradayLoad(intradayUniverses(settings), groupMap())) throw fail(400, over)
   }
   const log = (level: 'info' | 'warn' | 'error' | 'order', msg: string) => db.log(level, msg)
 
@@ -133,37 +145,58 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
   }
 
   const shortlist = (): Shortlist | null => db.getSetting<Shortlist>('shortlist') ?? null
+  /** Today's shortlist entry for a bot, if it was built from the universe the bot watches now. */
+  function currentEntry(botId: string, uni: string[], day: string) {
+    const sl = shortlist()
+    const e = sl?.day === day ? sl.byBot[botId] : undefined
+    return e && e.key === uni.join(',') ? e : undefined
+  }
+  /** Whether some enabled swing bot watches more than SWING_CAP symbols and has no current entry today. */
+  function needsShortlist(day: string) {
+    const groups = groupMap()
+    return BOTS.some((b) => {
+      const bs = settings.bots[b.id]
+      if (b.style !== 'swing' || !bs?.enabled) return false
+      const uni = resolveUniverse(bs, groups)
+      return uni.length > SWING_CAP && !currentEntry(b.id, uni, day)
+    })
+  }
   const noShortlistLogged = new Set<string>()
+  let swingCutLogged = ''
   /**
    * What each swing bot reads near the close: today's shortlist when it has one, else its whole universe. All swing
    * bots together read at most SWING_CAP symbols, best-ranked first.
    */
   function swingCandidates(day: string): Map<string, string[]> {
     const groups = groupMap()
-    const sl = shortlist()
     const per = new Map<string, string[]>()
     for (const bot of BOTS) {
       const bs = settings.bots[bot.id]
       if (bot.style !== 'swing' || !bs?.enabled) continue
       const uni = resolveUniverse(bs, groups)
-      const listed = sl?.day === day ? sl.byBot[bot.id] : undefined
-      if (listed) per.set(bot.id, listed.symbols.filter((x) => uni.includes(x)))
+      const listed = uni.length > SWING_CAP ? currentEntry(bot.id, uni, day) : undefined
+      if (listed) per.set(bot.id, listed.symbols)
       else {
         if (uni.length > SWING_CAP && !noShortlistLogged.has(`${day}:${bot.id}`)) {
           noShortlistLogged.add(`${day}:${bot.id}`)
-          log('warn', `No shortlist today for ${bot.name} (the server wasn't running before the open); scanning ${SWING_CAP} of ${uni.length}`)
+          log('warn', `No current shortlist for ${bot.name} (not built yet today, or its groups changed); scanning the first ${SWING_CAP} of ${uni.length} by name`)
         }
         per.set(bot.id, uni.slice(0, SWING_CAP))
       }
     }
     const best = new Map<string, number>()
     for (const list of per.values()) list.forEach((x, i) => best.set(x, Math.min(best.get(x) ?? Infinity, i)))
+    if (best.size > SWING_CAP && swingCutLogged !== day) {
+      swingCutLogged = day
+      log('warn', `Swing scan cut to ${SWING_CAP} of ${best.size} symbols`)
+    }
     const keep = new Set([...best].sort((a, b) => a[1] - b[1] || a[0].localeCompare(b[0])).slice(0, SWING_CAP).map(([x]) => x))
     for (const [id, list] of per) per.set(id, list.filter((x) => keep.has(x)))
     return per
   }
 
   let building = false
+  let shortlistTried = 0
   /**
    * Stage 1 for swing bots watching more than SWING_CAP symbols: reads each symbol's completed daily bars from Yahoo
    * (paced, so the free endpoint isn't hammered and TWS's limit is left to the intraday bots) and keeps the symbols
@@ -172,33 +205,47 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
   async function buildShortlist(now = Date.now()) {
     if (building) return
     building = true
+    shortlistTried = now
     try {
       const groups = groupMap()
       const fetchBars = opts.fetchBars ?? yahooBars
       const pace = opts.pace ?? 1500
       const read = new Map<string, Bar[] | null>()
-      const byBot: Shortlist['byBot'] = {}
+      const day = marketClock(now).day
+      const prev = shortlist()
+      // Entries from earlier today stay unless rebuilt, so one bot's failed read doesn't drop another's list.
+      const byBot: Shortlist['byBot'] = prev?.day === day ? { ...prev.byBot } : {}
       for (const bot of BOTS) {
         const bs = settings.bots[bot.id]
         if (bot.style !== 'swing' || !bs?.enabled) continue
         const uni = resolveUniverse(bs, groups)
         if (uni.length <= SWING_CAP) continue
+        const key = uni.join(',')
+        if (byBot[bot.id]?.key === key) continue
+        delete byBot[bot.id]
         const p = botParams(bot, bs.params)
         const scored: [string, number][] = []
+        let failed = 0
         for (const symbol of uni) {
           if (!read.has(symbol)) {
             if (read.size && pace) await new Promise((r) => setTimeout(r, pace))
             read.set(symbol, await fetchBars(symbol, '1d').catch(() => null))
           }
           const b = read.get(symbol)
+          if (!b) failed++
           if (!b || b.length < 31) continue
           const score = bot.nearSetup ? bot.nearSetup(b, b.length - 1, p) : 0
           if (score != null) scored.push([symbol, score])
         }
+        if (failed > uni.length * SHORTLIST_MAX_FAILED) {
+          log('warn', `Swing shortlist for ${bot.name}: ${failed} of ${uni.length} symbols could not be read from Yahoo; trying again later`)
+          continue
+        }
+        if (failed) log('warn', `Swing shortlist for ${bot.name}: ${failed} of ${uni.length} symbols could not be read from Yahoo and were skipped`)
         scored.sort((a, b) => a[1] - b[1] || a[0].localeCompare(b[0]))
-        byBot[bot.id] = { from: uni.length, symbols: scored.map(([x]) => x) }
+        byBot[bot.id] = { from: uni.length, key, symbols: scored.map(([x]) => x) }
       }
-      db.putSetting('shortlist', { day: marketClock(now).day, byBot } satisfies Shortlist)
+      db.putSetting('shortlist', { day, byBot } satisfies Shortlist)
       const n = Object.values(byBot).map((v) => `${v.symbols.length} of ${v.from}`)
       if (n.length) log('info', `Swing shortlist ready: ${n.join(', ')}`)
     } finally {
@@ -235,8 +282,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     }
     const groups = groupMap()
     groups.set(id, next)
-    const over = checkBudget(intradayUniverses(settings), groups)
-    if (over) throw fail(400, over)
+    refuseOverBudget(intradayUniverses(settings), groups)
     db.putGroup(next)
     return next
   }
@@ -481,7 +527,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     const slot = Math.floor(clock.min / 5)
     const secs = new Date().getSeconds()
     const dow = et(Date.now()).dow
-    if (dow >= 1 && dow <= 5 && clock.min >= SHORTLIST_FROM_MIN && clock.min < SWING_FROM_MIN && shortlist()?.day !== clock.day && !building)
+    if (dow >= 1 && dow <= 5 && clock.min >= SHORTLIST_FROM_MIN && clock.min < SWING_FROM_MIN && !building && Date.now() - shortlistTried > SHORTLIST_RETRY_MS && needsShortlist(clock.day))
       void buildShortlist().catch((e) => log('error', `Swing shortlist failed: ${(e as Error).message}`))
     if (indexTried !== clock.day && db.listGroups().some((g) => g.kind === 'index' && (!g.refreshedAt || Date.now() - g.refreshedAt > INDEX_MAX_AGE_MS))) {
       indexTried = clock.day
