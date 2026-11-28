@@ -15,6 +15,24 @@ npm test
 TWS: log in with **Paper Trading**, then Configure → API → Settings: tick "Enable ActiveX and Socket Clients", socket
 port 7497, untick "Read-Only API", trusted IP 127.0.0.1. Press **Connect** on the Dashboard.
 
+## Local IIS site (https://dev.microtrader.com)
+
+From an elevated PowerShell in this folder, any time:
+
+```
+.\deploy\deploy-iis.ps1              # test, build, deploy, smoke test
+.\deploy\deploy-iis.ps1 -SkipBuild   # deploy the existing dist\
+```
+
+Needs IIS with URL Rewrite and Application Request Routing. It tests and builds, then copies `dist` to
+`E:\Projects\microtrader\sites\main` along with `deploy\web.config`. It sets up the IIS site on 127.0.0.1 only, http and
+https, with a self-signed certificate trusted on this PC, adds the hosts entry and turns on the ARR proxy for `/api`. It
+then restarts the Node server on 127.0.0.1:5191 through the "Microtrader dev backend" scheduled task, which runs as you
+(not elevated) and also starts the server at logon. Every step checks what's already there, so it's safe to run again.
+
+The deployed server and `npm run dev` each run the bots engine and connect to TWS with the same client id: run one of
+them at a time. The site refuses requests that don't come from this PC (IIS rule and the API's host check).
+
 ## How it works
 
 - `src/core/bots.ts`: the five bots (opening-range breakout, VWAP reclaim, intraday trend pullback, RSI-2 snap-back,

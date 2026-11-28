@@ -24,5 +24,6 @@ export default defineConfig({
   resolve: { alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) } },
   // This PC only: never on the network.
   server: { host: '127.0.0.1', port: 5190, strictPort: true },
-  preview: { host: '127.0.0.1', port: 5191 },
+  // IIS (https://dev.microtrader.com, loopback bindings only) forwards /api here with the original Host header.
+  preview: { host: '127.0.0.1', port: 5191, strictPort: true, allowedHosts: ['dev.microtrader.com'] },
 })

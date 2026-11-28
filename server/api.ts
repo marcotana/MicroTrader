@@ -22,7 +22,8 @@ import { createIb } from './ib.ts'
  *   POST /api/backtest  {bot, params?, symbols?}
  */
 
-const LOCAL = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/
+/** localhost, or the local IIS site (its hosts entry points to 127.0.0.1 and its bindings are loopback only). */
+const LOCAL = /^(localhost|127\.0\.0\.1|\[::1\]|dev\.microtrader\.com)(:\d+)?$/
 
 export function createApi(root: string) {
   const db = openDb(join(root, 'data', 'microtrader.db'))
