@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
-import { BACKTEST_DEFAULTS, backtest, stats, type BtTrade } from '../src/core/backtest.ts'
+import { BACKTEST_DEFAULTS, INTRADAY_PERIODS, PERIOD_DAYS, SWING_PERIODS, backtest, periodStart, stats, type BtPeriod, type BtTrade } from '../src/core/backtest.ts'
 import { STRATEGIES, strategyById, strategyParams } from '../src/core/strategies.ts'
 import { sessionVwap } from '../src/core/indicators.ts'
 import { RANGES, rangeStart, type Range } from '../src/core/pnl.ts'
@@ -97,10 +97,15 @@ export function createApi(root: string) {
     const universe = resolveUniverse(bs, engine.groupMap())
     const symbols = Array.isArray(b.symbols) ? cleanSymbols(b.symbols, cap) : universe.slice(0, cap)
     const note = !Array.isArray(b.symbols) && universe.length > cap ? `Tested the first ${cap} of ${universe.length} symbols this bot watches.` : null
+    const periods = bot.style === 'intraday' ? INTRADAY_PERIODS : SWING_PERIODS
+    const period: BtPeriod = periods.includes(b.period as BtPeriod) ? (b.period as BtPeriod) : bot.style === 'intraday' ? '10d' : '2y'
+    const now = Date.now()
+    const from = periodStart(period, now)
+    const days = PERIOD_DAYS[period]
     let marketOk: ((t: number) => boolean | undefined) | undefined
     if (bot.style === 'intraday') {
       try {
-        const { bars: q } = await engine.bars(MARKET_SYMBOL, '5m', 10 * 60_000)
+        const { bars: q } = await engine.historyBars(MARKET_SYMBOL, '5m', days)
         const vw = sessionVwap(q)
         const m = new Map(q.map((x, i) => [x.t, x.c > vw[i]]))
         marketOk = (t) => m.get(t)
@@ -110,10 +115,14 @@ export function createApi(root: string) {
     }
     const rows: { symbol: string; source: string; stats: ReturnType<typeof stats>; trades: BtTrade[]; error?: string }[] = []
     const all: BtTrade[] = []
+    let firstBar = Infinity
+    const opts = { ...BACKTEST_DEFAULTS, marketOk, from, trailing: bs.trailing, reversal: bs.exitOnReversal && !!bot.reversalAt, washDays: s.avoidWashSales ? 31 : undefined }
     for (const symbol of symbols) {
       try {
-        const got = await engine.bars(symbol, bot.timeframe, 10 * 60_000, { dividends: bot.needsDividends })
-        const r = backtest(bot, got.bars, p, limits, { ...BACKTEST_DEFAULTS, marketOk })
+        const got = await engine.historyBars(symbol, bot.timeframe, days, { dividends: bot.needsDividends })
+        const covered = got.bars.find((x) => x.t >= from)
+        if (covered) firstBar = Math.min(firstBar, covered.t)
+        const r = backtest(bot, got.bars, p, limits, opts)
         all.push(...r.trades)
         rows.push({ symbol, source: got.source, stats: r.stats, trades: r.trades.slice(-40) })
       } catch (e) {
@@ -121,7 +130,9 @@ export function createApi(root: string) {
       }
     }
     all.sort((a, c) => a.exitT - c.exitT)
-    return { bot: id, params: p, rows, overall: stats(all), costs: BACKTEST_DEFAULTS, note }
+    // How many calendar days the data actually covered, for "asked 60 days, got 41".
+    const gotDays = Number.isFinite(firstBar) ? Math.ceil((now - firstBar) / 864e5) : 0
+    return { bot: id, params: p, rows, overall: stats(all), costs: BACKTEST_DEFAULTS, note, period, from, askedDays: days, gotDays }
   }
 
   async function route(req: IncomingMessage, res: ServerResponse, path: string) {

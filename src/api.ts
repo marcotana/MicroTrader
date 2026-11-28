@@ -1,5 +1,5 @@
 import { reactive } from 'vue'
-import type { BtStats, BtTrade } from './core/backtest'
+import type { BtPeriod, BtStats, BtTrade } from './core/backtest'
 import type { Group } from './core/groups'
 import type { LossRule, Settings } from './core/settings'
 import type { BotPnl, TradeResult } from './core/pnl'
@@ -108,6 +108,12 @@ export interface BacktestResult {
   costs: { slipPct: number; commissionPerShare: number; minCommission: number }
   /** Set when a big group was cut for the test */
   note: string | null
+  period: BtPeriod
+  /** Start of the period: trades entered before it aren't counted */
+  from: number
+  askedDays: number
+  /** Calendar days the data actually covered */
+  gotDays: number
 }
 
 export async function call<T = AppState>(method: string, path: string, body?: unknown): Promise<T> {

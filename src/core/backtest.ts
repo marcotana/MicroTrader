@@ -16,7 +16,22 @@ export interface BacktestOptions {
   minCommission: number
   /** Intraday bots: whether QQQ was above its VWAP at a time (undefined = unknown, the filter lets it through) */
   marketOk?: (t: number) => boolean | undefined
+  /** Trades entered before this aren't counted; the bars before it warm up the averages */
+  from?: number
+  /** The stop rises with each bar's high, by the trade's starting risk */
+  trailing?: boolean
+  /** Apply the strategy's reversal exit ("Sell when the setup fails") */
+  reversal?: boolean
+  /** After a losing trade, no new entry for this many calendar days (wash-sale rule) */
+  washDays?: number
 }
+
+export type BtPeriod = '5d' | '10d' | '30d' | '60d' | '6mo' | '1y' | '2y' | '5y'
+export const INTRADAY_PERIODS: BtPeriod[] = ['5d', '10d', '30d', '60d']
+export const SWING_PERIODS: BtPeriod[] = ['6mo', '1y', '2y', '5y']
+export const PERIOD_DAYS: Record<BtPeriod, number> = { '5d': 5, '10d': 10, '30d': 30, '60d': 60, '6mo': 182, '1y': 365, '2y': 730, '5y': 1825 }
+export const PERIOD_LABEL: Record<BtPeriod, string> = { '5d': '5 days', '10d': '10 days', '30d': '30 days', '60d': '60 days', '6mo': '6 months', '1y': '1 year', '2y': '2 years', '5y': '5 years' }
+export const periodStart = (p: BtPeriod, now: number) => now - PERIOD_DAYS[p] * 864e5
 export const BACKTEST_DEFAULTS: BacktestOptions = { slipPct: 0.05, commissionPerShare: 0.005, minCommission: 1 }
 
 export interface BtTrade {
@@ -57,10 +72,17 @@ export function backtest(bot: Strategy, bars: Bar[], p: Record<string, number>, 
   const intraday = bot.style === 'intraday'
   const maxHold = bot.maxHold?.(p) ?? Infinity
   const lastOfDay = (j: number) => j === bars.length - 1 || et(bars[j + 1].t).day !== et(bars[j].t).day || et(bars[j].t).min >= 15 * 60 + 50
+  const from = o.from ?? -Infinity
+  let washUntil = -Infinity
   let i = 0
   while (i < bars.length - 1) {
     const sig = bot.evaluate(bars, i, p, intraday && o.marketOk ? { marketOk: o.marketOk(bars[i].t) } : undefined)
     if (!sig || (intraday && (lastOfDay(i) || et(bars[i + 1].t).day !== et(bars[i].t).day))) {
+      i++
+      continue
+    }
+    // Entered before the period, or inside the wash-sale wait after a loss: not taken.
+    if (bars[i + 1].t < from || bars[i + 1].t < washUntil) {
       i++
       continue
     }
@@ -78,31 +100,36 @@ export function backtest(bot: Strategy, bars: Bar[], p: Record<string, number>, 
     let j = i + 1
     let exit = NaN
     let reason = ''
+    let stop = sig.stop
+    const risk = fill - sig.stop
     for (; j < bars.length; j++) {
       const b = bars[j]
       const first = j === i + 1
-      if (b.l <= sig.stop) {
-        exit = first ? sig.stop : Math.min(sig.stop, b.o)
-        reason = first || b.o > sig.stop ? 'Stop' : 'Gapped through the stop'
+      if (b.l <= stop) {
+        exit = first ? stop : Math.min(stop, b.o)
+        reason = stop > sig.stop ? 'Trailing stop' : first || b.o > stop ? 'Stop' : 'Gapped through the stop'
       } else if (b.h >= sig.target) {
         exit = first ? sig.target : Math.max(sig.target, b.o)
         reason = 'Target'
       } else {
-        const why = bot.exitAt?.(bars, j, p, fill)
+        const why = bot.exitAt?.(bars, j, p, fill) ?? (o.reversal ? (bot.reversalAt?.(bars, j, p, fill) ?? null) : null)
         if (why) [exit, reason] = [b.c, why]
         else if (intraday && lastOfDay(j)) [exit, reason] = [b.c, 'Closed out by 3:55 pm']
         else if (!intraday && j - i >= maxHold) [exit, reason] = [b.c, `Held ${maxHold} days`]
         else if (j === bars.length - 1) [exit, reason] = [b.c, 'Still open at the end of the data']
       }
       if (reason) break
+      // A trailing stop follows the high, checked from the next bar on.
+      if (o.trailing) stop = Math.max(stop, b.h - risk)
     }
     j = Math.min(j, bars.length - 1)
     const out = exit * (1 - slip)
     const pnl = shares * (out - fill) - 2 * commission(shares, o)
     trades.push({ entryT: bars[i + 1].t, exitT: bars[j].t, entry: fill, exit: out, stop: sig.stop, target: sig.target, shares, pnl, r: (out - fill) / (fill - sig.stop), reason, why: sig.why, holdBars: j - i })
+    if (o.washDays && pnl < 0) washUntil = bars[j].t + o.washDays * 864e5
     i = j + 1
   }
-  return { trades, stats: stats(trades, bars) }
+  return { trades, stats: stats(trades, o.from == null ? bars : bars.filter((b) => b.t >= from)) }
 }
 
 export function stats(trades: BtTrade[], bars: Bar[] = []): BtStats {

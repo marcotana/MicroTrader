@@ -2,11 +2,12 @@
 import { computed, ref } from 'vue'
 import { app, call, signed, time, usd, type BacktestResult } from '../api'
 import { PROFILE_LABEL, strategyById } from '../core/strategies'
-import type { BtStats } from '../core/backtest'
+import { INTRADAY_PERIODS, PERIOD_LABEL, SWING_PERIODS, type BtPeriod, type BtStats } from '../core/backtest'
 
 /**
- * Each bot replayed on each symbol's past bars, with its saved settings and the account limits: about 60 trading
- * days of 5-minute bars for intraday bots, 2 years of daily bars for swing bots.
+ * Each bot replayed on each symbol's past bars over a period you pick, with its saved settings and the account
+ * limits: up to 60 days of 5-minute bars for intraday bots, up to 5 years of daily bars for swing bots. A summary of
+ * every bot run so far sits on top.
  */
 const s = computed(() => app.state!)
 /** Your bots in settings order, with what each runs. */
@@ -17,12 +18,18 @@ const results = ref<Record<string, BacktestResult>>({})
 const running = ref<string | null>(null)
 const error = ref<string | null>(null)
 const open = ref<string | null>(null)
+const intradayPeriod = ref<BtPeriod>('10d')
+const swingPeriod = ref<BtPeriod>('2y')
+const periodFor = (id: string) => (strategyById(s.value.settings.bots[id]?.strategy)?.style === 'intraday' ? intradayPeriod.value : swingPeriod.value)
+/** Bots with a result, in settings order, for the summary table. */
+const summary = computed(() => BOTS.value.filter((b) => results.value[b.id]).map((b) => ({ ...b, r: results.value[b.id] })))
+const short = (r: BacktestResult) => r.gotDays > 0 && r.gotDays < r.askedDays - 4
 
 async function run(id: string) {
   running.value = id
   error.value = null
   try {
-    results.value[id] = await call<BacktestResult>('POST', '/backtest', { bot: id })
+    results.value[id] = await call<BacktestResult>('POST', '/backtest', { bot: id, period: periodFor(id) })
   } catch (e) {
     error.value = (e as Error).message
   } finally {
@@ -51,16 +58,51 @@ const days = (from: number | null, to: number | null) => (from && to ? `${new Da
       Signals at a bar’s close, entry at the next bar’s open, the stop checked before the target inside a bar, and costs on
       both sides (0.05% slippage, IBKR fixed commission $0.005 a share, $1 minimum). Sized by your limits:
       {{ usd(s.settings.limits.riskPerTrade, 0) }} risk and {{ usd(s.settings.limits.maxPosition, 0) }} at most per trade.
-      Past results, on a short and unusual stretch (a steep decline), don’t promise future ones.
+      Past results don’t promise future ones; a longer period gives a fairer sample.
     </p>
+    <div class="periods">
+      <div class="pick">
+        <span class="small muted">Intraday bots</span>
+        <div class="seg" role="group" aria-label="Intraday backtest period">
+          <button v-for="p in INTRADAY_PERIODS" :key="p" :aria-pressed="intradayPeriod === p" @click="intradayPeriod = p">{{ PERIOD_LABEL[p] }}</button>
+        </div>
+      </div>
+      <div class="pick">
+        <span class="small muted">Swing bots</span>
+        <div class="seg" role="group" aria-label="Swing backtest period">
+          <button v-for="p in SWING_PERIODS" :key="p" :aria-pressed="swingPeriod === p" @click="swingPeriod = p">{{ PERIOD_LABEL[p] }}</button>
+        </div>
+      </div>
+    </div>
     <div><button class="btn btn--primary" :disabled="!!running" @click="runAll">{{ running ? 'Running…' : 'Backtest every bot that’s on' }}</button></div>
-    <p v-if="error" class="note note--bad">{{ error }}</p>
-    <article v-for="b in BOTS" :key="b.id" class="card stack">
+    <p v-if="error" class="note note--bad" role="alert">{{ error }}</p>
+    <article v-if="summary.length" class="card stack">
+      <h2>Summary</h2>
+      <div class="scroll">
+        <table class="num">
+          <thead><tr><th>Bot</th><th>Period</th><th>Trades</th><th>Won</th><th>Total</th><th>Per trade</th><th>Worst run</th><th>Verdict</th></tr></thead>
+          <tbody>
+            <tr v-for="x in summary" :key="x.id">
+              <td><a class="to" :href="`#bt-${x.id}`">{{ x.name }}</a></td>
+              <td>{{ PERIOD_LABEL[x.r.period] }}<span v-if="short(x.r)" class="muted"> (got {{ x.r.gotDays }} days)</span></td>
+              <td>{{ x.r.overall.trades }}</td>
+              <td>{{ x.r.overall.trades ? pct(x.r.overall.winRate) : '–' }}</td>
+              <td :class="tone(x.r.overall.total)">{{ signed(x.r.overall.total) }}</td>
+              <td :class="tone(x.r.overall.expectancy)">{{ x.r.overall.trades ? signed(x.r.overall.expectancy) : '–' }}</td>
+              <td>{{ usd(-x.r.overall.maxDrawdown, 0) }}</td>
+              <td><span class="pill" :class="verdict(x.r.overall).cls">{{ verdict(x.r.overall).text }}</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </article>
+    <article v-for="b in BOTS" :id="`bt-${b.id}`" :key="b.id" class="card stack">
       <div class="head">
         <h2>{{ b.name }} <span class="muted small">· {{ b.sub }}{{ b.enabled ? '' : ' · off' }}</span></h2>
         <button class="btn btn--sm" :disabled="!!running" @click="run(b.id)">{{ running === b.id ? 'Running…' : results[b.id] ? 'Run again' : 'Run' }}</button>
       </div>
       <template v-if="results[b.id]">
+        <p v-if="short(results[b.id])" class="small muted">Asked {{ results[b.id].askedDays }} days, got {{ results[b.id].gotDays }}: that’s all the history the data source had.</p>
         <p class="small">
           <span class="pill" :class="verdict(results[b.id].overall).cls">{{ verdict(results[b.id].overall).text }}</span>
           All symbols: {{ results[b.id].overall.trades }} trades, {{ pct(results[b.id].overall.winRate) }} won,
@@ -107,7 +149,7 @@ const days = (from: number | null, to: number | null) => (from && to ? `${new Da
             </tbody>
           </table>
         </div>
-        <p class="small muted">Tap a symbol to see its trades (the last 40). Data source per symbol in the last column’s tooltip; bars come from {{ results[b.id].rows[0]?.source }}.</p>
+        <p class="small muted">{{ PERIOD_LABEL[results[b.id].period] }} from {{ new Date(results[b.id].from).toLocaleDateString() }}. <template v-if="results[b.id].rows.length">Tap a symbol to see its trades (the last 40). Bars come from {{ results[b.id].rows[0].source }}.</template><template v-else>This bot watches no stocks yet.</template></p>
       </template>
     </article>
   </div>
@@ -125,6 +167,20 @@ const days = (from: number | null, to: number | null) => (from && to ? `${new Da
 }
 .clickable {
   cursor: pointer;
+}
+.to {
+  color: inherit;
+  text-underline-offset: 3px;
+}
+.periods {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+.pick {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 .inner {
   background: var(--sunken);

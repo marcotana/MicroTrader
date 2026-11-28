@@ -24,4 +24,14 @@ describe('dividends', () => {
     expect(url).toMatch(/events=div/)
     expect(bars[0].div).toBe(0.25)
   })
+
+  it('asks Yahoo for a longer range when the backtest wants one', async () => {
+    const urls: string[] = []
+    const body = { chart: { result: [{ timestamp: [1], indicators: { quote: [{ open: [1], high: [1], low: [1], close: [1], volume: [1] }] } }] } }
+    const f = (async (u: string) => (urls.push(u), new Response(JSON.stringify(body)))) as unknown as typeof fetch
+    await yahooBars('KO', '1d', f, '5y')
+    await yahooBars('KO', '5m', f)
+    expect(urls[0]).toMatch(/interval=1d&range=5y/)
+    expect(urls[1]).toMatch(/interval=5m&range=60d/)
+  })
 })

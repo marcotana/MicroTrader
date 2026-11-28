@@ -56,8 +56,9 @@ export async function yahooDividends(symbol: string, f: typeof fetch = fetch): P
 /** Yahoo writes class shares with a dash: BRK.B is BRK-B. */
 export const yahooSymbol = (s: string) => s.replace(/\./g, '-')
 
-export async function yahooBars(symbol: string, tf: Timeframe, f: typeof fetch = fetch): Promise<Bar[]> {
-  const q = tf === '5m' ? 'interval=5m&range=60d' : 'interval=1d&range=2y&events=div'
+/** `range` is Yahoo's span (60d at most for 5-minute bars; 2y by default for daily, 5y for long backtests). */
+export async function yahooBars(symbol: string, tf: Timeframe, f: typeof fetch = fetch, range?: string): Promise<Bar[]> {
+  const q = tf === '5m' ? `interval=5m&range=${range ?? '60d'}` : `interval=1d&range=${range ?? '2y'}&events=div`
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol(symbol))}?${q}&includePrePost=false`
   const res = await f(url, { headers: { 'User-Agent': 'Mozilla/5.0 (local research tool)' }, signal: AbortSignal.timeout(20_000) })
   if (!res.ok) throw new Error(`Yahoo answered ${res.status} for ${symbol}`)

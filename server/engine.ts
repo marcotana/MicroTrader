@@ -378,6 +378,16 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     return out
   }
 
+  /**
+   * Bars for a backtest over `days`: what the scanner reads when that covers it (10 days of 5-minute bars, a year of
+   * 2 years of daily bars), else Yahoo's longer history (60 days of 5-minute bars, 5 years of daily bars).
+   */
+  async function historyBars(symbol: string, tf: Timeframe, days: number, o: { dividends?: boolean } = {}): Promise<{ bars: Bar[]; source: string }> {
+    if (tf === '5m' ? days <= 10 : days <= 730) return bars(symbol, tf, 10 * 60_000, o)
+    const b = opts.fetchBars ? await opts.fetchBars(symbol, tf) : await yahooBars(symbol, tf, fetch, tf === '5m' ? '60d' : '5y')
+    return { bars: b, source: 'Yahoo (unofficial, may lag)' }
+  }
+
   const divCache = new Map<string, { day: string; divs: Dividend[] }>()
   const divFailLogged = new Set<string>()
   /** A symbol's dividends from Yahoo, read once a day. A failure is logged once a day and thrown, so the symbol is skipped. */
@@ -1157,6 +1167,6 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     timer = null
   }
 
-  return { reversalExits, rebuildTop, checkRules, updateSettings, limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
+  return { historyBars, reversalExits, rebuildTop, checkRules, updateSettings, limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
 }
 export type Engine = ReturnType<typeof createEngine>
