@@ -99,7 +99,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
             const sig = bot.evaluate(list, i, p, { marketOk: gauge.get(list[i].t) })
             if (!sig || db.hasProposal(bot.id, symbol, list[i].t)) continue
             const shares = sizeShares(sig.entry, sig.stop, settings.limits)
-            db.addProposal({ id: randomUUID(), createdAt: now, symbol, bot: bot.id, style: bot.style, barT: list[i].t, entry: sig.entry, stop: sig.stop, target: sig.target, shares, why: sig.why, source: got.source, status: 'open', note: null, decidedAt: null })
+            db.addProposal({ id: randomUUID(), createdAt: now, expiresAt: now + settings.limits.proposalTtlMin * 60_000, symbol, bot: bot.id, style: bot.style, barT: list[i].t, entry: sig.entry, stop: sig.stop, target: sig.target, shares, why: sig.why, source: got.source, status: 'open', note: null, decidedAt: null })
             log('info', `${bot.name}: ${symbol} at $${sig.entry.toFixed(2)}, stop $${sig.stop.toFixed(2)}, target $${sig.target.toFixed(2)}, ${shares} shares`)
             made++
           } catch (e) {
@@ -249,7 +249,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
   let lastSlot = -1
   /** Every 20 s: expire stale proposals, follow TWS, time exits, and scan just after each 5-minute bar closes. */
   async function tick() {
-    db.expireProposals(Date.now() - settings.limits.proposalTtlMin * 60_000)
+    db.expireProposals(Date.now())
     syncTrades()
     await timeExits().catch((e) => log('error', `Time exit failed: ${(e as Error).message}`))
     const clock = marketClock()

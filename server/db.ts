@@ -1,12 +1,15 @@
 import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
+import type { Group } from '../src/core/groups.ts'
 
-/** Settings, proposals, trades and the activity log, in data/microtrader.db (not in git). */
+/** Settings, groups, proposals, trades and the activity log, in data/microtrader.db (not in git). */
 
 export interface ProposalRow {
   id: string
   createdAt: number
+  /** It can't be approved after this, epoch ms */
+  expiresAt: number
   symbol: string
   bot: string
   style: 'intraday' | 'swing'
@@ -53,12 +56,17 @@ const MIGRATIONS = [
      lim REAL NOT NULL, stop REAL NOT NULL, target REAL NOT NULL, order_ids TEXT NOT NULL, opened_at INTEGER NOT NULL,
      day TEXT NOT NULL, status TEXT NOT NULL, exit_note TEXT, closed_at INTEGER, time_exit_sent INTEGER NOT NULL DEFAULT 0);
    CREATE TABLE log (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, level TEXT NOT NULL, msg TEXT NOT NULL);`,
+  `CREATE TABLE groups (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, symbols TEXT NOT NULL, refreshed_at INTEGER, note TEXT, scan TEXT);
+   CREATE TABLE daily_lists (group_id TEXT NOT NULL, day TEXT NOT NULL, symbols TEXT NOT NULL, PRIMARY KEY (group_id, day));
+   ALTER TABLE proposals ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0;
+   UPDATE proposals SET expires_at = created_at + 600000;`,
 ]
 
 type Raw = Record<string, unknown>
 const prop = (r: Raw): ProposalRow => ({
   id: String(r.id),
   createdAt: Number(r.created_at),
+  expiresAt: Number(r.expires_at),
   symbol: String(r.symbol),
   bot: String(r.bot),
   style: r.style as ProposalRow['style'],
@@ -72,6 +80,15 @@ const prop = (r: Raw): ProposalRow => ({
   status: r.status as ProposalRow['status'],
   note: (r.note as string) ?? null,
   decidedAt: r.decided_at == null ? null : Number(r.decided_at),
+})
+const group = (r: Raw): Group => ({
+  id: String(r.id),
+  name: String(r.name),
+  kind: r.kind as Group['kind'],
+  symbols: JSON.parse(String(r.symbols)),
+  refreshedAt: r.refreshed_at == null ? null : Number(r.refreshed_at),
+  note: (r.note as string) ?? null,
+  scan: r.scan == null ? null : JSON.parse(String(r.scan)),
 })
 const trade = (r: Raw): TradeRow => ({
   id: String(r.id),
@@ -109,8 +126,8 @@ export function openDb(path: string) {
     },
 
     addProposal(p: ProposalRow) {
-      db.prepare('INSERT INTO proposals (id, created_at, symbol, bot, style, bar_t, entry, stop, target, shares, why, source, status, note, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
-        p.id, p.createdAt, p.symbol, p.bot, p.style, p.barT, p.entry, p.stop, p.target, p.shares, JSON.stringify(p.why), p.source, p.status, p.note, p.decidedAt,
+      db.prepare('INSERT INTO proposals (id, created_at, expires_at, symbol, bot, style, bar_t, entry, stop, target, shares, why, source, status, note, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        p.id, p.createdAt, p.expiresAt, p.symbol, p.bot, p.style, p.barT, p.entry, p.stop, p.target, p.shares, JSON.stringify(p.why), p.source, p.status, p.note, p.decidedAt,
       )
     },
     /** Whether this bot already proposed this symbol off this bar (one proposal per signal). */
@@ -127,8 +144,33 @@ export function openDb(path: string) {
     decideProposal(id: string, status: ProposalRow['status'], note: string | null) {
       db.prepare('UPDATE proposals SET status = ?, note = ?, decided_at = ? WHERE id = ?').run(status, note, Date.now(), id)
     },
-    expireProposals(before: number): number {
-      return Number(db.prepare("UPDATE proposals SET status = 'expired', decided_at = ? WHERE status = 'open' AND created_at < ?").run(Date.now(), before).changes)
+    /** Open proposals whose deadline has passed become expired. */
+    expireProposals(now: number): number {
+      return Number(db.prepare("UPDATE proposals SET status = 'expired', decided_at = ? WHERE status = 'open' AND expires_at < ?").run(now, now).changes)
+    },
+
+    listGroups(): Group[] {
+      return (db.prepare('SELECT * FROM groups ORDER BY name').all() as Raw[]).map(group)
+    },
+    getGroup(id: string): Group | null {
+      const r = db.prepare('SELECT * FROM groups WHERE id = ?').get(id) as Raw | undefined
+      return r ? group(r) : null
+    },
+    putGroup(g: Group) {
+      db.prepare('INSERT OR REPLACE INTO groups (id, name, kind, symbols, refreshed_at, note, scan) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+        g.id, g.name, g.kind, JSON.stringify(g.symbols), g.refreshedAt, g.note, g.scan ? JSON.stringify(g.scan) : null,
+      )
+    },
+    deleteGroup(id: string) {
+      db.prepare('DELETE FROM groups WHERE id = ?').run(id)
+    },
+    /** One day's daily list, kept so backtests and the advisor can see what a bot was looking at. */
+    putDailyList(groupId: string, day: string, symbols: string[]) {
+      db.prepare('INSERT OR REPLACE INTO daily_lists (group_id, day, symbols) VALUES (?, ?, ?)').run(groupId, day, JSON.stringify(symbols))
+    },
+    dailyList(groupId: string, day: string): string[] | null {
+      const r = db.prepare('SELECT symbols FROM daily_lists WHERE group_id = ? AND day = ?').get(groupId, day) as { symbols: string } | undefined
+      return r ? JSON.parse(r.symbols) : null
     },
 
     addTrade(t: TradeRow) {
