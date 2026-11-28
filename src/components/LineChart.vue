@@ -37,13 +37,15 @@ const scale = computed(() => {
 
 const xTicks = computed(() => {
   const count = Math.max(2, Math.min(6, Math.floor(scale.value.innerW / 110)))
-  const long = span.value > 36 * 3600_000
+  // Times within a day, day and hour across a weekend or a few days, dates beyond that.
+  const days = span.value / 864e5
   return Array.from({ length: count + 1 }, (_, i) => {
     const t = props.from + (span.value * i) / count
     const d = new Date(t)
+    const date = d.toLocaleDateString([], { month: 'short', day: 'numeric' })
     return {
       t,
-      label: long ? d.toLocaleDateString([], { month: 'short', day: 'numeric' }) : d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
+      label: days > 4 ? date : days > 0.8 ? `${date} ${d.toLocaleTimeString([], { hour: 'numeric' })}` : d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
       anchor: i === 0 ? 'start' : i === count ? 'end' : 'middle',
     }
   })

@@ -1,9 +1,17 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { app, time, usd } from '../api'
+import { app, signed, time, usd } from '../api'
 import { botName } from '../core/settings'
 
 const s = computed(() => app.state!)
+const res = (id: string) => s.value.pnl.trades[id]
+/** A closed trade's P&L, or why there is none. */
+function pnlOf(t: { id: string; status: string }): { text: string; cls: string } {
+  const r = res(t.id)
+  if (t.status !== 'closed') return { text: '', cls: '' }
+  if (r?.realized == null) return { text: 'Fill not recorded', cls: 'muted' }
+  return { text: signed(r.realized), cls: r.realized > 0 ? 'up' : r.realized < 0 ? 'down' : '' }
+}
 </script>
 
 <template>
@@ -12,16 +20,17 @@ const s = computed(() => app.state!)
     <p v-if="!s.trades.length" class="muted small">No trades yet. Approved proposals appear here, and follow TWS: working → open → closed.</p>
     <div v-else class="scroll">
       <table class="num">
-        <thead><tr><th>Opened</th><th>Symbol</th><th>Bot</th><th>Shares</th><th>Limit</th><th>Stop</th><th>Target</th><th>Status</th><th>Note</th></tr></thead>
+        <thead><tr><th>Opened</th><th>Symbol</th><th>Bot</th><th>Shares</th><th>Limit</th><th>Stop</th><th>Target</th><th>Entry</th><th>Exit</th><th>P&amp;L</th><th>Status</th><th>Note</th></tr></thead>
         <tbody>
           <tr v-for="t in s.trades" :key="t.id">
             <td>{{ time(t.openedAt) }}</td><td>{{ t.symbol }}</td><td>{{ botName(s.settings, t.bot, t.strategy) }}</td><td>{{ t.shares }}</td>
-            <td>{{ usd(t.limit) }}</td><td>{{ usd(t.stop) }}</td><td>{{ usd(t.target) }}</td><td>{{ t.status }}</td><td class="muted">{{ t.exitNote }}</td>
+            <td>{{ usd(t.limit) }}</td><td>{{ usd(t.stop) }}</td><td>{{ usd(t.target) }}</td>
+            <td>{{ usd(res(t.id)?.entryPrice) }}</td><td>{{ usd(res(t.id)?.exitPrice) }}</td><td :class="pnlOf(t).cls">{{ pnlOf(t).text }}</td><td>{{ t.status }}</td><td class="muted">{{ t.exitNote }}</td>
           </tr>
         </tbody>
       </table>
     </div>
-    <p class="small muted">Fills and P&amp;L per trade are in TWS (Trades and Account windows).</p>
+    <p class="small muted">Entry and exit are average fill prices from TWS; P&amp;L is after commissions. TWS only reports a day's fills that same day, so a trade that filled while the app was off shows "Fill not recorded" and isn't counted in the results.</p>
   </section>
   <section class="card stack">
     <h2>Activity log</h2>

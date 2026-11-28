@@ -1,7 +1,12 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { app, call, signed, time, usd, type AppState, type Proposal } from '../api'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { app, call, signed, time, usd, type AppState, type PnlHistory, type Proposal } from '../api'
 import { botName } from '../core/settings'
+import { botColor, seriesFrom } from '../core/chart'
+import { RANGES, emptyPnl, type Range } from '../core/pnl'
+import { strategyById } from '../core/strategies'
+import BotCard from '../components/BotCard.vue'
+import LineChart from '../components/LineChart.vue'
 
 const props = defineProps<{ act: (path: string, body?: unknown) => Promise<void>; busy: boolean }>()
 const s = computed(() => app.state!)
@@ -43,9 +48,158 @@ const risk = (p: Proposal) => p.shares * (p.entry - p.stop)
 const reward = (p: Proposal) => p.shares * (p.target - p.entry)
 const age = (p: Proposal) => Math.round((Date.now() - p.createdAt) / 60000)
 const confirmFlatten = ref(false)
+
+// ---- Results: tiles, the P&L chart and a card per bot
+const pnl = computed(() => s.value.pnl)
+const sign = (v: number | null | undefined) => ((v ?? 0) > 0 ? 'up' : (v ?? 0) < 0 ? 'down' : '')
+/** Every bot in settings (on ones first), then bots that only exist in the results (deleted since they traded). */
+const botIds = computed(() => {
+  const bots = Object.entries(s.value.settings.bots)
+  const ids = [...bots.filter(([, b]) => b.enabled), ...bots.filter(([, b]) => !b.enabled)].map(([id]) => id)
+  return [...ids, ...Object.keys(pnl.value.byBot).filter((id) => !ids.includes(id))]
+})
+// Colours follow settings order, so a bot keeps its colour when others are turned on or off.
+const colorOf = (id: string) => {
+  const order = [...Object.keys(s.value.settings.bots), ...Object.keys(pnl.value.byBot).filter((x) => !(x in s.value.settings.bots))]
+  return botColor(Math.max(0, order.indexOf(id)))
+}
+
+const range = ref<Range>('1D')
+const hist = ref<PnlHistory | null>(null)
+const week = ref<PnlHistory | null>(null)
+const histErr = ref<string | null>(null)
+const loading = ref(false)
+async function loadHistory() {
+  loading.value = true
+  try {
+    const [h, w] = await Promise.all([call<PnlHistory>('GET', `/pnl?range=${range.value}`), range.value === '1W' ? null : call<PnlHistory>('GET', '/pnl?range=1W')])
+    hist.value = h
+    week.value = w ?? h
+    histErr.value = null
+  } catch (e) {
+    histErr.value = (e as Error).message
+  } finally {
+    loading.value = false
+  }
+}
+let histTimer: ReturnType<typeof setInterval> | undefined
+onMounted(() => {
+  void loadHistory()
+  histTimer = setInterval(() => void loadHistory(), 60_000)
+})
+onUnmounted(() => clearInterval(histTimer))
+watch(range, () => void loadHistory())
+const series = computed(() => {
+  const h = hist.value
+  if (!h) return []
+  const order = botIds.value.filter((id) => id in h.names)
+  const names = Object.fromEntries([...order, ...Object.keys(h.names).filter((id) => !order.includes(id))].map((id) => [id, h.names[id]]))
+  return seriesFrom(h.points, names, colorOf)
+})
+const spark = (id: string) => (week.value?.points ?? []).filter((p) => id in p.byBot).map((p) => p.byBot[id])
+const cards = computed(() =>
+  botIds.value.map((id) => {
+    const bs = s.value.settings.bots[id]
+    const res = pnl.value.byBot[id]
+    return { id, name: bs?.name ?? res?.name ?? 'Deleted bot', on: bs ? bs.enabled : null, strategy: bs && strategyById(bs.strategy)?.name !== bs.name ? (strategyById(bs.strategy)?.name ?? '') : '', pnl: res ?? emptyPnl(), color: colorOf(id) }
+  }),
+)
+const openCount = computed(() => s.value.ib.positions.filter((p) => p.shares !== 0).length)
 </script>
 
 <template>
+  <section class="tiles" aria-label="Results">
+    <div class="tile">
+      <div class="label">P&amp;L, all bots</div>
+      <div class="value num" :class="sign(pnl.total.total)">{{ signed(pnl.total.total) }}</div>
+      <div class="sub num">Booked {{ signed(pnl.total.booked) }} · Open {{ signed(pnl.total.open) }}</div>
+    </div>
+    <div class="tile">
+      <div class="label">Today</div>
+      <div class="value num" :class="sign(s.ib.dayPnl)">{{ signed(s.ib.dayPnl) }}</div>
+      <div class="sub">{{ s.ib.status === 'connected' ? 'Whole account, from TWS' : 'Connect to TWS to see today' }}</div>
+    </div>
+    <div class="tile">
+      <div class="label">Open positions</div>
+      <div class="value num">{{ openCount }}</div>
+      <div class="sub num">{{ usd(exposure, 0) }} of {{ usd(s.settings.limits.maxTotal, 0) }}</div>
+    </div>
+    <div class="tile">
+      <div class="label">Account</div>
+      <div class="value acct">{{ pnl.account ?? '–' }}</div>
+      <div class="sub">
+        <template v-if="s.ib.status === 'connected'">{{ s.ib.paper ? 'Paper account' : 'Live account' }}</template>
+        <template v-else-if="pnl.account">History of {{ pnl.account }}; TWS is off</template>
+        <template v-else>Connect to TWS to start recording results</template>
+      </div>
+    </div>
+  </section>
+  <section class="stack">
+    <h2>Proposals <span class="muted small">(waiting for you)</span></h2>
+    <p v-if="!openProps.length" class="muted small">None right now. Intraday proposals expire after {{ s.settings.limits.proposalTtlMin }} minutes, because the price moves on; swing proposals stay open until 3:58 pm ET.</p>
+    <article v-for="p in openProps" :key="p.id" class="card stack proposal">
+      <div class="row">
+        <h3>{{ p.symbol }} <span class="muted small">· {{ botName(s.settings, p.bot, p.strategy) }} · {{ p.style }}</span></h3>
+        <span class="small muted">{{ age(p) }} min ago</span>
+      </div>
+      <div class="nums num">
+        <div><small class="muted">Buy</small><strong>{{ p.shares }} @ {{ usd(p.entry) }}</strong><small class="muted">{{ usd(p.shares * p.entry, 0) }}</small></div>
+        <div><small class="muted">Stop</small><strong>{{ usd(p.stop) }}</strong><small class="loss">risk {{ usd(risk(p), 0) }}</small></div>
+        <div><small class="muted">Target</small><strong>{{ usd(p.target) }}</strong><small class="gain">+{{ usd(reward(p), 0) }}</small></div>
+      </div>
+      <ul class="why small">
+        <li v-for="(w, i) in p.why" :key="i">{{ w }}</li>
+        <li v-if="p.style === 'intraday'">Closed at market at 3:55 pm ET if neither the stop nor the target is hit</li>
+      </ul>
+      <p class="small muted">Bars from {{ p.source }}. The buy is a limit up to {{ s.settings.entryBufferPct }}% above the entry, with the stop and target attached.</p>
+      <div v-if="results[p.id] && !results[p.id].ok" class="note note--bad small" role="alert">
+        <div v-for="(b, i) in results[p.id].blocks" :key="i">{{ b }}</div>
+      </div>
+      <div class="row">
+        <button class="btn btn--primary" :disabled="pending === p.id || s.settings.halted" @click="approve(p)">{{ pending === p.id ? 'Checking…' : 'Approve and send' }}</button>
+        <button class="btn" @click="reject(p)">Skip</button>
+      </div>
+    </article>
+    <details v-if="recent.length" class="card">
+      <summary class="small">Recent decisions</summary>
+      <div class="scroll">
+        <table>
+          <tbody>
+            <tr v-for="p in recent" :key="p.id">
+              <td>{{ time(p.createdAt) }}</td>
+              <td>{{ p.symbol }}</td>
+              <td>{{ botName(s.settings, p.bot, p.strategy) }}</td>
+              <td class="num">{{ p.shares }} @ {{ usd(p.entry) }}</td>
+              <td>{{ p.status }}</td>
+              <td class="muted">{{ p.note }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </details>
+  </section>
+  <section class="card stack" aria-labelledby="pnl-h">
+    <div class="row">
+      <h2 id="pnl-h">Profit and loss</h2>
+      <div class="seg" role="group" aria-label="Time range">
+        <button v-for="r in RANGES" :key="r" type="button" :aria-pressed="range === r" @click="range = r">{{ r }}</button>
+      </div>
+    </div>
+    <p v-if="!hist && loading" class="muted small" role="status">Loading the chart…</p>
+    <LineChart v-if="hist" :series="series" :from="hist.from" :to="hist.to" />
+    <p v-if="histErr" class="note note--bad small row" role="alert">
+      <span>The chart couldn't be loaded: {{ histErr }}</span>
+      <button class="btn btn--sm" @click="loadHistory">Try again</button>
+    </p>
+    <p class="small muted">After commissions. A point is saved every 5 minutes while the market is open and once after the close; the right-hand end is now.</p>
+  </section>
+  <section class="stack" aria-labelledby="bots-h">
+    <h2 id="bots-h">Bots</h2>
+    <p v-if="!cards.length" class="muted small">No bots yet. Add one on the Bots tab.</p>
+    <div class="botgrid">
+      <BotCard v-for="c in cards" :key="c.id" v-bind="c" :spark="spark(c.id)" />
+    </div>
+  </section>
   <section class="grid">
     <div class="card stack">
       <h2>Connection</h2>
@@ -100,50 +254,6 @@ const confirmFlatten = ref(false)
     </div>
   </section>
 
-  <section class="stack">
-    <h2>Proposals <span class="muted small">(waiting for you)</span></h2>
-    <p v-if="!openProps.length" class="muted small">None right now. Intraday proposals expire after {{ s.settings.limits.proposalTtlMin }} minutes, because the price moves on; swing proposals stay open until 3:58 pm ET.</p>
-    <article v-for="p in openProps" :key="p.id" class="card stack proposal">
-      <div class="row">
-        <h3>{{ p.symbol }} <span class="muted small">· {{ botName(s.settings, p.bot, p.strategy) }} · {{ p.style }}</span></h3>
-        <span class="small muted">{{ age(p) }} min ago</span>
-      </div>
-      <div class="nums num">
-        <div><small class="muted">Buy</small><strong>{{ p.shares }} @ {{ usd(p.entry) }}</strong><small class="muted">{{ usd(p.shares * p.entry, 0) }}</small></div>
-        <div><small class="muted">Stop</small><strong>{{ usd(p.stop) }}</strong><small class="loss">risk {{ usd(risk(p), 0) }}</small></div>
-        <div><small class="muted">Target</small><strong>{{ usd(p.target) }}</strong><small class="gain">+{{ usd(reward(p), 0) }}</small></div>
-      </div>
-      <ul class="why small">
-        <li v-for="(w, i) in p.why" :key="i">{{ w }}</li>
-        <li v-if="p.style === 'intraday'">Closed at market at 3:55 pm ET if neither the stop nor the target is hit</li>
-      </ul>
-      <p class="small muted">Bars from {{ p.source }}. The buy is a limit up to {{ s.settings.entryBufferPct }}% above the entry, with the stop and target attached.</p>
-      <div v-if="results[p.id] && !results[p.id].ok" class="note note--bad small" role="alert">
-        <div v-for="(b, i) in results[p.id].blocks" :key="i">{{ b }}</div>
-      </div>
-      <div class="row">
-        <button class="btn btn--primary" :disabled="pending === p.id || s.settings.halted" @click="approve(p)">{{ pending === p.id ? 'Checking…' : 'Approve and send' }}</button>
-        <button class="btn" @click="reject(p)">Skip</button>
-      </div>
-    </article>
-    <details v-if="recent.length" class="card">
-      <summary class="small">Recent decisions</summary>
-      <div class="scroll">
-        <table>
-          <tbody>
-            <tr v-for="p in recent" :key="p.id">
-              <td>{{ time(p.createdAt) }}</td>
-              <td>{{ p.symbol }}</td>
-              <td>{{ botName(s.settings, p.bot, p.strategy) }}</td>
-              <td class="num">{{ p.shares }} @ {{ usd(p.entry) }}</td>
-              <td>{{ p.status }}</td>
-              <td class="muted">{{ p.note }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </details>
-  </section>
 
   <section class="card stack">
     <div class="row">
@@ -184,9 +294,25 @@ const confirmFlatten = ref(false)
 </template>
 
 <style scoped>
+.botgrid {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+  align-items: start;
+}
+.acct {
+  font-size: 1.25rem;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 640px) {
+  .tile .value.acct {
+    font-size: 1rem;
+    line-height: 1.9;
+  }
+}
 .grid {
   display: grid;
-  gap: 14px;
+  gap: 16px;
   grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
 }
 h2 {
