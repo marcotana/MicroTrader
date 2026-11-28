@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { checkBudget, cleanSymbols, intradayLoad, parseIndexWikitext, resolveUniverse, sectorGroupId, type Group, type GroupKind } from './groups'
+import { checkBudget, cleanSymbols, intradayLoad, parseIndexWikitext, rankByDollarVolume, resolveUniverse, sectorGroupId, type Group, type GroupKind } from './groups'
+import type { Bar } from './types'
 
 const g = (id: string, symbols: string[], kind: GroupKind = 'custom', rows = 15): Group => ({
   id,
@@ -49,5 +50,27 @@ describe('groups', () => {
 
   it('names sector groups', () => {
     expect(sectorGroupId('Information Technology')).toBe('sp500-information-technology')
+  })
+})
+
+
+describe('most-traded groups', () => {
+  const days = (n: number, c: number, v: number): Bar[] => Array.from({ length: n }, (_, i) => ({ t: i * 864e5, o: c, h: c, l: c, c, v }))
+
+  it('ranks by 20-day dollar volume, not shares, and skips blocked and short histories', () => {
+    const bars = new Map<string, Bar[] | null>([
+      ['CHEAP', days(25, 1, 1_000_000)], // $1.0M a day on a million shares
+      ['PRICEY', days(25, 100, 20_000)], // $2.0M a day on 20,000 shares
+      ['MID', days(25, 10, 150_000)], // $1.5M, but blocked
+      ['SHORT', days(10, 100, 1e9)],
+      ['GONE', null],
+    ])
+    expect(rankByDollarVolume(bars, 2, new Set(['MID']))).toEqual(['PRICEY', 'CHEAP'])
+    expect(rankByDollarVolume(bars, 5, new Set())).toEqual(['PRICEY', 'MID', 'CHEAP'])
+  })
+
+  it('a most-traded group counts at its size in the intraday budget', () => {
+    const m = new Map([['t', { ...g('t', ['A', 'B']), kind: 'top' as const, top: { index: 'sp600' as const, n: 50 as const } }]])
+    expect(intradayLoad([{ groups: ['t'], extra: [], exclude: [] }], m)).toBe(50)
   })
 })

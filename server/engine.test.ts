@@ -854,3 +854,40 @@ describe('engine: loss rules', () => {
     expect((await e.checkRules(T(10)))[0]).toMatchObject({ reached: true, loss: -101 })
   })
 })
+
+
+describe('engine: most-traded groups', () => {
+  const daily = (c: number, v: number): Bar[] => Array.from({ length: 25 }, (_, i) => ({ t: Date.parse('2026-10-01T14:30:00Z') + i * 864e5, o: c, h: c, l: c, c, v }))
+  const NOW = Date.parse('2026-12-01T12:00:00Z') // 7:00 am ET, Tuesday
+
+  it('creates a most-traded group once, and builds it from Yahoo bars', async () => {
+    const db = openDb(':memory:')
+    const vols: Record<string, number> = { AAA: 1e5, BBB: 3e5, CCC: 2e5 }
+    const e = createEngine(db, fakeIb(), { fetchBars: async (s) => daily(10, vols[s]), pace: 0 })
+    db.putGroup({ ...db.getGroup('sp600')!, symbols: ['AAA', 'BBB', 'CCC'] })
+    const g = e.createGroup({ kind: 'top', index: 'sp600', n: 25 })
+    expect(g).toMatchObject({ id: 't-sp600-25', name: '25 most traded of S&P SmallCap 600', kind: 'top', top: { index: 'sp600', n: 25 } })
+    expect(() => e.createGroup({ kind: 'top', index: 'sp600', n: 25 })).toThrow('That group already exists.')
+    expect(() => e.createGroup({ kind: 'top', index: 'sp600', n: 30 })).toThrow()
+    await e.rebuildTop(NOW)
+    expect(db.getGroup('t-sp600-25')).toMatchObject({ symbols: ['BBB', 'CCC', 'AAA'], refreshedAt: NOW, note: null })
+  })
+
+  it('keeps the last list with a note when too many reads fail', async () => {
+    const db = openDb(':memory:')
+    const e = createEngine(db, fakeIb(), { fetchBars: async () => { throw new Error('Yahoo answered 429') }, pace: 0 })
+    db.putGroup({ ...db.getGroup('sp600')!, symbols: ['AAA', 'BBB', 'CCC'] })
+    e.createGroup({ kind: 'top', index: 'sp600', n: 25 })
+    db.putGroup({ ...db.getGroup('t-sp600-25')!, symbols: ['OLD'], refreshedAt: Date.parse('2026-11-30T12:00:00Z') })
+    await e.rebuildTop(NOW)
+    expect(db.getGroup('t-sp600-25')).toMatchObject({ symbols: ['OLD'], note: 'Rebuild failed 2026-12-01: 3 of 3 stocks could not be read from Yahoo; showing the list from 2026-11-30' })
+  })
+
+  it('a most-traded group survives a reload from the database', () => {
+    const db = openDb(':memory:')
+    const e = createEngine(db, fakeIb())
+    e.createGroup({ kind: 'top', index: 'sp500', n: 50 })
+    expect(db.getGroup('t-sp500-50')?.top).toEqual({ index: 'sp500', n: 50 })
+    expect(db.getGroup('mine')?.top ?? null).toBeNull()
+  })
+})

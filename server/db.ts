@@ -78,6 +78,7 @@ export const MIGRATIONS = [
    CREATE INDEX fills_trade ON fills (trade_id);
    ALTER TABLE trades ADD COLUMN account TEXT NOT NULL DEFAULT '';
    CREATE TABLE pnl_points (account TEXT NOT NULL, at INTEGER NOT NULL, by_bot TEXT NOT NULL, names TEXT NOT NULL, PRIMARY KEY (account, at));`,
+  `ALTER TABLE groups ADD COLUMN top TEXT;`,
 ]
 
 type Raw = Record<string, unknown>
@@ -108,6 +109,7 @@ const group = (r: Raw): Group => ({
   refreshedAt: r.refreshed_at == null ? null : Number(r.refreshed_at),
   note: (r.note as string) ?? null,
   scan: r.scan == null ? null : JSON.parse(String(r.scan)),
+  top: r.top == null ? null : JSON.parse(String(r.top)),
 })
 const trade = (r: Raw): TradeRow => ({
   id: String(r.id),
@@ -197,8 +199,8 @@ export function openDb(path: string) {
       return r ? group(r) : null
     },
     putGroup(g: Group) {
-      db.prepare('INSERT OR REPLACE INTO groups (id, name, kind, symbols, refreshed_at, note, scan) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
-        g.id, g.name, g.kind, JSON.stringify(g.symbols), g.refreshedAt, g.note, g.scan ? JSON.stringify(g.scan) : null,
+      db.prepare('INSERT OR REPLACE INTO groups (id, name, kind, symbols, refreshed_at, note, scan, top) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+        g.id, g.name, g.kind, JSON.stringify(g.symbols), g.refreshedAt, g.note, g.scan ? JSON.stringify(g.scan) : null, g.top ? JSON.stringify(g.top) : null,
       )
     },
     deleteGroup(id: string) {

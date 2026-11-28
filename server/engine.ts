@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { strategyById, strategyParams } from '../src/core/strategies.ts'
 import { CLOSE_MIN, OPEN_MIN, et, sessionVwap } from '../src/core/indicators.ts'
 import { checkOrder, proposalExpiry, sizeShares } from '../src/core/risk.ts'
-import { DAILY_SEEDS, INDEX_SOURCES, SECTORS, checkBudget, cleanSymbols, intradayLoad, resolveUniverse, sectorGroupId, type DailyScan, type Group, type Universe } from '../src/core/groups.ts'
+import { DAILY_SEEDS, INDEX_SOURCES, SECTORS, TOP_SIZES, checkBudget, cleanSymbols, intradayLoad, rankByDollarVolume, resolveUniverse, sectorGroupId, type DailyScan, type Group, type TopSpec, type Universe } from '../src/core/groups.ts'
 import { MARKET_SYMBOL, MY_WATCHLIST, START_WATCHLIST, botName, cleanSettings, migrateLegacy, type BotSettings, type Settings } from '../src/core/settings.ts'
 import { emptyPnl, summarize, tradeResult, type BotPnl, type TradeResult } from '../src/core/pnl.ts'
 import { WINDOW_LABEL, capUses, inMarket, spentSince, washBlocks, windowEnd, windowKey, windowLoss, windowStart, type CapUse, type LimitTrade } from '../src/core/limits.ts'
@@ -466,6 +466,62 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     return per
   }
 
+  // Daily bars from Yahoo, read once per symbol per day and shared by the swing shortlist and the most-traded groups.
+  // Failed reads aren't kept, so a later attempt reads them again.
+  const dayReads = new Map<string, Bar[]>()
+  let readsDay = ''
+  let reads = 0
+  async function dayRead(symbol: string, day: string): Promise<Bar[] | null> {
+    if (readsDay !== day) {
+      dayReads.clear()
+      readsDay = day
+    }
+    const hit = dayReads.get(symbol)
+    if (hit) return hit
+    const pace = opts.pace ?? 1500
+    if (reads++ && pace) await new Promise((r) => setTimeout(r, pace))
+    const b = await (opts.fetchBars ?? yahooBars)(symbol, '1d').catch(() => null)
+    if (b) dayReads.set(symbol, b)
+    return b
+  }
+
+  let topBuilding = false
+  let topTried = 0
+  const needsTop = (day: string) => db.listGroups().some((g) => g.kind === 'top' && (!g.refreshedAt || et(g.refreshedAt).day !== day))
+  /** Rebuilds each most-traded group from its index's members; a group keeps its last list when too many reads fail. */
+  async function rebuildTop(now = Date.now()) {
+    if (topBuilding) return
+    topBuilding = true
+    topTried = now
+    try {
+      const day = marketClock(now).day
+      const groups = groupMap()
+      const blocked = blockedSymbols(now)
+      for (const g of groups.values()) {
+        if (g.kind !== 'top' || !g.top) continue
+        const index = groups.get(g.top.index)
+        const members = index?.symbols ?? []
+        const bars = new Map<string, Bar[] | null>()
+        let failed = 0
+        for (const s of members) {
+          const b = await dayRead(s, day)
+          if (!b) failed++
+          bars.set(s, b)
+        }
+        if (!members.length || failed > members.length * 0.2) {
+          const reason = members.length ? `${failed} of ${members.length} stocks could not be read from Yahoo` : `the ${index?.name ?? g.top.index} list isn't downloaded yet`
+          const since = g.refreshedAt ? `showing the list from ${et(g.refreshedAt).day}` : 'no list yet'
+          db.putGroup({ ...g, note: `Rebuild failed ${day}: ${reason}; ${since}` })
+          log('warn', `${g.name}: ${reason}; kept the previous list`)
+          continue
+        }
+        db.putGroup({ ...g, symbols: rankByDollarVolume(bars, g.top.n, blocked), refreshedAt: now, note: null })
+      }
+    } finally {
+      topBuilding = false
+    }
+  }
+
   let building = false
   let shortlistTried = 0
   /**
@@ -501,11 +557,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
         for (const symbol of uni) {
           // Only stocks that can be bought are ranked, so every candidate is one the bot may trade.
           if (blocked.has(symbol)) continue
-          if (!read.has(symbol)) {
-            if (read.size && pace) await new Promise((r) => setTimeout(r, pace))
-            read.set(symbol, await fetchBars(symbol, '1d').catch(() => null))
-          }
-          const b = read.get(symbol)
+          const b = await dayRead(symbol, day)
           if (!b) failed++
           if (!b || b.length < 31) continue
           const score = bot.nearSetup ? bot.nearSetup(b, b.length - 1, p) : 0
@@ -529,7 +581,17 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
 
   // ---------------------------------------------------------------- groups the owner edits
   const groupName = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 60) : null)
-  function createGroup(b: { name?: unknown; symbols?: unknown }): Group {
+  function createGroup(b: { name?: unknown; symbols?: unknown; kind?: unknown; index?: unknown; n?: unknown }): Group {
+    if (b.kind === 'top') {
+      const src = INDEX_SOURCES.find((s) => s.id === b.index)
+      if (!src || !TOP_SIZES.includes(b.n as TopSpec['n'])) throw fail(400, 'Pick the S&P 500, 400 or 600 and 25, 50 or 100 stocks.')
+      const id = `t-${src.id}-${b.n}`
+      if (db.getGroup(id)) throw fail(409, 'That group already exists.')
+      const top = { index: src.id as TopSpec['index'], n: b.n as TopSpec['n'] }
+      const g: Group = { id, name: `${b.n} most traded of ${src.name}`, kind: 'top', symbols: [], refreshedAt: null, note: 'Not built yet: it is built each weekday from 6:00 am ET, or press Refresh.', scan: null, top }
+      db.putGroup(g)
+      return g
+    }
     const g: Group = { id: `c-${randomBytes(4).toString('hex')}`, name: groupName(b.name) ?? 'New group', kind: 'custom', symbols: cleanSymbols(b.symbols), refreshedAt: null, note: null, scan: null }
     db.putGroup(g)
     return g
@@ -563,7 +625,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
   function deleteGroup(id: string) {
     const g = db.getGroup(id)
     if (!g) throw fail(404, 'No such group')
-    if (g.kind !== 'custom') throw fail(400, 'Only your own groups can be deleted.')
+    if (g.kind !== 'custom' && g.kind !== 'top') throw fail(400, 'Only your own groups can be deleted.')
     const users = instances(settings).filter(({ bs }) => bs.groups.includes(id)).map(({ bs }) => bs.name)
     if (users.length) throw fail(409, `${users.join(', ')} ${users.length === 1 ? 'watches' : 'watch'} ${g.name}. Take it off ${users.length === 1 ? 'that bot' : 'those bots'} first.`)
     db.deleteGroup(id)
@@ -580,6 +642,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     if (!g) throw fail(404, 'No such group')
     if (g.kind === 'index') await refreshIndexes()
     else if (g.kind === 'daily') await rebuildDaily()
+    else if (g.kind === 'top') await rebuildTop()
     else throw fail(400, 'Your own groups change only when you edit them.')
     return db.getGroup(id)
   }
@@ -1022,6 +1085,8 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     const dow = et(Date.now()).dow
     if (dow >= 1 && dow <= 5 && clock.min >= SHORTLIST_FROM_MIN && clock.min < SWING_FROM_MIN && !building && Date.now() - shortlistTried > SHORTLIST_RETRY_MS && needsShortlist(clock.day))
       void buildShortlist().catch((e) => log('error', `Swing shortlist failed: ${(e as Error).message}`))
+    if (dow >= 1 && dow <= 5 && clock.min >= SHORTLIST_FROM_MIN && !topBuilding && Date.now() - topTried > SHORTLIST_RETRY_MS && needsTop(clock.day))
+      void rebuildTop().catch((e) => log('error', `Most-traded groups failed: ${(e as Error).message}`))
     if (indexTried !== clock.day && db.listGroups().some((g) => g.kind === 'index' && (!g.refreshedAt || Date.now() - g.refreshedAt > INDEX_MAX_AGE_MS))) {
       indexTried = clock.day
       void refreshIndexes().catch((e) => log('error', `Index list refresh failed: ${(e as Error).message}`))
@@ -1043,6 +1108,6 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     timer = null
   }
 
-  return { checkRules, updateSettings, limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
+  return { rebuildTop, checkRules, updateSettings, limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
 }
 export type Engine = ReturnType<typeof createEngine>

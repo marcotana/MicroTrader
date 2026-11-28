@@ -3,7 +3,15 @@
  * lists, and daily lists the TWS market scanner builds after the open. Shared by the server and the page.
  */
 
-export type GroupKind = 'index' | 'custom' | 'daily'
+import type { Bar } from './types'
+
+export type GroupKind = 'index' | 'custom' | 'daily' | 'top'
+/** A "most traded" group: the N stocks of an index with the most dollars traded a day over the last 20 sessions. */
+export interface TopSpec {
+  index: 'sp500' | 'sp400' | 'sp600'
+  n: 25 | 50 | 100
+}
+export const TOP_SIZES: TopSpec['n'][] = [25, 50, 100]
 export type ScanCode = 'TOP_OPEN_PERC_GAIN' | 'TOP_PERC_GAIN' | 'HOT_BY_VOLUME'
 
 /** The TWS market-scanner query behind a daily group. */
@@ -25,6 +33,8 @@ export interface Group {
   /** Why the list is what it is when something went wrong (a failed refresh, TWS not connected) */
   note: string | null
   scan: DailyScan | null
+  /** Set for a most-traded group; absent or null for the others */
+  top?: TopSpec | null
 }
 
 /** What one bot watches. */
@@ -78,13 +88,31 @@ export function intradayLoad(universes: Universe[], groups: ReadonlyMap<string, 
   const fixed = new Set<string>()
   const daily = new Set<string>()
   for (const u of universes) {
-    const steady = { ...u, groups: u.groups.filter((id) => groups.get(id)?.kind !== 'daily') }
+    const changing = (id: string) => groups.get(id)?.kind === 'daily' || groups.get(id)?.kind === 'top'
+    const steady = { ...u, groups: u.groups.filter((id) => !changing(id)) }
     for (const s of resolveUniverse(steady, groups)) fixed.add(s)
-    for (const id of u.groups) if (groups.get(id)?.kind === 'daily') daily.add(id)
+    for (const id of u.groups) if (changing(id)) daily.add(id)
   }
   let n = fixed.size
-  for (const id of daily) n += groups.get(id)?.scan?.rows ?? 0
+  for (const id of daily) n += groups.get(id)?.scan?.rows ?? groups.get(id)?.top?.n ?? 0
   return n
+}
+
+/**
+ * The `n` most traded stocks by average dollar volume (close × volume) over their last 20 daily bars, highest first.
+ * Stocks with fewer than 20 bars, unreadable ones and blocked ones are skipped, so the next ones take their place.
+ */
+export function rankByDollarVolume(bars: ReadonlyMap<string, Bar[] | null>, n: number, blocked: ReadonlySet<string> | ReadonlyMap<string, unknown>): string[] {
+  const scored: [string, number][] = []
+  for (const [symbol, b] of bars) {
+    if (!b || b.length < 20 || blocked.has(symbol)) continue
+    const last = b.slice(-20)
+    scored.push([symbol, last.reduce((a, x) => a + x.c * x.v, 0) / last.length])
+  }
+  return scored
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, n)
+    .map(([s]) => s)
 }
 
 /** Why the intraday bots' selection can't be saved, or null when it fits. */

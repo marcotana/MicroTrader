@@ -50,7 +50,7 @@ describe('db', () => {
     const db = openDb(':memory:')
     db.putGroup(daily)
     db.putGroup({ ...daily, id: 'mine', name: 'My watchlist', kind: 'custom', scan: null, refreshedAt: null, note: null })
-    expect(db.getGroup('d-gainers')).toEqual(daily)
+    expect(db.getGroup('d-gainers')).toEqual({ ...daily, top: null })
     expect(db.listGroups().map((g) => g.id).sort()).toEqual(['d-gainers', 'mine'])
     db.putGroup({ ...daily, symbols: ['CCC'] })
     expect(db.getGroup('d-gainers')?.symbols).toEqual(['CCC'])
