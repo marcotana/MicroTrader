@@ -1,7 +1,8 @@
 import { DatabaseSync } from 'node:sqlite'
-import { mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type { Group } from '../src/core/groups.ts'
+import { et } from '../src/core/indicators.ts'
 
 /** Settings, groups, proposals, trades and the activity log, in data/microtrader.db (not in git). */
 
@@ -11,7 +12,10 @@ export interface ProposalRow {
   /** It can't be approved after this, epoch ms */
   expiresAt: number
   symbol: string
+  /** The bot instance (settings.bots key) */
   bot: string
+  /** The strategy that bot ran, kept for history after the bot is deleted */
+  strategy: string
   style: 'intraday' | 'swing'
   /** Start of the bar the signal came from */
   barT: number
@@ -30,6 +34,7 @@ export interface TradeRow {
   id: string
   symbol: string
   bot: string
+  strategy: string
   style: 'intraday' | 'swing'
   shares: number
   limit: number
@@ -44,7 +49,7 @@ export interface TradeRow {
   timeExitSent: boolean
 }
 
-const MIGRATIONS = [
+export const MIGRATIONS = [
   `CREATE TABLE settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);
    CREATE TABLE proposals (
      id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, symbol TEXT NOT NULL, bot TEXT NOT NULL, style TEXT NOT NULL,
@@ -60,6 +65,10 @@ const MIGRATIONS = [
    CREATE TABLE daily_lists (group_id TEXT NOT NULL, day TEXT NOT NULL, symbols TEXT NOT NULL, PRIMARY KEY (group_id, day));
    ALTER TABLE proposals ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0;
    UPDATE proposals SET expires_at = created_at + 600000;`,
+  `ALTER TABLE proposals ADD COLUMN strategy TEXT NOT NULL DEFAULT '';
+   UPDATE proposals SET strategy = bot;
+   ALTER TABLE trades ADD COLUMN strategy TEXT NOT NULL DEFAULT '';
+   UPDATE trades SET strategy = bot;`,
 ]
 
 type Raw = Record<string, unknown>
@@ -69,6 +78,7 @@ const prop = (r: Raw): ProposalRow => ({
   expiresAt: Number(r.expires_at),
   symbol: String(r.symbol),
   bot: String(r.bot),
+  strategy: String(r.strategy),
   style: r.style as ProposalRow['style'],
   barT: Number(r.bar_t),
   entry: Number(r.entry),
@@ -94,6 +104,7 @@ const trade = (r: Raw): TradeRow => ({
   id: String(r.id),
   symbol: String(r.symbol),
   bot: String(r.bot),
+  strategy: String(r.strategy),
   style: r.style as TradeRow['style'],
   shares: Number(r.shares),
   limit: Number(r.lim),
@@ -113,6 +124,11 @@ export function openDb(path: string) {
   const db = new DatabaseSync(path)
   db.exec('PRAGMA journal_mode = WAL;')
   const v = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
+  // The owner's trade history: an existing file is copied before any migration touches it.
+  if (path !== ':memory:' && v > 0 && v < MIGRATIONS.length) {
+    const to = `${dirname(path)}/backup-${et(Date.now()).day}-v${v}.db`.replace(/\\/g, '/')
+    if (!existsSync(to)) db.exec(`VACUUM INTO '${to.replace(/'/g, "''")}'`)
+  }
   for (let i = v; i < MIGRATIONS.length; i++) db.exec(`BEGIN; ${MIGRATIONS[i]} PRAGMA user_version = ${i + 1}; COMMIT;`)
 
   return {
@@ -126,8 +142,8 @@ export function openDb(path: string) {
     },
 
     addProposal(p: ProposalRow) {
-      db.prepare('INSERT INTO proposals (id, created_at, expires_at, symbol, bot, style, bar_t, entry, stop, target, shares, why, source, status, note, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
-        p.id, p.createdAt, p.expiresAt, p.symbol, p.bot, p.style, p.barT, p.entry, p.stop, p.target, p.shares, JSON.stringify(p.why), p.source, p.status, p.note, p.decidedAt,
+      db.prepare('INSERT INTO proposals (id, created_at, expires_at, symbol, bot, strategy, style, bar_t, entry, stop, target, shares, why, source, status, note, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        p.id, p.createdAt, p.expiresAt, p.symbol, p.bot, p.strategy, p.style, p.barT, p.entry, p.stop, p.target, p.shares, JSON.stringify(p.why), p.source, p.status, p.note, p.decidedAt,
       )
     },
     /** Whether this bot already proposed this symbol off this bar (one proposal per signal). */
@@ -174,8 +190,8 @@ export function openDb(path: string) {
     },
 
     addTrade(t: TradeRow) {
-      db.prepare('INSERT INTO trades (id, symbol, bot, style, shares, lim, stop, target, order_ids, opened_at, day, status, exit_note, closed_at, time_exit_sent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
-        t.id, t.symbol, t.bot, t.style, t.shares, t.limit, t.stop, t.target, JSON.stringify(t.orderIds), t.openedAt, t.day, t.status, t.exitNote, t.closedAt, t.timeExitSent ? 1 : 0,
+      db.prepare('INSERT INTO trades (id, symbol, bot, strategy, style, shares, lim, stop, target, order_ids, opened_at, day, status, exit_note, closed_at, time_exit_sent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        t.id, t.symbol, t.bot, t.strategy, t.style, t.shares, t.limit, t.stop, t.target, JSON.stringify(t.orderIds), t.openedAt, t.day, t.status, t.exitNote, t.closedAt, t.timeExitSent ? 1 : 0,
       )
     },
     listTrades(limit = 100): TradeRow[] {
