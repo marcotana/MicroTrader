@@ -1,26 +1,12 @@
 import { atr14, marketLine, minutesIn, money, plan, vwapOf, x } from './bots'
-import { OPEN_MIN, dayStart, et } from './indicators'
-import type { Bar, Profile, Strategy } from './types'
+import { OPEN_MIN, cached, closes, dayStart, et, sma } from './indicators'
+import type { Bar, Strategy } from './types'
 
 /*
  * The newer strategies: momentum and gap-and-go (aggressive, intraday), a pullback to the 50-day average and a 200-day
  * trend follower (conservative, swing), and dividend payers on a pullback (income, swing). Like the first five, none
  * is known to be profitable; the Backtest page measures them and they start turned off.
  */
-
-/** Placeholder until the rules land: never signals. */
-const pending = (id: string, name: string, timeframe: Strategy['timeframe'], style: Strategy['style'], suggests: Profile): Strategy => ({
-  id,
-  name,
-  timeframe,
-  style,
-  suggests,
-  summary: '',
-  rules: [],
-  params: [],
-  defaults: {},
-  evaluate: () => null,
-})
 
 /** Average volume of the bar at the same time of day over up to 10 earlier sessions, or null with fewer than 3. */
 function usualVolume(bars: Bar[], i: number, s: number): number | null {
@@ -136,8 +122,176 @@ export const gapAndGo: Strategy = {
     ])
   },
 }
-export const sma50Pullback = pending('sma50pull', 'Pullback to the 50-day average', '1d', 'swing', 'conservative')
-export const trend200 = pending('trend200', '200-day trend follower', '1d', 'swing', 'conservative')
-export const dividendPullback: Strategy = { ...pending('dividend', 'Dividend payer on a pullback', '1d', 'swing', 'income'), needsDividends: true }
+const smaOf = (bars: Bar[], n: number) => cached(bars, `sma${n}`, () => sma(closes(bars), n))
+const highestClose = (c: number[], from: number, to: number) => Math.max(...c.slice(Math.max(0, from), to))
+const YEAR_MS = 365 * 864e5
+
+/** Dividends paid over the year to bar i as a percent of its close; null with under a year of bars. Never reads past i. */
+export function trailingYield(bars: Bar[], i: number): number | null {
+  if (bars[i].t - bars[0].t < YEAR_MS) return null
+  let sum = 0
+  for (let j = i; j >= 0 && bars[j].t > bars[i].t - YEAR_MS; j--) sum += bars[j].div ?? 0
+  return (sum / bars[i].c) * 100
+}
+
+/** Up-trend for the pullback strategy: the 50-day average above the 200-day, price above the 200-day. */
+function pullTrend(bars: Bar[], i: number) {
+  const c = closes(bars)
+  const s50 = smaOf(bars, 50)
+  const s200 = smaOf(bars, 200)
+  return i >= 210 && s50[i] > s200[i] && c[i] > s200[i] && s50[i] > s50[i - 10]
+}
+
+export const sma50Pullback: Strategy = {
+  id: 'sma50pull',
+  name: 'Pullback to the 50-day average',
+  timeframe: '1d',
+  style: 'swing',
+  suggests: 'conservative',
+  presets: { aggressive: { touchPct: 3, rr: 2.5 } },
+  summary: 'In a healthy up-trend, buys when the price dips back to its 50-day average and closes above it again: a common place for buyers to step in.',
+  rules: [
+    'Up-trend: the 50-day average is above the 200-day and still rising, and the price is above the 200-day',
+    'The stock was at least 3% above its 50-day average in the last 10 days, then dipped to within 1.5% of it',
+    'Buy near the close when it closes back above the average, up on the day',
+    'Stop 1.5 ATR under the dip; target 2× the risk; sell on a close well below the average, or after 20 days',
+  ],
+  params: [
+    { key: 'touchPct', label: 'Dip reaches within this % of the average', min: 0, max: 5, step: 0.25, hint: '' },
+    { key: 'extPct', label: 'Was this % above the average in the last 10 days', min: 0, max: 10, step: 0.5, hint: 'Skips stocks that hug the average' },
+    { key: 'atrStop', label: 'Stop, ATRs under the dip', min: 0.5, max: 4, step: 0.25, hint: '' },
+    { key: 'rr', label: 'Target, × the risk', min: 1, max: 5, step: 0.25, hint: '' },
+    { key: 'hold', label: 'Most days held', min: 5, max: 60, step: 1, hint: '' },
+  ],
+  defaults: { touchPct: 1.5, extPct: 3, atrStop: 1.5, rr: 2, hold: 20 },
+  evaluate(bars, i, p) {
+    if (!pullTrend(bars, i)) return null
+    const c = closes(bars)
+    const s = smaOf(bars, 50)[i]
+    const b = bars[i]
+    if (highestClose(c, i - 10, i) < s * (1 + p.extPct / 100)) return null
+    if (!(b.l <= s * (1 + p.touchPct / 100) && c[i] > s && c[i] > c[i - 1])) return null
+    const a = atr14(bars)[i]
+    if (!Number.isFinite(a)) return null
+    return plan(c[i], Math.min(b.l, s) - p.atrStop * a, p.rr, [
+      `Up-trend: the 50-day average (${money(s)}) is above the 200-day (${money(smaOf(bars, 200)[i])}) and rising`,
+      `Dipped to the 50-day average and closed back above it at ${money(c[i])}`,
+    ])
+  },
+  exitAt(bars, i) {
+    const a = atr14(bars)[i]
+    return closes(bars)[i] < smaOf(bars, 50)[i] - a ? 'Closed well below the 50-day average' : null
+  },
+  maxHold: (p) => p.hold,
+  nearSetup(bars, i, p) {
+    if (!pullTrend(bars, i)) return null
+    const s = smaOf(bars, 50)[i]
+    if (closes(bars)[i] < s) return null
+    const d = ((bars[i].l - s) / s) * 100 - p.touchPct
+    return d > 8 ? null : Math.max(0, d)
+  },
+}
+
+export const trend200: Strategy = {
+  id: 'trend200',
+  name: '200-day trend follower',
+  timeframe: '1d',
+  style: 'swing',
+  suggests: 'conservative',
+  presets: { aggressive: { breakout: 20, rr: 4 } },
+  summary: 'Rides long up-trends: buys a close at a new 55-day high while the 200-day average is rising, and holds until the price falls back under its 50-day average.',
+  rules: [
+    'The price is above its 200-day average, and that average is higher than a month ago',
+    'Buy near the close when it closes above every close of the last 55 days',
+    'Stop 3 ATR below the entry; a far target (3× the risk); sell on a close below the 50-day average, or after 60 days',
+  ],
+  params: [
+    { key: 'breakout', label: 'New high over this many days', min: 20, max: 120, step: 5, hint: '' },
+    { key: 'atrStop', label: 'Stop, ATRs below entry', min: 1.5, max: 6, step: 0.25, hint: '' },
+    { key: 'rr', label: 'Target, × the risk', min: 1.5, max: 6, step: 0.25, hint: '' },
+    { key: 'exitSma', label: 'Sell below this day average', min: 20, max: 100, step: 5, hint: '' },
+    { key: 'hold', label: 'Most days held', min: 20, max: 120, step: 5, hint: '' },
+  ],
+  defaults: { breakout: 55, atrStop: 3, rr: 3, exitSma: 50, hold: 60 },
+  evaluate(bars, i, p) {
+    if (i < 220) return null
+    const c = closes(bars)
+    const s200 = smaOf(bars, 200)
+    if (!(c[i] > s200[i] && s200[i] > s200[i - 20])) return null
+    const hi = highestClose(c, i - p.breakout, i)
+    if (!(c[i] > hi)) return null
+    const a = atr14(bars)[i]
+    if (!Number.isFinite(a)) return null
+    return plan(c[i], c[i] - p.atrStop * a, p.rr, [
+      `Closed at ${money(c[i])}, above every close of the last ${p.breakout} days (${money(hi)})`,
+      `Above a rising 200-day average (${money(s200[i])})`,
+    ])
+  },
+  exitAt(bars, i, p) {
+    return closes(bars)[i] < smaOf(bars, p.exitSma)[i] ? `Closed below the ${p.exitSma}-day average` : null
+  },
+  maxHold: (p) => p.hold,
+  nearSetup(bars, i, p) {
+    if (i < 220) return null
+    const c = closes(bars)
+    if (!(c[i] > smaOf(bars, 200)[i])) return null
+    const gap = ((highestClose(c, i - p.breakout, i) - c[i]) / c[i]) * 100
+    return gap > 10 ? null : Math.max(0, gap)
+  },
+}
+
+export const dividendPullback: Strategy = {
+  id: 'dividend',
+  name: 'Dividend payer on a pullback',
+  timeframe: '1d',
+  style: 'swing',
+  suggests: 'income',
+  needsDividends: true,
+  presets: { conservative: { minYield: 3, atrStop: 3 } },
+  summary: 'Buys steady dividend payers in an up-trend after a 5% pullback, once they turn up again, and holds for days to weeks. Dividends paid while holding add to the return.',
+  rules: [
+    'Paid 2.5% to 12% of its price in dividends over the last year (from Yahoo; a stock whose dividends can’t be read is skipped)',
+    'Above its 200-day average, and at least 5% below its highest close of the last 20 days',
+    'Buy near the close on a day it closes up',
+    'Stop 2.5 ATR below the entry; target 2× the risk; sell when it is back at its 20-day high above the entry, or after 30 days',
+  ],
+  params: [
+    { key: 'minYield', label: 'Lowest yield, % a year', min: 0.5, max: 8, step: 0.25, hint: '' },
+    { key: 'maxYield', label: 'Highest yield, % a year', min: 6, max: 20, step: 0.5, hint: 'Very high yields often mean trouble' },
+    { key: 'pullPct', label: 'Pullback from the 20-day high, %', min: 2, max: 15, step: 0.5, hint: '' },
+    { key: 'atrStop', label: 'Stop, ATRs below entry', min: 1, max: 5, step: 0.25, hint: '' },
+    { key: 'rr', label: 'Target, × the risk', min: 1, max: 4, step: 0.25, hint: '' },
+    { key: 'hold', label: 'Most days held', min: 10, max: 60, step: 1, hint: '' },
+  ],
+  defaults: { minYield: 2.5, maxYield: 12, pullPct: 5, atrStop: 2.5, rr: 2, hold: 30 },
+  evaluate(bars, i, p) {
+    const y = trailingYield(bars, i)
+    if (y == null || y < p.minYield || y > p.maxYield) return null
+    const c = closes(bars)
+    if (i < 200 || !(c[i] > smaOf(bars, 200)[i])) return null
+    const hi = highestClose(c, i - 20, i)
+    const drop = ((hi - c[i]) / hi) * 100
+    if (drop < p.pullPct || !(c[i] > c[i - 1])) return null
+    const a = atr14(bars)[i]
+    if (!Number.isFinite(a)) return null
+    return plan(c[i], c[i] - p.atrStop * a, p.rr, [
+      `Pays about ${y.toFixed(1)}% a year in dividends`,
+      `${drop.toFixed(1)}% below its 20-day high of ${money(hi)}, and up today`,
+      'Above its 200-day average',
+    ])
+  },
+  exitAt(bars, i, _p, entry) {
+    const c = closes(bars)
+    return c[i] >= highestClose(c, i - 20, i) && c[i] > entry ? 'Back at its 20-day high' : null
+  },
+  maxHold: (p) => p.hold,
+  nearSetup(bars, i, p) {
+    const y = trailingYield(bars, i)
+    const c = closes(bars)
+    if (y == null || y < p.minYield || y > p.maxYield || i < 200 || !(c[i] > smaOf(bars, 200)[i])) return null
+    const hi = highestClose(c, i - 20, i)
+    return Math.max(0, p.pullPct - ((hi - c[i]) / hi) * 100)
+  },
+}
 
 export const MORE_STRATEGIES: Strategy[] = [momentum, gapAndGo, sma50Pullback, trend200, dividendPullback]

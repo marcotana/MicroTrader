@@ -8,7 +8,7 @@ import type { Bar, Strategy, Timeframe } from '../src/core/types.ts'
 import type { Db } from './db.ts'
 import type { Ib } from './ib.ts'
 import { downloadIndexGroups } from './indexes.ts'
-import { completed, mergeBars, yahooBars } from './yahoo.ts'
+import { completed, mergeBars, withDividends, yahooBars, yahooDividends, type Dividend } from './yahoo.ts'
 
 /**
  * The bots' runtime: scans the watchlist, turns signals into proposals, sends an approved proposal as a bracket order
@@ -75,7 +75,7 @@ function seedGroups(db: Db): unknown {
 }
 
 /** `pace`: milliseconds between Yahoo requests while building shortlists (tests pass 0). */
-export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBars; pace?: number } = {}) {
+export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBars; fetchDividends?: typeof yahooDividends; pace?: number } = {}) {
   const knownGroups = () => new Set(db.listGroups().map((g) => g.id))
   const stored = seedGroups(db)
   let settings: Settings = cleanSettings(stored, knownGroups())
@@ -126,8 +126,10 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
    * Bars from TWS when connected, else Yahoo; cached briefly so one scan reads each symbol once. After the first TWS
    * read of the day only the last hour (5-minute) or week (daily) is asked for and merged in, so each request is small.
    */
-  async function bars(symbol: string, tf: Timeframe, maxAgeMs = 50_000): Promise<{ bars: Bar[]; source: string }> {
-    const key = `${symbol}:${tf}`
+  async function bars(symbol: string, tf: Timeframe, maxAgeMs = 50_000, o: { dividends?: boolean } = {}): Promise<{ bars: Bar[]; source: string }> {
+    // Bars with dividends merged in are cached apart, so an income bot never gets bars read without them.
+    const withDivs = !!o.dividends && tf === '1d'
+    const key = `${symbol}:${tf}${withDivs ? ':div' : ''}`
     const hit = cache.get(key)
     if (hit && Date.now() - hit.at < maxAgeMs) return hit
     let out: { bars: Bar[]; source: string } | null = null
@@ -144,9 +146,31 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
       }
     }
     out ??= { bars: await (opts.fetchBars ?? yahooBars)(symbol, tf), source: 'Yahoo (unofficial, may lag)' }
+    if (withDivs && out.source === 'IBKR') out = { ...out, bars: withDividends(out.bars, await dividends(symbol)) }
     cache.set(key, { at: Date.now(), ...out })
     status.sources[symbol] = out.source
     return out
+  }
+
+  const divCache = new Map<string, { day: string; divs: Dividend[] }>()
+  const divFailLogged = new Set<string>()
+  /** A symbol's dividends from Yahoo, read once a day. A failure is logged once a day and thrown, so the symbol is skipped. */
+  async function dividends(symbol: string): Promise<Dividend[]> {
+    const day = et(Date.now()).day
+    const hit = divCache.get(symbol)
+    if (hit?.day === day) return hit.divs
+    try {
+      const divs = await (opts.fetchDividends ?? yahooDividends)(symbol)
+      divCache.set(symbol, { day, divs })
+      return divs
+    } catch (e) {
+      const msg = `Dividends for ${symbol} couldn't be read (${(e as Error).message}); income bots skip it`
+      if (!divFailLogged.has(`${day}:${symbol}`)) {
+        divFailLogged.add(`${day}:${symbol}`)
+        log('warn', msg)
+      }
+      throw new Error(msg)
+    }
   }
 
   /** Whether QQQ closed above its session VWAP on the bar starting at each time. */
@@ -361,7 +385,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
           if (busy.has(symbol)) continue
           seen.add(symbol)
           try {
-            const got = await bars(symbol, bot.timeframe)
+            const got = await bars(symbol, bot.timeframe, undefined, { dividends: bot.needsDividends })
             const list = completed(got.bars, bot.timeframe, now)
             const i = list.length - 1
             if (i < 30) continue

@@ -1,4 +1,52 @@
+import { et } from '../src/core/indicators.ts'
 import type { Bar, Timeframe } from '../src/core/types.ts'
+
+export interface Dividend {
+  /** Ex-date, epoch ms */
+  t: number
+  amount: number
+}
+type Chart = {
+  chart?: {
+    result?: {
+      timestamp?: number[]
+      indicators?: { quote?: { open?: (number | null)[]; high?: (number | null)[]; low?: (number | null)[]; close?: (number | null)[]; volume?: (number | null)[] }[] }
+      events?: { dividends?: Record<string, { amount?: number; date?: number }> }
+    }[]
+    error?: { description?: string } | null
+  }
+}
+const dividendsOf = (r: NonNullable<NonNullable<Chart['chart']>['result']>[number]): Dividend[] =>
+  Object.values(r.events?.dividends ?? {})
+    .filter((d) => typeof d.amount === 'number' && typeof d.date === 'number')
+    .map((d) => ({ t: d.date! * 1000, amount: d.amount! }))
+
+/**
+ * Daily bars with each dividend on the bar of its ex-date (or the next bar, when that day had none). Any `div` the
+ * bars already carry is replaced, so applying it again after merging new bars never counts a dividend twice.
+ */
+export function withDividends(bars: Bar[], divs: Dividend[]): Bar[] {
+  const at = new Map<number, number>()
+  for (const d of divs) {
+    const day = et(d.t).day
+    const k = bars.findIndex((b) => et(b.t).day >= day)
+    if (k >= 0) at.set(k, (at.get(k) ?? 0) + d.amount)
+  }
+  return bars.map((b, k) => {
+    const { div: _old, ...rest } = b
+    return at.has(k) ? { ...rest, div: at.get(k) } : rest
+  })
+}
+
+/** Two years of dividends from Yahoo's chart endpoint (unofficial). */
+export async function yahooDividends(symbol: string, f: typeof fetch = fetch): Promise<Dividend[]> {
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol(symbol))}?interval=1d&range=2y&events=div`
+  const res = await f(url, { headers: { 'User-Agent': 'Mozilla/5.0 (local research tool)' }, signal: AbortSignal.timeout(20_000) })
+  if (!res.ok) throw new Error(`Yahoo answered ${res.status} for ${symbol}`)
+  const r = ((await res.json()) as Chart).chart?.result?.[0]
+  if (!r) throw new Error(`No data for ${symbol}`)
+  return dividendsOf(r)
+}
 
 /**
  * Bars from Yahoo Finance's chart endpoint: unofficial and free, used for backtests (60 days of 5-minute bars, 2
@@ -9,13 +57,11 @@ import type { Bar, Timeframe } from '../src/core/types.ts'
 export const yahooSymbol = (s: string) => s.replace(/\./g, '-')
 
 export async function yahooBars(symbol: string, tf: Timeframe, f: typeof fetch = fetch): Promise<Bar[]> {
-  const q = tf === '5m' ? 'interval=5m&range=60d' : 'interval=1d&range=2y'
+  const q = tf === '5m' ? 'interval=5m&range=60d' : 'interval=1d&range=2y&events=div'
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol(symbol))}?${q}&includePrePost=false`
   const res = await f(url, { headers: { 'User-Agent': 'Mozilla/5.0 (local research tool)' }, signal: AbortSignal.timeout(20_000) })
   if (!res.ok) throw new Error(`Yahoo answered ${res.status} for ${symbol}`)
-  const j = (await res.json()) as {
-    chart?: { result?: { timestamp?: number[]; indicators?: { quote?: { open?: (number | null)[]; high?: (number | null)[]; low?: (number | null)[]; close?: (number | null)[]; volume?: (number | null)[] }[] } }[]; error?: { description?: string } | null }
-  }
+  const j = (await res.json()) as Chart
   const r = j.chart?.result?.[0]
   if (!r?.timestamp) throw new Error(j.chart?.error?.description ?? `No bars for ${symbol}`)
   const q0 = r.indicators?.quote?.[0] ?? {}
@@ -28,7 +74,7 @@ export async function yahooBars(symbol: string, tf: Timeframe, f: typeof fetch =
     if (o == null || h == null || l == null || c == null) return
     out.push({ t: ts * 1000, o, h, l, c, v: q0.volume?.[i] ?? 0 })
   })
-  return out
+  return tf === '1d' ? withDividends(out, dividendsOf(r)) : out
 }
 
 /** `base` with `tail` merged in by bar start: a bar at the same time is replaced, newer ones are appended. */

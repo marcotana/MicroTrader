@@ -87,7 +87,7 @@ export function createApi(root: string) {
     const all: BtTrade[] = []
     for (const symbol of symbols) {
       try {
-        const got = await engine.bars(symbol, bot.timeframe, 10 * 60_000)
+        const got = await engine.bars(symbol, bot.timeframe, 10 * 60_000, { dividends: bot.needsDividends })
         const r = backtest(bot, got.bars, p, s.limits, { ...BACKTEST_DEFAULTS, marketOk })
         all.push(...r.trades)
         rows.push({ symbol, source: got.source, stats: r.stats, trades: r.trades.slice(-40) })

@@ -246,6 +246,27 @@ describe('engine: bot instances', () => {
   })
 })
 
+describe('engine: dividends', () => {
+  it("an income bot skips a symbol whose dividends can't be read", async () => {
+    const db = openDb(':memory:')
+    db.putGroup(custom('c-x', ['AAA']))
+    const e = realEngine(db, fakeIb({ connected: true, bars: async () => dailyBars(true) }), { fetchDividends: async () => { throw new Error('Yahoo answered 429') } })
+    only(e, { dividend: { groups: ['c-x'] } })
+    await e.scan(true)
+    expect(db.listProposals()).toEqual([])
+    expect(db.listLog().map((l) => l.msg).join(' ')).toMatch(/Dividends for AAA couldn't be read \(Yahoo answered 429\)/)
+  })
+
+  it('keeps bars with and without dividends apart in the cache', async () => {
+    const db = openDb(':memory:')
+    let asked = 0
+    const e = realEngine(db, fakeIb({ connected: true, bars: async () => dailyBars(false) }), { fetchDividends: async () => (asked++, [{ t: dailyBars(false)[3].t, amount: 0.5 }]) })
+    await e.bars('AAA', '1d')
+    expect((await e.bars('AAA', '1d', 50_000, { dividends: true })).bars[3].div).toBe(0.5)
+    expect(asked).toBe(1)
+  })
+})
+
 describe('engine: scan limits', () => {
   const bar = (t: number, c: number): Bar => ({ t, o: c, h: c, l: c, c, v: 1 })
 
