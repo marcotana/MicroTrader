@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { BOTS, botParams } from '../src/core/bots.ts'
 import { CLOSE_MIN, OPEN_MIN, et, sessionVwap } from '../src/core/indicators.ts'
-import { checkOrder, sizeShares } from '../src/core/risk.ts'
+import { checkOrder, proposalExpiry, sizeShares } from '../src/core/risk.ts'
 import { DAILY_SEEDS, INDEX_SOURCES, SECTORS, cleanSymbols, sectorGroupId, type Group } from '../src/core/groups.ts'
 import { MARKET_SYMBOL, MY_WATCHLIST, START_WATCHLIST, cleanSettings, migrateLegacy, type Settings } from '../src/core/settings.ts'
 import type { Bar, Timeframe } from '../src/core/types.ts'
@@ -122,7 +122,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
             const sig = bot.evaluate(list, i, p, { marketOk: gauge.get(list[i].t) })
             if (!sig || db.hasProposal(bot.id, symbol, list[i].t)) continue
             const shares = sizeShares(sig.entry, sig.stop, settings.limits)
-            db.addProposal({ id: randomUUID(), createdAt: now, expiresAt: now + settings.limits.proposalTtlMin * 60_000, symbol, bot: bot.id, style: bot.style, barT: list[i].t, entry: sig.entry, stop: sig.stop, target: sig.target, shares, why: sig.why, source: got.source, status: 'open', note: null, decidedAt: null })
+            db.addProposal({ id: randomUUID(), createdAt: now, expiresAt: proposalExpiry(bot.style, now, settings.limits.proposalTtlMin), symbol, bot: bot.id, style: bot.style, barT: list[i].t, entry: sig.entry, stop: sig.stop, target: sig.target, shares, why: sig.why, source: got.source, status: 'open', note: null, decidedAt: null })
             log('info', `${bot.name}: ${symbol} at $${sig.entry.toFixed(2)}, stop $${sig.stop.toFixed(2)}, target $${sig.target.toFixed(2)}, ${shares} shares`)
             made++
           } catch (e) {
@@ -164,6 +164,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
         shares: p.shares,
         style: p.style,
         createdAt: p.createdAt,
+        expiresAt: p.expiresAt,
         now,
         lastPrice,
         paper: ib.state.paper,

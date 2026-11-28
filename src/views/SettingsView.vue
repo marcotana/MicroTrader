@@ -18,7 +18,7 @@ const fields: { key: keyof Limits; label: string; hint: string }[] = [
   { key: 'riskPerTrade', label: 'Risk per trade, $', hint: 'Lost if the stop is hit (before slippage)' },
   { key: 'dailyLoss', label: 'Daily loss stop, $', hint: 'No new orders once the day is down this much' },
   { key: 'maxTradesPerDay', label: 'Trades per day', hint: '' },
-  { key: 'proposalTtlMin', label: 'Proposal expires after, minutes', hint: '' },
+  { key: 'proposalTtlMin', label: 'Proposal expires after, minutes', hint: 'Intraday bots; swing proposals stay open until 3:58 pm ET' },
   { key: 'maxDriftPct', label: 'Price may move from the entry, %', hint: 'Before approval is refused as stale' },
 ]
 

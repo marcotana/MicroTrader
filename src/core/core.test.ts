@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { atr, ema, et, rsi, sessionVwap, sma } from './indicators'
-import { checkOrder, sizeShares, type GuardInput } from './risk'
+import { checkOrder, proposalExpiry, sizeShares, type GuardInput } from './risk'
 import { backtest } from './backtest'
 import { openingRangeBreakout, reboundSwing, rsi2Dip, vwapReclaim } from './bots'
 import { DEFAULT_LIMITS, type Bar } from './types'
@@ -32,13 +32,22 @@ describe('indicators', () => {
 })
 
 describe('sizing and the order guard', () => {
+  it('gives swing proposals until 3:58 pm ET', () => {
+    const at = Date.parse('2026-12-01T20:35:00Z') // 3:35 pm EST
+    expect(proposalExpiry('swing', at, 10)).toBe(Date.parse('2026-12-01T20:58:00Z'))
+    expect(proposalExpiry('swing', Date.parse('2026-07-01T19:35:00Z'), 10)).toBe(Date.parse('2026-07-01T19:58:00Z')) // EDT
+    expect(proposalExpiry('intraday', at, 10)).toBe(at + 600_000)
+    const late = Date.parse('2026-12-01T21:00:00Z')
+    expect(proposalExpiry('swing', late, 10)).toBe(late + 600_000)
+  })
+
   it('sizes by risk, capped by the position limit', () => {
     expect(sizeShares(10, 9, DEFAULT_LIMITS)).toBe(150) // $150 risk / $1
     expect(sizeShares(10, 9.9, DEFAULT_LIMITS)).toBe(200) // capped at $2,000
     expect(sizeShares(10, 10, DEFAULT_LIMITS)).toBe(0)
   })
 
-  const ok: GuardInput = { symbol: 'SOUN', entry: 10, stop: 9, shares: 150, style: 'intraday', createdAt: 0, now: 60_000, lastPrice: 10.02, paper: true, liveUnlocked: false, halted: false, dayPnl: 0, exposure: 0, tradesToday: 0, openSymbols: [], netLiq: 50_000, dayTrades5d: 0 }
+  const ok: GuardInput = { symbol: 'SOUN', entry: 10, stop: 9, shares: 150, style: 'intraday', createdAt: 0, expiresAt: 600_000, now: 60_000, lastPrice: 10.02, paper: true, liveUnlocked: false, halted: false, dayPnl: 0, exposure: 0, tradesToday: 0, openSymbols: [], netLiq: 50_000, dayTrades5d: 0 }
   it('passes a proposal inside every limit', () => {
     expect(checkOrder(ok, DEFAULT_LIMITS)).toEqual({ ok: true, blocks: [], warnings: [] })
   })
@@ -53,6 +62,9 @@ describe('sizing and the order guard', () => {
     expect(b({ tradesToday: 6 })).toMatch(/6 trades today/)
     expect(b({ openSymbols: ['SOUN'] })).toMatch(/already a position/)
     expect(b({ now: 11 * 60_000 })).toMatch(/minutes old/)
+    expect(checkOrder({ ...ok, style: 'swing', now: 20 * 60_000, expiresAt: 30 * 60_000 }, DEFAULT_LIMITS).ok).toBe(true)
+    const made = Date.parse('2026-12-01T20:35:00Z')
+    expect(b({ style: 'swing', createdAt: made, expiresAt: proposalExpiry('swing', made, 10), now: Date.parse('2026-12-01T20:59:00Z') })).toMatch(/expired at 3:58 pm ET/)
     expect(b({ lastPrice: 10.1 })).toMatch(/moved 1.00%/)
     expect(b({ netLiq: 10_000, dayTrades5d: 3 })).toMatch(/Pattern-day-trader/)
     expect(checkOrder({ ...ok, netLiq: 10_000, dayTrades5d: 1 }, DEFAULT_LIMITS).warnings[0]).toMatch(/Day trade 2 of 3/)

@@ -102,7 +102,7 @@ const confirmFlatten = ref(false)
 
   <section class="stack">
     <h2>Proposals <span class="muted small">(waiting for you)</span></h2>
-    <p v-if="!openProps.length" class="muted small">None right now. Proposals expire after {{ s.settings.limits.proposalTtlMin }} minutes, because the price moves on.</p>
+    <p v-if="!openProps.length" class="muted small">None right now. Intraday proposals expire after {{ s.settings.limits.proposalTtlMin }} minutes, because the price moves on; swing proposals stay open until 3:58 pm ET.</p>
     <article v-for="p in openProps" :key="p.id" class="card stack proposal">
       <div class="row">
         <h3>{{ p.symbol }} <span class="muted small">· {{ botById(p.bot)?.name ?? p.bot }} · {{ p.style }}</span></h3>
