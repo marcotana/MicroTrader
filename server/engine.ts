@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { BOTS, botParams } from '../src/core/bots.ts'
 import { CLOSE_MIN, OPEN_MIN, et, sessionVwap } from '../src/core/indicators.ts'
 import { checkOrder, sizeShares } from '../src/core/risk.ts'
-import { MARKET_SYMBOL, cleanSettings, defaultSettings, type Settings } from '../src/core/settings.ts'
+import { DAILY_SEEDS, INDEX_SOURCES, SECTORS, cleanSymbols, sectorGroupId, type Group } from '../src/core/groups.ts'
+import { MARKET_SYMBOL, MY_WATCHLIST, START_WATCHLIST, cleanSettings, migrateLegacy, type Settings } from '../src/core/settings.ts'
 import type { Bar, Timeframe } from '../src/core/types.ts'
 import type { Db } from './db.ts'
 import type { Ib } from './ib.ts'
@@ -31,15 +32,37 @@ export function marketClock(now = Date.now()): MarketClock {
 const TIME_EXIT_MIN = 15 * 60 + 55
 /** Swing bots are read near the close, so their daily bar is nearly final. */
 const SWING_FROM_MIN = 15 * 60 + 30
+/** Daily groups are rebuilt from the TWS scanner at these ET minutes: once the opening gaps are known, then mid-morning. */
+const DAILY_AT = [9 * 60 + 35, 10 * 60 + 30]
+
+/**
+ * Adds the groups every database needs (My watchlist, the daily lists, the index lists) without touching ones that
+ * exist, and moves a watchlist saved before groups existed into My watchlist. Returns the settings to start from.
+ */
+function seedGroups(db: Db): unknown {
+  const have = new Set(db.listGroups().map((g) => g.id))
+  const put = (g: Group) => have.has(g.id) || db.putGroup(g)
+  const { raw, watchlist } = migrateLegacy(db.getSetting('settings'))
+  put({ id: MY_WATCHLIST, name: 'My watchlist', kind: 'custom', symbols: watchlist ?? [...START_WATCHLIST], refreshedAt: null, note: null, scan: null })
+  if (watchlist) db.putSetting('settings', cleanSettings(raw))
+  DAILY_SEEDS.forEach(put)
+  const placeholder = (id: string, name: string): Group => ({ id, name, kind: 'index', symbols: [], refreshedAt: null, note: 'Not downloaded yet', scan: null })
+  for (const src of INDEX_SOURCES) {
+    put(placeholder(src.id, src.name))
+    if (src.id === 'sp500') for (const s of SECTORS) put(placeholder(sectorGroupId(s), `${src.name} · ${s}`))
+  }
+  return raw
+}
 
 export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBars } = {}) {
-  let settings: Settings = cleanSettings(db.getSetting('settings') ?? defaultSettings())
+  const knownGroups = () => new Set(db.listGroups().map((g) => g.id))
+  let settings: Settings = cleanSettings(seedGroups(db), knownGroups())
   const status = { lastScan: 0, scanning: false, lastError: null as string | null, sources: {} as Record<string, string> }
   const cache = new Map<string, { at: number; bars: Bar[]; source: string }>()
 
   const getSettings = () => settings
   function saveSettings(next: unknown) {
-    settings = cleanSettings(next)
+    settings = cleanSettings(next, knownGroups())
     db.putSetting('settings', settings)
     return settings
   }
@@ -246,7 +269,34 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     }
   }
 
+  /** Rebuilds every daily group from the TWS scanner; a group keeps its last list when the scanner can't answer. */
+  async function rebuildDaily(now = Date.now()) {
+    const clock = marketClock(now)
+    for (const g of db.listGroups()) {
+      if (g.kind !== 'daily' || !g.scan) continue
+      let symbols: string[] = []
+      let reason = 'TWS is not connected'
+      if (ib.state.status === 'connected') {
+        try {
+          symbols = cleanSymbols(await ib.scan(g.scan)).slice(0, g.scan.rows)
+          if (!symbols.length) reason = 'the scanner returned no stocks'
+        } catch (e) {
+          reason = (e as Error).message
+        }
+      }
+      if (symbols.length) {
+        db.putGroup({ ...g, symbols, refreshedAt: now, note: null })
+        db.putDailyList(g.id, clock.day, symbols)
+      } else {
+        const since = g.refreshedAt ? `showing the list from ${et(g.refreshedAt).day}` : 'no list yet'
+        db.putGroup({ ...g, note: `TWS scanner unavailable at ${clock.label} (${reason}); ${since}` })
+        log('warn', `${g.name}: ${reason}; kept the previous list`)
+      }
+    }
+  }
+
   let lastSlot = -1
+  let dailyDone = ''
   /** Every 20 s: expire stale proposals, follow TWS, time exits, and scan just after each 5-minute bar closes. */
   async function tick() {
     db.expireProposals(Date.now())
@@ -255,6 +305,11 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     const clock = marketClock()
     const slot = Math.floor(clock.min / 5)
     const secs = new Date().getSeconds()
+    const dueDaily = DAILY_AT.filter((m) => clock.min >= m).length
+    if (clock.open && dueDaily && dailyDone !== `${clock.day}:${dueDaily}`) {
+      dailyDone = `${clock.day}:${dueDaily}`
+      await rebuildDaily().catch((e) => log('error', `Daily lists failed: ${(e as Error).message}`))
+    }
     if (settings.scanner && !settings.halted && clock.open && slot !== lastSlot && secs >= 15) {
       lastSlot = slot
       await scan().catch((e) => log('error', `Scan failed: ${(e as Error).message}`))
@@ -267,6 +322,6 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     timer = null
   }
 
-  return { getSettings, saveSettings, status, bars, scan, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
+  return { getSettings, saveSettings, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
 }
 export type Engine = ReturnType<typeof createEngine>

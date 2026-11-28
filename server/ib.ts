@@ -1,5 +1,6 @@
-import { BarSizeSetting, ConnectionState, IBApiNext, MarketDataType, OrderAction, OrderType, Stock, TimeInForce, WhatToShow, type Order } from '@stoqey/ib'
+import { BarSizeSetting, ConnectionState, IBApiNext, Instrument, LocationCode, MarketDataType, OrderAction, OrderType, ScanCode, Stock, TimeInForce, WhatToShow, type Order } from '@stoqey/ib'
 import type { Subscription } from 'rxjs'
+import type { DailyScan } from '../src/core/groups.ts'
 import type { Bar, Timeframe } from '../src/core/types.ts'
 
 /**
@@ -206,6 +207,32 @@ export function createIb() {
   const cancel = (orderId: number) => need().cancelOrder(orderId)
   const cancelAll = () => need().cancelAllOrders()
 
-  return { state, connect, disconnect, bars, price, placeBracket, sellMarket, cancel, cancelAll }
+  /**
+   * The stocks a TWS market scan returns, best-ranked first: the first answer only, then the subscription ends.
+   * Scanner results don't count against the historical-data pacing limit.
+   */
+  function scan(sub: DailyScan): Promise<string[]> {
+    const a = api
+    if (!a || state.status !== 'connected') return Promise.reject(new Error('Not connected to TWS'))
+    return new Promise((resolve, reject) => {
+      let done = false
+      const finish = (fn: () => void) => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        queueMicrotask(() => s.unsubscribe())
+        fn()
+      }
+      const timer = setTimeout(() => finish(() => reject(new Error('The TWS scanner did not answer within 15 seconds'))), 15_000)
+      const s = a
+        .getMarketScanner({ instrument: Instrument.STK, locationCode: LocationCode.STK_US_MAJOR, scanCode: ScanCode[sub.scanCode], abovePrice: sub.abovePrice, belowPrice: sub.belowPrice, aboveVolume: sub.aboveVolume, numberOfRows: sub.rows })
+        .subscribe({
+          next: (u) => finish(() => resolve([...u.all.values()].sort((x, y) => x.rank - y.rank).map((r) => fromIb(r.contract.contract.symbol)))),
+          error: (e) => finish(() => reject(new Error((e as { error?: Error })?.error?.message ?? String(e)))),
+        })
+    })
+  }
+
+  return { state, connect, disconnect, bars, price, placeBracket, sellMarket, cancel, cancelAll, scan }
 }
 export type Ib = ReturnType<typeof createIb>
