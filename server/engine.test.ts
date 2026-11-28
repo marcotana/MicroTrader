@@ -611,3 +611,133 @@ describe('engine: editing groups', () => {
     expect(e.updateGroup('d-gainers', { scan: { scanCode: 'TOP_PERC_GAIN', abovePrice: 5, belowPrice: 50, aboveVolume: 1e6, rows: 60 } }).scan?.rows).toBe(50)
   })
 })
+
+describe('engine: caps and wash sales', () => {
+  const NAME = 'Oversold snap-back (RSI 2)'
+  let k = 0
+  const id8 = () => `${(++k).toString(16).padStart(8, '0')}-0000-4000-8000-000000000000`
+  const row = (f: Partial<TradeRow>): TradeRow => ({ id: id8(), symbol: 'ZZZ', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 10, limit: 10, stop: 9, target: 12, orderIds: [], openedAt: Date.now(), day: marketClock().day, status: 'working', exitNote: null, closedAt: null, timeExitSent: false, account: '', ...f })
+  /** A closed app trade in `symbol` that lost money a day ago. */
+  function lostOn(db: ReturnType<typeof openDb>, symbol: string) {
+    const t = row({ symbol, status: 'closed', openedAt: Date.now() - 2 * 864e5, closedAt: Date.now() - 864e5 })
+    db.addTrade(t)
+    db.addFill({ execId: `b${t.id}`, tradeId: t.id, side: 'BUY', shares: 10, price: 10, at: t.openedAt, commission: 1 })
+    db.addFill({ execId: `s${t.id}`, tradeId: t.id, side: 'SELL', shares: 10, price: 9, at: t.closedAt!, commission: 1 })
+  }
+  const dip = () => recorder((s) => (s === 'AAA' ? dailyBars(true) : []))
+  function approvalIb() {
+    return { ...fakeIb({ connected: true }), state: { status: 'connected', account: 'DU1', positions: [], orders: [], paper: true, dayPnl: 0, netLiq: 50_000 }, price: async () => 20, placeBracket: async () => [1, 2, 3] } as unknown as Ib
+  }
+  function proposal(db: ReturnType<typeof openDb>, symbol = 'AAA', shares = 10) {
+    const id = id8()
+    db.addProposal({ id, createdAt: Date.now(), expiresAt: Date.now() + 600_000, symbol, bot: 'rsi2', strategy: 'rsi2', style: 'swing', barT: 1, entry: 20, stop: 19, target: 22, shares, why: [], source: 'test', status: 'open', note: null, decidedAt: null })
+    return id
+  }
+
+  it('shrinks a proposal to fit the daily cap', async () => {
+    const db = openDb(':memory:')
+    db.putGroup(custom('c-x', ['AAA']))
+    db.addTrade(row({ shares: 30, limit: 10 })) // $300 sent today
+    const r = dip()
+    const e = createEngine(db, fakeIb(), { fetchBars: r.fetchBars })
+    only(e, { rsi2: { groups: ['c-x'] } })
+    e.saveSettings({ ...e.getSettings(), limits: { ...e.getSettings().limits, newPerDay: 500 } })
+    await e.scan(true)
+    const [p] = db.listProposals()
+    expect(p.shares).toBe(Math.floor(200 / (p.entry * 1.002)))
+  })
+
+  it('blocks approval over the bot budget with the reason', async () => {
+    const db = openDb(':memory:')
+    const t = row({ symbol: 'BBB', status: 'open', shares: 45 })
+    db.addTrade(t)
+    db.addFill({ execId: 'x1', tradeId: t.id, side: 'BUY', shares: 45, price: 20, at: t.openedAt, commission: 1 })
+    const e = realEngine(db, approvalIb())
+    const s = e.getSettings()
+    e.saveSettings({ ...s, bots: { ...s.bots, rsi2: { ...s.bots.rsi2, caps: { ...s.bots.rsi2.caps, budget: 1000 } } } })
+    const r = await e.approve(proposal(db))
+    expect(r.blocks).toContain(`${NAME}'s budget is $1,000; $900 is in the market and this needs $200.`)
+  })
+
+  it('blocks approval at the open-trade cap', async () => {
+    const db = openDb(':memory:')
+    db.addTrade(row({ symbol: 'BBB' }))
+    const e = realEngine(db, approvalIb())
+    const s = e.getSettings()
+    e.saveSettings({ ...s, bots: { ...s.bots, rsi2: { ...s.bots.rsi2, caps: { ...s.bots.rsi2.caps, maxOpen: 1 } } } })
+    expect((await e.approve(proposal(db))).blocks).toContain(`${NAME} already has 1 open trades (cap 1).`)
+  })
+
+  it('blocks approval of a wash-sale stock and names the dates', async () => {
+    const db = openDb(':memory:')
+    lostOn(db, 'AAA')
+    const e = realEngine(db, approvalIb())
+    e.saveSettings({ ...e.getSettings(), avoidWashSales: true })
+    const r = await e.approve(proposal(db))
+    expect(r.blocks.find((b) => b.startsWith('Buying AAA now would be a wash sale: it was sold at a loss on '))).toMatch(/; buys resume \w{3} \d{1,2}\.$/)
+  })
+
+  it('wash-sale blocking is off by default', async () => {
+    const db = openDb(':memory:')
+    lostOn(db, 'AAA')
+    const e = realEngine(db, approvalIb())
+    expect((await e.approve(proposal(db))).blocks.some((b) => b.includes('wash sale'))).toBe(false)
+  })
+
+  it('drops blocked stocks before the intraday cut, so the room goes to others', async () => {
+    const db = openDb(':memory:')
+    const syms = many('X', 31)
+    db.putGroup(custom('c-big', syms))
+    lostOn(db, syms[0])
+    const r = recorder()
+    const e = realEngine(db, fakeIb(), { fetchBars: r.fetchBars })
+    only(e, { orb: { groups: ['c-big'] } })
+    e.saveSettings({ ...e.getSettings(), avoidWashSales: true, scanLimits: { intraday: 30, swing: 40 } }, { check: false })
+    await e.scan(true)
+    const asked = new Set(r.asked.filter((s) => s !== 'QQQ'))
+    expect(asked.size).toBe(30)
+    expect(asked.has(syms[0])).toBe(false)
+    expect(asked.has(syms[30])).toBe(true)
+  })
+
+  it('daily lists skip blocked stocks and keep their size', async () => {
+    const db = openDb(':memory:')
+    const asked: DailyScan[] = []
+    lostOn(db, 'AAA')
+    const e = createEngine(db, fakeIb({ connected: true, scan: async (s) => (asked.push(s), ['AAA', 'BBB', 'CCC', 'DDD', 'EEE']) }))
+    e.saveSettings({ ...e.getSettings(), avoidWashSales: true }, { check: false })
+    const g = db.getGroup('d-gainers')!
+    db.putGroup({ ...g, scan: { ...g.scan!, rows: 3 } })
+    await e.rebuildDaily(AT_936)
+    expect(asked.find((s) => s.scanCode === g.scan!.scanCode)?.rows).toBe(13)
+    expect(db.getGroup('d-gainers')!.symbols).toEqual(['BBB', 'CCC', 'DDD'])
+  })
+
+  it('shows how much of each cap is used, and the blocked stocks', () => {
+    const db = openDb(':memory:')
+    db.addTrade(row({ shares: 30, limit: 10 }))
+    lostOn(db, 'AAA')
+    const e = realEngine(db, fakeIb())
+    const s = e.getSettings()
+    e.saveSettings({ ...s, avoidWashSales: true, limits: { ...s.limits, newPerDay: 500 }, bots: { ...s.bots, rsi2: { ...s.bots.rsi2, caps: { ...s.bots.rsi2.caps, budget: 1000 } } } })
+    const v = e.limitsView()
+    expect(v.all).toMatchObject([{ label: 'today', used: 300, cap: 500 }])
+    expect(v.bots.rsi2[0]).toMatchObject({ label: 'in the market', used: 300, cap: 1000, lifts: null })
+    expect(v.wash.map((w) => w.symbol)).toEqual(['AAA'])
+  })
+
+  it('a fully blocked group scans nothing and logs once', async () => {
+    const db = openDb(':memory:')
+    db.putGroup(custom('c-x', ['AAA']))
+    lostOn(db, 'AAA')
+    const r = dip()
+    const e = createEngine(db, fakeIb(), { fetchBars: r.fetchBars })
+    only(e, { rsi2: { groups: ['c-x'] } })
+    e.saveSettings({ ...e.getSettings(), avoidWashSales: true })
+    await e.scan(true)
+    await e.scan(true)
+    expect(r.asked.includes('AAA')).toBe(false)
+    expect(db.listProposals()).toEqual([])
+    expect(db.listLog().filter((l) => l.msg === `${NAME}: every stock it watches is blocked by the wash-sale rule`)).toHaveLength(1)
+  })
+})

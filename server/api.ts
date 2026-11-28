@@ -61,6 +61,7 @@ export function createApi(root: string) {
       trades: db.listTrades(),
       log: db.listLog(),
       pnl: engine.pnl(),
+      limits: engine.limitsView(),
     }
   }
 

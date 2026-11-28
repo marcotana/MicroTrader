@@ -5,6 +5,8 @@ import { checkOrder, proposalExpiry, sizeShares } from '../src/core/risk.ts'
 import { DAILY_SEEDS, INDEX_SOURCES, SECTORS, checkBudget, cleanSymbols, intradayLoad, resolveUniverse, sectorGroupId, type DailyScan, type Group, type Universe } from '../src/core/groups.ts'
 import { MARKET_SYMBOL, MY_WATCHLIST, START_WATCHLIST, botName, cleanSettings, migrateLegacy, type BotSettings, type Settings } from '../src/core/settings.ts'
 import { emptyPnl, summarize, tradeResult, type BotPnl, type TradeResult } from '../src/core/pnl.ts'
+import { WINDOW_LABEL, capUses, inMarket, spentSince, washBlocks, windowStart, type CapUse, type LimitTrade } from '../src/core/limits.ts'
+import type { LossWindow } from '../src/core/settings.ts'
 import type { Bar, Strategy, Timeframe } from '../src/core/types.ts'
 import type { Db } from './db.ts'
 import type { Ib } from './ib.ts'
@@ -95,6 +97,75 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
       const bot = strategyById(bs.strategy)
       return bot ? [{ id, bs, bot }] : []
     })
+  // ---- Spending caps and wash-sale blocks
+  const usd = (v: number) => `$${Math.round(v).toLocaleString('en-US')}`
+  const date = (t: number) => new Date(t).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'America/New_York' })
+  /** The account's trades with their results and TWS prices, for caps, rules and wash-sale blocks. */
+  function limitTrades(account = pnlAccount()): LimitTrade[] {
+    const trades = db.allTrades().filter((t) => !account || t.account === account || t.account === '')
+    const fills = db.fillsFor(trades.map((t) => t.id))
+    const price = (sym: string) => ib.state.positions.find((p) => p.symbol === sym)?.marketPrice ?? null
+    return trades.map((t) => {
+      const f = fills.get(t.id) ?? []
+      return { id: t.id, symbol: t.symbol, bot: t.bot, status: t.status, shares: t.shares, limit: t.limit, openedAt: t.openedAt, closedAt: t.closedAt, result: tradeResult(f), marketPrice: price(t.symbol), fills: f }
+    })
+  }
+  /** Stocks no bot may buy now because of the wash-sale rule; empty while the option is off. */
+  function blockedSymbols(now = Date.now(), trades?: LimitTrade[]): Map<string, { until: number; soldAt: number }> {
+    return settings.avoidWashSales ? washBlocks(trades ?? limitTrades(), now) : new Map()
+  }
+  const WINDOWS: LossWindow[] = ['day', 'week', 'month']
+  const CAP_WORD: Record<LossWindow, string> = { day: 'daily', week: 'weekly', month: 'monthly' }
+  /**
+   * The room a bot has under the all-bots and its own caps, and why an entry costing `cost` can't be sent. `room` is the
+   * smallest number of dollars left under any money cap (Infinity with none set).
+   */
+  function capCheck(botId: string, cost: number, now: number, trades: LimitTrade[]): { room: number; blocks: string[] } {
+    const blocks: string[] = []
+    let room = Infinity
+    const name = settings.bots[botId]?.name ?? botId
+    const mine = trades.filter((t) => t.bot === botId)
+    const caps = settings.bots[botId]?.caps
+    const money = (who: string, w: LossWindow, cap: number | null, list: LimitTrade[]) => {
+      if (cap == null) return
+      const left = cap - spentSince(list, windowStart(w, now))
+      room = Math.min(room, left)
+      if (cost > left + 0.01) blocks.push(`${who} would spend ${usd(cost)} ${WINDOW_LABEL[w]}; its ${CAP_WORD[w]} cap is ${usd(cap)} (${usd(Math.max(0, left))} left).`)
+    }
+    const l = settings.limits
+    money('All bots', 'day', l.newPerDay, trades)
+    money('All bots', 'week', l.newPerWeek, trades)
+    money('All bots', 'month', l.newPerMonth, trades)
+    if (caps) {
+      for (const w of WINDOWS) money(name, w, caps[w === 'day' ? 'perDay' : w === 'week' ? 'perWeek' : 'perMonth'], mine)
+      if (caps.budget != null) {
+        const held = inMarket(mine)
+        room = Math.min(room, caps.budget - held)
+        if (held + cost > caps.budget + 0.01) blocks.push(`${name}'s budget is ${usd(caps.budget)}; ${usd(held)} is in the market and this needs ${usd(cost)}.`)
+      }
+      const open = mine.filter((t) => t.status === 'working' || t.status === 'open').length
+      if (caps.maxOpen != null && open >= caps.maxOpen) blocks.push(`${name} already has ${open} open trades (cap ${caps.maxOpen}).`)
+      const today = mine.filter((t) => t.openedAt >= windowStart('day', now)).length
+      if (caps.maxTradesDay != null && today >= caps.maxTradesDay) blocks.push(`${name} already made ${today} trades today (cap ${caps.maxTradesDay}).`)
+    }
+    return { room, blocks }
+  }
+  const washReason = (symbol: string, b: { until: number; soldAt: number }) => `Buying ${symbol} now would be a wash sale: it was sold at a loss on ${date(b.soldAt)}; buys resume ${date(b.until)}.`
+  /** How much of every cap is used, and which stocks the wash-sale rule blocks, for the Dashboard. */
+  function limitsView(now = Date.now()): { all: CapUse[]; bots: Record<string, CapUse[]>; rules: unknown[]; wash: { symbol: string; until: number }[] } {
+    const trades = limitTrades()
+    const bots: Record<string, CapUse[]> = {}
+    for (const [id, bs] of Object.entries(settings.bots)) {
+      const mine = trades.filter((t) => t.bot === id)
+      const uses = capUses(mine, bs.caps, now)
+      if (bs.caps.budget != null) uses.unshift({ label: 'in the market', used: Math.round(inMarket(mine) * 100) / 100, cap: bs.caps.budget, lifts: null })
+      if (uses.length) bots[id] = uses
+    }
+    const wash = [...blockedSymbols(now, trades)].map(([symbol, b]) => ({ symbol, until: b.until })).sort((a, b) => a.symbol.localeCompare(b.symbol))
+    const l = settings.limits
+    return { all: capUses(trades, { perDay: l.newPerDay, perWeek: l.newPerWeek, perMonth: l.newPerMonth }, now), bots, rules: [], wash }
+  }
+
   const intradayUniverses = (s: Settings): Universe[] => instances(s).filter(({ bs, bot }) => bot.style === 'intraday' && bs.enabled).map(({ bs }) => bs)
   /**
    * Saves settings. Refused when the intraday bots would scan more than the budget; the kill switch and the live lock
@@ -193,9 +264,10 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
    * The symbols intraday bots may scan: all of them while within the budget. Over it (a daily list grew, say), the
    * first ones by name, logged once a day, so TWS's pacing limit is never broken.
    */
-  function intradayAllowed(day: string): Set<string> {
+  function intradayAllowed(day: string, blocked: ReadonlyMap<string, unknown> = new Map()): Set<string> {
     const groups = groupMap()
-    const all = [...new Set(intradayUniverses(settings).flatMap((u) => resolveUniverse(u, groups)))].sort()
+    // Blocked stocks are left out before the limit is applied, so the room goes to stocks that can be bought.
+    const all = [...new Set(intradayUniverses(settings).flatMap((u) => resolveUniverse(u, groups)))].filter((x) => !blocked.has(x)).sort()
     const limit = settings.scanLimits.intraday
     if (all.length > limit && cutLogged !== day) {
       cutLogged = day
@@ -226,15 +298,16 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
    * What each swing bot reads near the close: today's shortlist when it has one, else its whole universe. All swing
    * bots together read at most SWING_CAP symbols, best-ranked first.
    */
-  function swingCandidates(day: string): Map<string, string[]> {
+  function swingCandidates(day: string, blocked: ReadonlyMap<string, unknown> = new Map()): Map<string, string[]> {
     const groups = groupMap()
     const SWING_CAP = settings.scanLimits.swing
     const per = new Map<string, string[]>()
     for (const { id, bs, bot } of instances(settings)) {
       if (bot.style !== 'swing' || !bs?.enabled) continue
-      const uni = resolveUniverse(bs, groups)
-      const listed = uni.length > SWING_CAP ? currentEntry(id, uni, day) : undefined
-      if (listed) per.set(id, listed.symbols)
+      const all = resolveUniverse(bs, groups)
+      const listed = all.length > SWING_CAP ? currentEntry(id, all, day) : undefined
+      const uni = all.filter((x) => !blocked.has(x))
+      if (listed) per.set(id, listed.symbols.filter((x) => !blocked.has(x)))
       else {
         if (uni.length > SWING_CAP && !noShortlistLogged.has(`${day}:${id}`)) {
           noShortlistLogged.add(`${day}:${id}`)
@@ -285,7 +358,10 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
         const p = strategyParams(bot, bs.params)
         const scored: [string, number][] = []
         let failed = 0
+        const blocked = blockedSymbols(now)
         for (const symbol of uni) {
+          // Only stocks that can be bought are ranked, so every candidate is one the bot may trade.
+          if (blocked.has(symbol)) continue
           if (!read.has(symbol)) {
             if (read.size && pace) await new Promise((r) => setTimeout(r, pace))
             read.set(symbol, await fetchBars(symbol, '1d').catch(() => null))
@@ -380,14 +456,27 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     try {
       const busy = new Set([...db.activeTrades().map((t) => t.symbol), ...ib.state.positions.map((p) => p.symbol)])
       const gauge = await marketGauge().catch(() => new Map<number, boolean>())
-      const intraday = intradayAllowed(clock.day)
-      const swing = swingCandidates(clock.day)
+      const trades = limitTrades()
+      const blocked = blockedSymbols(now, trades)
+      const intraday = intradayAllowed(clock.day, blocked)
+      const swing = swingCandidates(clock.day, blocked)
       for (const { id, bs, bot } of instances(settings)) {
         if (!bs?.enabled) continue
         if (bot.style === 'intraday' && !clock.open && !force) continue
         if (bot.style === 'swing' && !force && !(clock.open && clock.min >= SWING_FROM_MIN)) continue
         const p = strategyParams(bot, bs.params)
-        const symbols = bot.style === 'swing' ? (swing.get(id) ?? []) : resolveUniverse(bs, groupMap()).filter((x) => intraday.has(x))
+        const caps = capCheck(id, 0, now, trades)
+        // Count caps (open trades, trades today) stop the bot for now; money caps shrink each proposal below.
+        if (caps.blocks.length) continue
+        const watched = resolveUniverse(bs, groupMap())
+        if (watched.length && watched.every((x) => blocked.has(x))) {
+          if (!allBlockedLogged.has(`${clock.day}:${id}`)) {
+            allBlockedLogged.add(`${clock.day}:${id}`)
+            log('warn', `${bs.name}: every stock it watches is blocked by the wash-sale rule`)
+          }
+          continue
+        }
+        const symbols = bot.style === 'swing' ? (swing.get(id) ?? []) : watched.filter((x) => intraday.has(x))
         for (const symbol of symbols) {
           if (busy.has(symbol)) continue
           seen.add(symbol)
@@ -400,7 +489,16 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
             if (bot.style === 'intraday' && (et(list[i].t).day !== clock.day || now - list[i].t > 12 * 60_000)) continue
             const sig = bot.evaluate(list, i, p, { marketOk: gauge.get(list[i].t) })
             if (!sig || db.hasProposal(id, symbol, list[i].t)) continue
-            const shares = sizeShares(sig.entry, sig.stop, { ...settings.limits, riskPerTrade: settings.limits.riskPerTrade * bs.riskMult })
+            const sized = sizeShares(sig.entry, sig.stop, { ...settings.limits, riskPerTrade: settings.limits.riskPerTrade * bs.riskMult })
+            // Made smaller to fit the room left under the spending caps, at the price the entry would be sent at.
+            const shares = Math.min(sized, Math.floor(caps.room / (sig.entry * (1 + settings.entryBufferPct / 100))))
+            if (shares < 1) {
+              if (!noRoomLogged.has(`${clock.day}:${id}`)) {
+                noRoomLogged.add(`${clock.day}:${id}`)
+                log('warn', `${bs.name}: no room left under its caps today`)
+              }
+              continue
+            }
             db.addProposal({ id: randomUUID(), createdAt: now, expiresAt: proposalExpiry(bot.style, now, settings.limits.proposalTtlMin), symbol, bot: id, strategy: bot.id, style: bot.style, barT: list[i].t, entry: sig.entry, stop: sig.stop, target: sig.target, shares, why: sig.why, source: got.source, status: 'open', note: null, decidedAt: null })
             log('info', `${bs.name}: ${symbol} at $${sig.entry.toFixed(2)}, stop $${sig.stop.toFixed(2)}, target $${sig.target.toFixed(2)}, ${shares} shares`)
             made++
@@ -430,6 +528,8 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     return pos + working
   }
 
+  const allBlockedLogged = new Set<string>()
+  const noRoomLogged = new Set<string>()
   let approving: Promise<unknown> = Promise.resolve()
   /** One approval at a time, so two proposals for one symbol can't both pass the one-trade-per-symbol guard. */
   function approve(id: string): Promise<{ ok: boolean; blocks: string[]; warnings: string[] }> {
@@ -472,6 +572,11 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
       settings.limits,
     )
     if (!clock.open) g.blocks.push('The market is closed; orders are sent during regular hours only.')
+    const trades = limitTrades()
+    const cost = p.shares * Math.round(p.entry * (1 + settings.entryBufferPct / 100) * 100) / 100
+    g.blocks.push(...capCheck(p.bot, cost, now, trades).blocks)
+    const wash = blockedSymbols(now, trades).get(p.symbol)
+    if (wash) g.blocks.push(washReason(p.symbol, wash))
     if (g.blocks.length) {
       log('warn', `Blocked ${p.symbol} (${p.bot}): ${g.blocks.join(' ')}`)
       return { ok: false, blocks: g.blocks, warnings: g.warnings }
@@ -741,7 +846,11 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
       let reason = 'TWS is not connected'
       if (ib.state.status === 'connected') {
         try {
-          symbols = cleanSymbols(await ib.scan(g.scan)).slice(0, g.scan.rows)
+          // Extra rows, so stocks the wash-sale rule blocks are replaced by the next ones and the list keeps its size.
+          const blocked = blockedSymbols(now)
+          symbols = cleanSymbols(await ib.scan({ ...g.scan, rows: g.scan.rows + 10 }))
+            .filter((x) => !blocked.has(x))
+            .slice(0, g.scan.rows)
           if (!symbols.length) reason = 'the scanner returned no stocks'
         } catch (e) {
           reason = (e as Error).message
@@ -800,6 +909,6 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     timer = null
   }
 
-  return { recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
+  return { limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
 }
 export type Engine = ReturnType<typeof createEngine>

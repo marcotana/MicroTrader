@@ -64,6 +64,20 @@ export interface PnlHistory {
   points: { at: number; byBot: Record<string, number> }[]
   names: Record<string, string>
 }
+/** How much of a cap is used (src/core/limits.ts). */
+export interface CapUse {
+  label: string
+  used: number
+  cap: number
+  lifts: number | null
+}
+export interface LimitsView {
+  all: CapUse[]
+  bots: Record<string, CapUse[]>
+  rules: unknown[]
+  wash: { symbol: string; until: number }[]
+}
+
 export interface AppState {
   settings: Settings
   ib: IbView
@@ -75,6 +89,7 @@ export interface AppState {
   trades: Trade[]
   log: { at: number; level: string; msg: string }[]
   pnl: PnlView
+  limits: LimitsView
 }
 export interface BacktestResult {
   bot: string
