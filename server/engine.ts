@@ -31,6 +31,8 @@ export function marketClock(now = Date.now()): MarketClock {
   return { open, min: e.min, day: e.day, label }
 }
 const TIME_EXIT_MIN = 15 * 60 + 55
+/** Swing trades whose exit rule fired, or that reached their holding limit, are sold from 3:50 pm ET. */
+const SWING_EXIT_MIN = 15 * 60 + 50
 /** Swing bots are read near the close, so their daily bar is nearly final. */
 const SWING_FROM_MIN = 15 * 60 + 30
 /** Daily groups are rebuilt from the TWS scanner at these ET minutes: once the opening gaps are known, then mid-morning. */
@@ -517,6 +519,91 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     }
   }
 
+  let exiting = false
+  const exitChecked = new Set<string>()
+  const exitResent = new Set<string>()
+  const exitWarned = new Set<string>()
+  /**
+   * 3:50 pm ET: a swing trade held since an earlier day is sold at market when its strategy's exit rule fires on today's
+   * bar, or once it has been held its most days, the same rules the backtest uses. Its stop and target are cancelled
+   * first. Runs whatever the kill switch, scanner or bot switch say: these are exits from trades already approved.
+   * An exit that didn't fill (still held on a later day, no sell order working) is sent again, once a day.
+   */
+  async function swingExits(now = Date.now()) {
+    const clock = marketClock(now)
+    if (exiting || !clock.open || clock.min < SWING_EXIT_MIN || ib.state.status !== 'connected') return
+    exiting = true
+    try {
+      for (const t of db.activeTrades()) {
+        if (t.style !== 'swing' || t.status !== 'open' || t.day === clock.day) continue
+        const held = ib.state.positions.find((p) => p.symbol === t.symbol && p.shares > 0)
+        const ref = `mt:${t.id.slice(0, 8)}:exit`
+        const key = `${clock.day}:${t.id}`
+        if (t.timeExitSent) {
+          const selling = ib.state.orders.some((o) => o.symbol === t.symbol && o.action === 'SELL' && !/Filled|Cancel/i.test(o.status))
+          if (held && !selling && !exitResent.has(key)) {
+            exitResent.add(key)
+            log('error', `Swing exit for ${t.symbol} didn't fill; selling again`)
+            await ib.sellMarket(t.symbol, Math.min(held.shares, t.shares), ref).catch((e) => log('error', `Swing exit for ${t.symbol} failed: ${(e as Error).message}`))
+          }
+          continue
+        }
+        if (!held || exitChecked.has(key)) continue
+        exitChecked.add(key)
+        const bs = settings.bots[t.bot]
+        const strat = strategyById(bs?.strategy ?? t.strategy)
+        if (!strat) continue
+        const p = strategyParams(strat, bs?.params)
+        let list: Bar[]
+        try {
+          list = (await bars(t.symbol, '1d', 50_000, { dividends: strat.needsDividends })).bars
+        } catch (e) {
+          exitChecked.delete(key) // try again on the next tick
+          warnOnce(key, `Swing exit check for ${t.symbol} couldn't read bars (${(e as Error).message}); trying again`)
+          continue
+        }
+        const i = list.length - 1
+        if (i < 0 || et(list[i].t).day !== clock.day) {
+          exitChecked.delete(key)
+          warnOnce(key, `Swing exit check for ${t.symbol} skipped: the latest daily bar is from ${i < 0 ? 'nowhere' : et(list[i].t).day}; trying again`)
+          continue
+        }
+        const k = list.findIndex((b) => et(b.t).day === t.day)
+        if (k < 0) {
+          warnOnce(key, `Swing exit check for ${t.symbol} skipped: no daily bar for the entry day ${t.day}`)
+          continue
+        }
+        const maxHold = strat.maxHold?.(p) ?? Infinity
+        const why = strat.exitAt?.(list, i, p, t.limit) ?? (i - k >= maxHold ? `Held ${maxHold} days` : null)
+        if (!why) continue
+        for (const id of t.orderIds) {
+          try {
+            ib.cancel(id)
+          } catch {
+            /* already done */
+          }
+        }
+        const n = Math.min(held.shares, t.shares)
+        try {
+          await ib.sellMarket(t.symbol, n, ref)
+        } catch (e) {
+          exitChecked.delete(key)
+          log('error', `Swing exit for ${t.symbol} failed (${(e as Error).message}); its stop and target are cancelled, trying again`)
+          continue
+        }
+        db.updateTrade(t.id, { timeExitSent: true, exitNote: why })
+        log('order', `Swing exit: ${t.symbol}, ${why}, sold ${n} at market`)
+      }
+    } finally {
+      exiting = false
+    }
+  }
+  function warnOnce(key: string, msg: string) {
+    if (exitWarned.has(key)) return
+    exitWarned.add(key)
+    log('warn', msg)
+  }
+
   /**
    * Kill switch: no new orders, the scanner off, and every entry that hasn't filled cancelled. Positions keep their
    * stops and targets (cancelling those would leave them unprotected); Flatten sells them.
@@ -581,6 +668,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     db.expireProposals(Date.now())
     syncTrades()
     await timeExits().catch((e) => log('error', `Time exit failed: ${(e as Error).message}`))
+    await swingExits().catch((e) => log('error', `Swing exits failed: ${(e as Error).message}`))
     const clock = marketClock()
     const slot = Math.floor(clock.min / 5)
     const secs = new Date().getSeconds()
@@ -608,6 +696,6 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     timer = null
   }
 
-  return { getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
+  return { swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
 }
 export type Engine = ReturnType<typeof createEngine>

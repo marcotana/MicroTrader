@@ -4,7 +4,7 @@ import { sizeShares } from '../src/core/risk.ts'
 import type { BotSettings } from '../src/core/settings.ts'
 import type { DailyScan, Group } from '../src/core/groups.ts'
 import type { Bar, Timeframe } from '../src/core/types.ts'
-import { openDb } from './db.ts'
+import { openDb, type TradeRow } from './db.ts'
 import { createEngine as realEngine, marketClock } from './engine.ts'
 import type { Ib } from './ib.ts'
 
@@ -264,6 +264,91 @@ describe('engine: dividends', () => {
     await e.bars('AAA', '1d')
     expect((await e.bars('AAA', '1d', 50_000, { dividends: true })).bars[3].div).toBe(0.5)
     expect(asked).toBe(1)
+  })
+})
+
+describe('engine: swing exits', () => {
+  const AT_351 = Date.parse('2026-12-03T20:51:00Z') // 3:51 pm EST, a Thursday
+  /** Daily bars ending on `end`, one a day. */
+  const daysTo = (end: string, closes: number[]): Bar[] => closes.map((c, k) => ({ t: Date.parse(`${end}T14:30:00Z`) - (closes.length - 1 - k) * 864e5, o: c, h: c + 0.2, l: c - 0.2, c, v: 1e6 }))
+  const swingTrade = (day: string, f: Partial<TradeRow> = {}): TradeRow => ({ id: 'tr-123456789', symbol: 'AAA', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 50, limit: 10, stop: 8, target: 14, orderIds: [11, 12, 13], openedAt: 1, day, status: 'open', exitNote: null, closedAt: null, timeExitSent: false, ...f })
+  function exitIb(bars: Bar[], o: { connected?: boolean; slow?: number } = {}) {
+    const calls = { cancel: [] as number[], sell: [] as [string, number, string][] }
+    const ib = {
+      state: { status: o.connected === false ? 'off' : 'connected', positions: [{ symbol: 'AAA', shares: 40, avgCost: 10 }], orders: [], paper: true, dayPnl: 0, netLiq: 50_000 },
+      scan: async () => [],
+      bars: async () => (o.slow ? await new Promise((r) => setTimeout(r, o.slow)) : null, bars),
+      price: async () => null,
+      cancel: (id: number) => calls.cancel.push(id),
+      sellMarket: async (sym: string, n: number, ref: string) => void calls.sell.push([sym, n, ref]),
+    } as unknown as Ib
+    return { ib, calls }
+  }
+  const up = daysTo('2026-12-03', [...Array(29).fill(10), 11]) // last close above the 5-day average
+  const down = daysTo('2026-12-03', Array.from({ length: 30 }, (_, k) => 20 - k * 0.1))
+
+  it('sells a swing trade whose exit rule fired', async () => {
+    const db = openDb(':memory:')
+    const { ib, calls } = exitIb(up)
+    const e = realEngine(db, ib)
+    db.addTrade(swingTrade('2026-12-02'))
+    await e.swingExits(AT_351)
+    expect(calls.cancel).toEqual([11, 12, 13])
+    expect(calls.sell).toEqual([['AAA', 40, 'mt:tr-12345:exit']])
+    expect(db.listTrades()[0]).toMatchObject({ timeExitSent: true, exitNote: 'Closed above the 5-day average' })
+  })
+
+  it('sells after the holding limit', async () => {
+    const db = openDb(':memory:')
+    const { ib, calls } = exitIb(down)
+    const e = realEngine(db, ib)
+    db.addTrade(swingTrade('2026-11-23'))
+    await e.swingExits(AT_351)
+    expect(calls.sell).toHaveLength(1)
+    expect(db.listTrades()[0].exitNote).toBe('Held 7 days')
+  })
+
+  it('leaves a trade opened today alone, and does nothing without TWS', async () => {
+    const db = openDb(':memory:')
+    const a = exitIb(up)
+    db.addTrade(swingTrade('2026-12-03'))
+    await realEngine(db, a.ib).swingExits(AT_351)
+    expect(a.calls.sell).toEqual([])
+    const db2 = openDb(':memory:')
+    const b = exitIb(up, { connected: false })
+    db2.addTrade(swingTrade('2026-12-02'))
+    await realEngine(db2, b.ib).swingExits(AT_351)
+    expect(b.calls.sell).toEqual([])
+  })
+
+  it('sells once when two checks overlap', async () => {
+    const db = openDb(':memory:')
+    const { ib, calls } = exitIb(up, { slow: 30 })
+    const e = realEngine(db, ib)
+    db.addTrade(swingTrade('2026-12-02'))
+    await Promise.all([e.swingExits(AT_351), e.swingExits(AT_351), e.swingExits(AT_351 + 20_000)])
+    expect(calls.sell).toHaveLength(1)
+  })
+
+  it("resends an exit that didn't fill, once a day", async () => {
+    const db = openDb(':memory:')
+    const { ib, calls } = exitIb(up)
+    const e = realEngine(db, ib)
+    db.addTrade(swingTrade('2026-11-30', { timeExitSent: true, exitNote: 'Closed above the 5-day average' }))
+    await e.swingExits(AT_351)
+    await e.swingExits(AT_351 + 60_000)
+    expect(calls.sell).toEqual([['AAA', 40, 'mt:tr-12345:exit']])
+    expect(db.listLog().map((l) => l.msg)).toContain("Swing exit for AAA didn't fill; selling again")
+  })
+
+  it('skips when the latest daily bar is not today', async () => {
+    const db = openDb(':memory:')
+    const { ib, calls } = exitIb(daysTo('2026-12-02', [...Array(29).fill(10), 11]))
+    const e = realEngine(db, ib)
+    db.addTrade(swingTrade('2026-11-30'))
+    await e.swingExits(AT_351)
+    expect(calls.sell).toEqual([])
+    expect(db.listLog().map((l) => l.msg).join(' ')).toMatch(/Swing exit check for AAA skipped: the latest daily bar is from 2026-12-02/)
   })
 })
 
