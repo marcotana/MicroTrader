@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { existsSync, mkdtempSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { MIGRATIONS, openDb, type ProposalRow } from './db.ts'
+import { MIGRATIONS, openDb, type ProposalRow, type TradeRow } from './db.ts'
 
 const daily: Group = {
   id: 'd-gainers',
@@ -72,5 +72,56 @@ describe('db', () => {
     expect(db.getProposal('a')?.expiresAt).toBe(1000)
     expect(db.expireProposals(1001)).toBe(1)
     expect(db.getProposal('a')?.status).toBe('expired')
+  })
+  it('migration 4 keeps existing trades, with an empty account', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mt-db-'))
+    const path = join(dir, 'microtrader.db')
+    const old = new DatabaseSync(path)
+    old.exec(`${MIGRATIONS.slice(0, 3).join(' ')} PRAGMA user_version = 3;`)
+    old.exec(`INSERT INTO trades (id, symbol, bot, strategy, style, shares, lim, stop, target, order_ids, opened_at, day, status)
+              VALUES ('t1', 'AAA', 'rsi2', 'rsi2', 'swing', 5, 10, 9, 12, '[]', 1, '2026-11-27', 'open');`)
+    old.close()
+    const db = openDb(path)
+    expect(db.listTrades()[0]).toMatchObject({ id: 't1', account: '' })
+    db.close()
+  })
+
+  const trade = (id: string, account = 'DU1'): TradeRow => ({
+    id, symbol: 'AAA', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 5, limit: 10, stop: 9, target: 12, orderIds: [], openedAt: 1,
+    day: '2026-12-01', status: 'open', exitNote: null, closedAt: null, timeExitSent: false, account,
+  })
+
+  it('fills are stored once', () => {
+    const db = openDb(':memory:')
+    const f = { execId: 'x1', tradeId: 't1', side: 'BUY' as const, shares: 5, price: 10, at: 1, commission: 1 }
+    expect(db.addFill(f)).toBe(true)
+    expect(db.addFill(f)).toBe(false)
+    expect(db.fillsFor(['t1', 't2']).get('t1')).toEqual([f])
+    expect(db.fillsFor(['t2']).get('t2')).toBeUndefined()
+  })
+
+  it('finds a trade by its order reference', () => {
+    const db = openDb(':memory:')
+    db.addTrade(trade('ab12cd34-0000-4000-8000-000000000000'))
+    expect(db.tradeByRef('ab12cd34')?.id).toBe('ab12cd34-0000-4000-8000-000000000000')
+    expect(db.tradeByRef('ffffffff')).toBeUndefined()
+    db.addTrade(trade('ab12cd34-1111-4000-8000-000000000000'))
+    expect(db.tradeByRef('ab12cd34')).toBeUndefined() // two match: neither is trusted
+  })
+
+  it('keeps P&L points per account', () => {
+    const db = openDb(':memory:')
+    expect(db.lastAccount()).toBeNull()
+    db.addTrade(trade('t1', 'DU1'))
+    expect(db.lastAccount()).toBe('DU1')
+    db.addPnlPoint('DU1', 20, { a: 2 }, { a: 'A' })
+    db.addPnlPoint('DU1', 10, { a: 1 }, { a: 'A' })
+    db.addPnlPoint('U2', 30, { b: 5 }, { b: 'B' })
+    expect(db.pnlPoints('DU1', 0)).toEqual([
+      { at: 10, byBot: { a: 1 }, names: { a: 'A' } },
+      { at: 20, byBot: { a: 2 }, names: { a: 'A' } },
+    ])
+    expect(db.pnlPoints('DU1', 15).map((p) => p.at)).toEqual([20])
+    expect(db.lastAccount()).toBe('U2')
   })
 })

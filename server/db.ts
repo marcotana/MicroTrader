@@ -3,6 +3,7 @@ import { existsSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type { Group } from '../src/core/groups.ts'
 import { et } from '../src/core/indicators.ts'
+import type { Fill } from '../src/core/pnl.ts'
 
 /** Settings, groups, proposals, trades and the activity log, in data/microtrader.db (not in git). */
 
@@ -49,6 +50,8 @@ export interface TradeRow {
   timeExitSent: boolean
   /** When a swing exit was sent, epoch ms; kept in time_exit_sent, where 1 means sent at an unknown time */
   exitSentAt?: number | null
+  /** IBKR account the trade was placed in; '' for trades from before accounts were recorded */
+  account: string
 }
 
 export const MIGRATIONS = [
@@ -71,6 +74,10 @@ export const MIGRATIONS = [
    UPDATE proposals SET strategy = bot;
    ALTER TABLE trades ADD COLUMN strategy TEXT NOT NULL DEFAULT '';
    UPDATE trades SET strategy = bot;`,
+  `CREATE TABLE fills (exec_id TEXT PRIMARY KEY, trade_id TEXT NOT NULL, side TEXT NOT NULL, shares REAL NOT NULL, price REAL NOT NULL, at INTEGER NOT NULL, commission REAL);
+   CREATE INDEX fills_trade ON fills (trade_id);
+   ALTER TABLE trades ADD COLUMN account TEXT NOT NULL DEFAULT '';
+   CREATE TABLE pnl_points (account TEXT NOT NULL, at INTEGER NOT NULL, by_bot TEXT NOT NULL, names TEXT NOT NULL, PRIMARY KEY (account, at));`,
 ]
 
 type Raw = Record<string, unknown>
@@ -120,7 +127,16 @@ const trade = (r: Raw): TradeRow => ({
   closedAt: r.closed_at == null ? null : Number(r.closed_at),
   timeExitSent: !!r.time_exit_sent,
   exitSentAt: Number(r.time_exit_sent) > 1 ? Number(r.time_exit_sent) : null,
+  account: String(r.account ?? ''),
 })
+export interface PnlPoint {
+  at: number
+  /** Each bot's total P&L at that moment */
+  byBot: Record<string, number>
+  /** Each bot's name at that moment, so a deleted bot keeps its name */
+  names: Record<string, string>
+}
+const point = (r: Raw): PnlPoint => ({ at: Number(r.at), byBot: JSON.parse(String(r.by_bot)), names: JSON.parse(String(r.names)) })
 const exitCol = (t: Pick<TradeRow, 'timeExitSent' | 'exitSentAt'>) => (t.timeExitSent ? (t.exitSentAt ?? 1) : 0)
 
 export function openDb(path: string) {
@@ -198,9 +214,51 @@ export function openDb(path: string) {
     },
 
     addTrade(t: TradeRow) {
-      db.prepare('INSERT INTO trades (id, symbol, bot, strategy, style, shares, lim, stop, target, order_ids, opened_at, day, status, exit_note, closed_at, time_exit_sent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
-        t.id, t.symbol, t.bot, t.strategy, t.style, t.shares, t.limit, t.stop, t.target, JSON.stringify(t.orderIds), t.openedAt, t.day, t.status, t.exitNote, t.closedAt, exitCol(t),
+      db.prepare('INSERT INTO trades (id, symbol, bot, strategy, style, shares, lim, stop, target, order_ids, opened_at, day, status, exit_note, closed_at, time_exit_sent, account) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        t.id, t.symbol, t.bot, t.strategy, t.style, t.shares, t.limit, t.stop, t.target, JSON.stringify(t.orderIds), t.openedAt, t.day, t.status, t.exitNote, t.closedAt, exitCol(t), t.account,
       )
+    },
+    /** The trade whose id starts with an order reference's 8 characters; undefined when none or more than one match. */
+    tradeByRef(prefix8: string): TradeRow | undefined {
+      const rows = db.prepare("SELECT * FROM trades WHERE id LIKE ? || '%' LIMIT 2").all(prefix8.replace(/[%_]/g, '')) as Raw[]
+      return rows.length === 1 ? trade(rows[0]) : undefined
+    },
+    /** Every trade, oldest first, for P&L. */
+    allTrades(): TradeRow[] {
+      return (db.prepare('SELECT * FROM trades ORDER BY opened_at').all() as Raw[]).map(trade)
+    },
+    /** Stores an execution once; true when it was new. */
+    addFill(f: Fill): boolean {
+      const r = db.prepare('INSERT OR IGNORE INTO fills (exec_id, trade_id, side, shares, price, at, commission) VALUES (?, ?, ?, ?, ?, ?, ?)').run(f.execId, f.tradeId, f.side, f.shares, f.price, f.at, f.commission)
+      return Number(r.changes) > 0
+    },
+    fillsFor(tradeIds: string[]): Map<string, Fill[]> {
+      const out = new Map<string, Fill[]>()
+      if (!tradeIds.length) return out
+      const rows = db.prepare(`SELECT * FROM fills WHERE trade_id IN (${tradeIds.map(() => '?').join(',')}) ORDER BY at`).all(...tradeIds) as Raw[]
+      for (const r of rows) {
+        const f: Fill = { execId: String(r.exec_id), tradeId: String(r.trade_id), side: r.side as Fill['side'], shares: Number(r.shares), price: Number(r.price), at: Number(r.at), commission: r.commission == null ? null : Number(r.commission) }
+        out.set(f.tradeId, [...(out.get(f.tradeId) ?? []), f])
+      }
+      return out
+    },
+    addPnlPoint(account: string, at: number, byBot: Record<string, number>, names: Record<string, string>) {
+      db.prepare('INSERT OR REPLACE INTO pnl_points (account, at, by_bot, names) VALUES (?, ?, ?, ?)').run(account, at, JSON.stringify(byBot), JSON.stringify(names))
+    },
+    pnlPoints(account: string, from: number): PnlPoint[] {
+      return (db.prepare('SELECT at, by_bot, names FROM pnl_points WHERE account = ? AND at >= ? ORDER BY at').all(account, from) as Raw[]).map(point)
+    },
+    /** The newest point before a time, so a chart's lines can start at its left edge. */
+    pnlPointBefore(account: string, t: number): PnlPoint | undefined {
+      const r = db.prepare('SELECT at, by_bot, names FROM pnl_points WHERE account = ? AND at < ? ORDER BY at DESC LIMIT 1').get(account, t) as Raw | undefined
+      return r ? point(r) : undefined
+    },
+    /** The account of the newest P&L point, else of the newest trade that has one. */
+    lastAccount(): string | null {
+      const p = db.prepare('SELECT account FROM pnl_points ORDER BY at DESC LIMIT 1').get() as { account: string } | undefined
+      if (p) return p.account
+      const t = db.prepare("SELECT account FROM trades WHERE account != '' ORDER BY opened_at DESC LIMIT 1").get() as { account: string } | undefined
+      return t?.account ?? null
     },
     listTrades(limit = 100): TradeRow[] {
       return (db.prepare('SELECT * FROM trades ORDER BY opened_at DESC LIMIT ?').all(limit) as Raw[]).map(trade)

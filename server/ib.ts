@@ -31,6 +31,42 @@ export interface IbOrder {
   avgFill: number | null
   ref: string
 }
+/** One execution of an order today, with what IBKR charged for it when known. */
+export interface IbExecution {
+  execId: string
+  orderRef: string
+  symbol: string
+  side: 'BUY' | 'SELL'
+  shares: number
+  price: number
+  at: number
+  commission: number | null
+}
+
+/** UTC offset of a time zone at a moment, in ms (e.g. -5 h for New York in winter). */
+function zoneOffset(zone: string, t: number): number {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: zone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(new Date(t)).map((x) => [x.type, x.value]))
+  return Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day), Number(p.hour), Number(p.minute), Number(p.second)) - t
+}
+/**
+ * An execution time from TWS: "20261201  10:31:05 US/Eastern" (local time, zone optional) or "20261201-15:31:05" (UTC).
+ * Without a zone the time is read as US/Eastern, like the rest of the app. Unreadable times give now.
+ */
+export function parseExecTime(s: string): number {
+  const m = /^(\d{4})(\d{2})(\d{2})(-|\s+)(\d{2}):(\d{2}):(\d{2})\s*(\S+)?/.exec(s.trim())
+  if (!m) return Date.now()
+  const asUtc = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[5]), Number(m[6]), Number(m[7]))
+  if (m[4] === '-') return asUtc
+  let zone = m[8] ?? 'America/New_York'
+  try {
+    zoneOffset(zone, asUtc)
+  } catch {
+    zone = 'America/New_York'
+  }
+  const guess = asUtc - zoneOffset(zone, asUtc)
+  return asUtc - zoneOffset(zone, guess)
+}
+
 export interface IbState {
   status: 'off' | 'connecting' | 'connected'
   host: string
@@ -236,6 +272,20 @@ export function createIb() {
     })
   }
 
-  return { state, connect, disconnect, bars, price, placeBracket, sellMarket, cancel, cancelAll, scan }
+  /** Today's executions in this account, joined with their commission reports. Not historical data: no pacing cost. */
+  async function executions(): Promise<IbExecution[]> {
+    const a = api
+    if (!a || state.status !== 'connected') throw new Error('Not connected to TWS')
+    const filter = state.account ? { acctCode: state.account } : {}
+    const [details, reports] = await Promise.all([a.getExecutionDetails(filter), a.getCommissionReport(filter).catch(() => [])])
+    const fee = new Map(reports.map((r) => [r.execId, num(r.commission)]))
+    return details.flatMap(({ contract, execution: x }) =>
+      x.execId && x.shares && x.price
+        ? [{ execId: x.execId, orderRef: x.orderRef ?? '', symbol: fromIb(contract.symbol), side: x.side === 'SLD' ? ('SELL' as const) : ('BUY' as const), shares: x.shares, price: x.price, at: parseExecTime(x.time ?? ''), commission: fee.get(x.execId) ?? null }]
+        : [],
+    )
+  }
+
+  return { state, connect, disconnect, bars, price, placeBracket, sellMarket, cancel, cancelAll, scan, executions }
 }
 export type Ib = ReturnType<typeof createIb>

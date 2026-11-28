@@ -215,7 +215,7 @@ describe('engine: bot instances', () => {
   it('refuses to delete a bot with an open trade', () => {
     const db = openDb(':memory:')
     const e = createEngine(db, fakeIb())
-    db.addTrade({ id: 't1', symbol: 'AAA', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 5, limit: 10, stop: 9, target: 12, orderIds: [], openedAt: 1, day: '2026-11-27', status: 'open', exitNote: null, closedAt: null, timeExitSent: false })
+    db.addTrade({ id: 't1', symbol: 'AAA', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 5, limit: 10, stop: 9, target: 12, orderIds: [], openedAt: 1, day: '2026-11-27', status: 'open', exitNote: null, closedAt: null, timeExitSent: false, account: '' })
     const { rsi2: _gone, ...rest } = e.getSettings().bots
     expect(() => e.saveSettings({ ...e.getSettings(), bots: rest })).toThrow(/Oversold snap-back \(RSI 2\) has an open trade in AAA/)
     expect(e.getSettings().bots.rsi2).toBeDefined()
@@ -297,7 +297,7 @@ describe('engine: swing exits', () => {
   const AT_351 = Date.parse('2026-12-03T20:51:00Z') // 3:51 pm EST, a Thursday
   /** Daily bars ending on `end`, one a day. */
   const daysTo = (end: string, closes: number[]): Bar[] => closes.map((c, k) => ({ t: Date.parse(`${end}T14:30:00Z`) - (closes.length - 1 - k) * 864e5, o: c, h: c + 0.2, l: c - 0.2, c, v: 1e6 }))
-  const swingTrade = (day: string, f: Partial<TradeRow> = {}): TradeRow => ({ id: 'tr-123456789', symbol: 'AAA', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 50, limit: 10, stop: 8, target: 14, orderIds: [11, 12, 13], openedAt: 1, day, status: 'open', exitNote: null, closedAt: null, timeExitSent: false, ...f })
+  const swingTrade = (day: string, f: Partial<TradeRow> = {}): TradeRow => ({ id: 'tr-123456789', symbol: 'AAA', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 50, limit: 10, stop: 8, target: 14, orderIds: [11, 12, 13], openedAt: 1, day, status: 'open', exitNote: null, closedAt: null, timeExitSent: false, account: '', ...f })
   function exitIb(bars: Bar[], o: { connected?: boolean; slow?: number } = {}) {
     const calls = { cancel: [] as number[], sell: [] as [string, number, string][] }
     const ib = {
