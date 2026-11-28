@@ -4,7 +4,7 @@ import { checkOrder, proposalExpiry, sizeShares, type GuardInput } from './risk'
 import { backtest } from './backtest'
 import { openingRangeBreakout, reboundSwing, rsi2Dip, vwapReclaim } from './bots'
 import { DEFAULT_LIMITS, type Bar } from './types'
-import { MY_WATCHLIST, cleanSettings, defaultSettings, migrateLegacy } from './settings'
+import { MY_WATCHLIST, botName, cleanSettings, defaultSettings, migrateLegacy } from './settings'
 
 /** 5-minute bars for one ET session starting 9:30 (14:30 UTC in winter), from closes; tight highs/lows. */
 function session(day: string, closes: number[], vols?: number[], start = '14:30'): Bar[] {
@@ -152,6 +152,47 @@ describe('the bots and the backtester', () => {
     expect(s.bots.rsi2).toMatchObject({ enabled: false, groups: [], extra: ['SOUN'] })
     expect('watchlist' in s).toBe(false)
     expect(migrateLegacy(raw).watchlist).toBeNull() // a second run does nothing
+  })
+
+  it('upgrades saved bots to instances and adds the new starter bots once, turned off', () => {
+    const s = cleanSettings({ bots: { orb: { enabled: false, groups: ['mine'], extra: [], exclude: [], params: { rr: 3 } } } })
+    expect(s.version).toBe(2)
+    expect(s.bots.orb).toMatchObject({ name: 'Opening-range breakout', strategy: 'orb', profile: 'aggressive', enabled: false, riskMult: 1, groups: ['mine'] })
+    expect(s.bots.orb.params.rr).toBe(3)
+    expect(s.bots.rsi2).toMatchObject({ strategy: 'rsi2', enabled: true, groups: ['mine'] })
+    expect(s.bots.momentum).toMatchObject({ strategy: 'momentum', enabled: false, groups: ['d-volume'] })
+    expect(s.bots.dividend).toMatchObject({ strategy: 'dividend', enabled: false, profile: 'income', riskMult: 0.75 })
+  })
+
+  it('a deleted starter bot stays deleted, and an empty list stays empty', () => {
+    const s = cleanSettings({})
+    const { momentum: _gone, ...rest } = s.bots
+    expect(cleanSettings({ ...s, bots: rest }).bots.momentum).toBeUndefined()
+    expect(cleanSettings({ ...s, bots: {} }).bots).toEqual({})
+  })
+
+  it('keeps two bots on the same strategy with their own numbers', () => {
+    const base = cleanSettings({})
+    const b = (rsiMax: number) => ({ ...base.bots.rsi2, name: `Dip ${rsiMax}`, params: { ...base.bots.rsi2.params, rsiMax } })
+    const s = cleanSettings({ ...base, bots: { a: b(5), 'b-1a2b3c4d': b(15) } })
+    expect(Object.keys(s.bots)).toEqual(['a', 'b-1a2b3c4d'])
+    expect(s.bots.a).toMatchObject({ name: 'Dip 5', strategy: 'rsi2' })
+    expect(s.bots['b-1a2b3c4d'].params.rsiMax).toBe(15)
+  })
+
+  it('clamps the risk multiplier and drops unknown strategies and bad ids', () => {
+    const base = cleanSettings({})
+    const s = cleanSettings({ ...base, bots: { hi: { ...base.bots.rsi2, riskMult: 3 }, lo: { ...base.bots.rsi2, riskMult: 0.1 }, odd: { ...base.bots.rsi2, strategy: 'nope' }, 'Bad Id': base.bots.rsi2 } })
+    expect(s.bots.hi.riskMult).toBe(1)
+    expect(s.bots.lo.riskMult).toBe(0.25)
+    expect(Object.keys(s.bots)).toEqual(['hi', 'lo'])
+  })
+
+  it('names a bot from settings, else its strategy, else the id', () => {
+    const s = cleanSettings({})
+    expect(botName(s, 'orb')).toBe('Opening-range breakout')
+    expect(botName(s, 'gone', 'rsi2')).toBe('Oversold snap-back (RSI 2)')
+    expect(botName(s, 'gone')).toBe('gone')
   })
 
   it('drops unknown groups when the known set is given', () => {

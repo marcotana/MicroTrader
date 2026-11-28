@@ -1,10 +1,11 @@
 import { BOTS, botParams } from './bots'
+import { MORE_STRATEGIES } from './bots-more'
 import type { Profile, Strategy } from './types'
 
 export type { Profile } from './types'
 
 /** Every strategy a bot can run: the first five, then the newer ones. */
-export const STRATEGIES: Strategy[] = [...BOTS]
+export const STRATEGIES: Strategy[] = [...BOTS, ...MORE_STRATEGIES]
 export const strategyById = (id: string) => STRATEGIES.find((s) => s.id === id)
 /** A strategy's numbers: its defaults with the saved values that are still in range. */
 export const strategyParams = botParams

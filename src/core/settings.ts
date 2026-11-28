@@ -1,16 +1,28 @@
-import { BOTS, botParams } from './bots'
+import { BOTS } from './bots'
 import { cleanSymbols, type Universe } from './groups'
+import { PROFILES, STRATEGIES, startingBot, strategyById, strategyParams, type Profile } from './strategies'
 import { DEFAULT_LIMITS, type Limits } from './types'
 
 export { MARKET_SYMBOL } from './groups'
 
-/** What a bot watches (its groups, plus extra symbols, minus excluded ones), whether it's on, and its numbers. */
+/**
+ * One of the owner's bots: an instance of a strategy with its own name, style label, numbers, risk and what it watches
+ * (its groups, plus extra symbols, minus excluded ones). Keyed by id in Settings.bots; the first five keep their
+ * strategy's id, so older proposals and trades still point at them.
+ */
 export interface BotSettings extends Universe {
+  name: string
+  strategy: string
+  profile: Profile
   enabled: boolean
   params: Record<string, number>
+  /** Share of the per-trade risk limit this bot uses, 0.25 to 1 */
+  riskMult: number
 }
 
 export interface Settings {
+  /** 2 = bots are instances of strategies */
+  version: 2
   limits: Limits
   bots: Record<string, BotSettings>
   /** TWS socket: 7497 paper, 7496 live */
@@ -34,10 +46,34 @@ export const START_WATCHLIST = ['RXRX', 'SOUN', 'SERV', 'IONQ', 'RKLB', 'ACHR', 
 /** The id of the "My watchlist" group, which every bot watches to begin with. */
 export const MY_WATCHLIST = 'mine'
 
+/** The starter bots for the newer strategies, added turned off; aggressive ones watch a fresh daily list. */
+export const STARTER_BOTS: Record<string, Pick<BotSettings, 'groups'>> = {
+  momentum: { groups: ['d-volume'] },
+  gapgo: { groups: ['d-gappers'] },
+  sma50pull: { groups: ['sp500'] },
+  trend200: { groups: ['sp500'] },
+  dividend: { groups: ['sp500'] },
+}
+/** Most bots kept; past this, the newest are dropped. */
+export const MAX_BOTS = 30
+const BOT_ID = /^[a-z0-9-]{1,40}$/
+
+/** One of the first five bots as it starts: on, watching My watchlist, at the strategy's defaults and full risk. */
+const firstBot = (id: string): BotSettings => {
+  const s = strategyById(id)!
+  return { name: s.name, strategy: id, profile: s.suggests, enabled: true, groups: [MY_WATCHLIST], extra: [], exclude: [], params: { ...s.defaults }, riskMult: 1 }
+}
+/** A starter bot for a newer strategy: off, with its style's numbers and risk. */
+const starterBot = (id: string): BotSettings => {
+  const s = strategyById(id)!
+  return { name: s.name, strategy: id, profile: s.suggests, enabled: false, groups: [...STARTER_BOTS[id].groups], extra: [], exclude: [], ...startingBot(s, s.suggests) }
+}
+
 export function defaultSettings(): Settings {
   return {
+    version: 2,
     limits: { ...DEFAULT_LIMITS },
-    bots: Object.fromEntries(BOTS.map((b) => [b.id, { enabled: true, groups: [MY_WATCHLIST], extra: [], exclude: [], params: { ...b.defaults } }])),
+    bots: Object.fromEntries([...BOTS.map((b) => [b.id, firstBot(b.id)]), ...Object.keys(STARTER_BOTS).map((id) => [id, starterBot(id)])]),
     port: 7497,
     clientId: 17,
     liveUnlocked: false,
@@ -48,6 +84,11 @@ export function defaultSettings(): Settings {
 }
 
 const clamp = (v: unknown, lo: number, hi: number, d: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d)
+
+/** A bot's name: from settings, else its strategy's, else the id (a deleted bot's old trades). */
+export function botName(s: Pick<Settings, 'bots'>, id: string, strategy?: string): string {
+  return s.bots[id]?.name ?? (strategy ? strategyById(strategy)?.name : undefined) ?? id
+}
 
 const ids = (v: unknown): string[] => (Array.isArray(v) ? [...new Set(v.filter((x): x is string => typeof x === 'string' && /^[a-z0-9-]{1,40}$/.test(x)))] : [])
 
@@ -81,6 +122,7 @@ export function cleanSettings(raw: unknown, knownGroups?: ReadonlySet<string>): 
   const r = (raw && typeof raw === 'object' ? raw : {}) as Partial<Settings>
   const l = (r.limits ?? {}) as Partial<Limits>
   return {
+    version: 2,
     limits: {
       maxPosition: clamp(l.maxPosition, 50, 50_000, d.limits.maxPosition),
       maxTotal: clamp(l.maxTotal, 50, 200_000, d.limits.maxTotal),
@@ -90,13 +132,7 @@ export function cleanSettings(raw: unknown, knownGroups?: ReadonlySet<string>): 
       proposalTtlMin: clamp(l.proposalTtlMin, 1, 120, d.limits.proposalTtlMin),
       maxDriftPct: clamp(l.maxDriftPct, 0.1, 5, d.limits.maxDriftPct),
     },
-    bots: Object.fromEntries(
-      BOTS.map((b) => {
-        const s = r.bots?.[b.id]
-        const groups = s && 'groups' in s ? ids(s.groups).filter((g) => !knownGroups || knownGroups.has(g)) : s ? [] : [MY_WATCHLIST]
-        return [b.id, { enabled: typeof s?.enabled === 'boolean' ? s.enabled : true, groups, extra: cleanSymbols(s?.extra, 100), exclude: cleanSymbols(s?.exclude, 100), params: botParams(b, s?.params) }]
-      }),
-    ),
+    bots: cleanBots(r, knownGroups),
     port: r.port === 7496 || r.port === 7497 || r.port === 4001 || r.port === 4002 ? r.port : d.port,
     clientId: Math.round(clamp(r.clientId, 0, 999, d.clientId)),
     liveUnlocked: r.liveUnlocked === true,
@@ -105,3 +141,51 @@ export function cleanSettings(raw: unknown, knownGroups?: ReadonlySet<string>): 
     entryBufferPct: clamp(r.entryBufferPct, 0, 2, d.entryBufferPct),
   }
 }
+
+/**
+ * Bots as stored or sent. Version 2 keeps exactly the bots given (an empty list stays empty). Older settings were keyed
+ * by strategy: each of the first five becomes that strategy's bot at full risk, missing ones come back at their
+ * defaults, and the starter bots for the newer strategies are added once, turned off.
+ */
+function cleanBots(r: Partial<Settings>, knownGroups?: ReadonlySet<string>): Record<string, BotSettings> {
+  const known = (g: string[]) => g.filter((x) => !knownGroups || knownGroups.has(x))
+  const raw = (r.bots && typeof r.bots === 'object' ? r.bots : null) as Record<string, Partial<BotSettings> | undefined> | null
+  if (r.version !== 2) {
+    if (!raw) return Object.fromEntries(Object.entries(defaultSettings().bots).map(([id, b]) => [id, { ...b, groups: known(b.groups) }]))
+    const out: Record<string, BotSettings> = {}
+    for (const b of BOTS) {
+      const s = raw[b.id]
+      const base = firstBot(b.id)
+      out[b.id] = cleanBot(s ? { ...s, strategy: b.id, name: base.name, profile: base.profile, riskMult: 1, groups: s && 'groups' in s ? s.groups : [] } : base, knownGroups)!
+    }
+    for (const id of Object.keys(STARTER_BOTS)) out[id] = { ...starterBot(id), groups: known(STARTER_BOTS[id].groups) }
+    return out
+  }
+  const out: Record<string, BotSettings> = {}
+  for (const [id, s] of Object.entries(raw ?? {})) {
+    if (Object.keys(out).length >= MAX_BOTS || !BOT_ID.test(id)) continue
+    const b = s && cleanBot(s, knownGroups)
+    if (b) out[id] = b
+  }
+  return out
+}
+
+function cleanBot(s: Partial<BotSettings>, knownGroups?: ReadonlySet<string>): BotSettings | null {
+  const strat = typeof s.strategy === 'string' ? strategyById(s.strategy) : undefined
+  if (!strat) return null
+  const name = typeof s.name === 'string' && s.name.trim() ? s.name.trim().slice(0, 40) : strat.name
+  return {
+    name,
+    strategy: strat.id,
+    profile: PROFILES.includes(s.profile as Profile) ? (s.profile as Profile) : strat.suggests,
+    enabled: typeof s.enabled === 'boolean' ? s.enabled : true,
+    groups: ids(s.groups).filter((g) => !knownGroups || knownGroups.has(g)),
+    extra: cleanSymbols(s.extra, 100),
+    exclude: cleanSymbols(s.exclude, 100),
+    params: strategyParams(strat, s.params),
+    riskMult: Math.round(clamp(s.riskMult, 0.25, 1, 1) * 20) / 20,
+  }
+}
+
+/** Every strategy, for pickers. */
+export { STRATEGIES }
