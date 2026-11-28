@@ -3,7 +3,8 @@ import { strategyById, strategyParams } from '../src/core/strategies.ts'
 import { CLOSE_MIN, OPEN_MIN, et, sessionVwap } from '../src/core/indicators.ts'
 import { checkOrder, proposalExpiry, sizeShares } from '../src/core/risk.ts'
 import { DAILY_SEEDS, INDEX_SOURCES, SECTORS, checkBudget, cleanSymbols, intradayLoad, resolveUniverse, sectorGroupId, type DailyScan, type Group, type Universe } from '../src/core/groups.ts'
-import { MARKET_SYMBOL, MY_WATCHLIST, START_WATCHLIST, cleanSettings, migrateLegacy, type BotSettings, type Settings } from '../src/core/settings.ts'
+import { MARKET_SYMBOL, MY_WATCHLIST, START_WATCHLIST, botName, cleanSettings, migrateLegacy, type BotSettings, type Settings } from '../src/core/settings.ts'
+import { emptyPnl, summarize, tradeResult, type BotPnl, type TradeResult } from '../src/core/pnl.ts'
 import type { Bar, Strategy, Timeframe } from '../src/core/types.ts'
 import type { Db } from './db.ts'
 import type { Ib } from './ib.ts'
@@ -495,8 +496,10 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
   }
 
   /** Trades follow TWS: a position means open; no position and no orders left means closed or cancelled. */
-  function syncTrades() {
-    if (ib.state.status !== 'connected') return
+  /** Matches trades to TWS; returns how many it closed. */
+  function syncTrades(): number {
+    if (ib.state.status !== 'connected') return 0
+    let closed = 0
     for (const t of db.activeTrades()) {
       const held = ib.state.positions.find((p) => p.symbol === t.symbol && p.shares > 0)
       const live = ib.state.orders.some((o) => t.orderIds.includes(o.orderId) && !/Filled|Cancel|Inactive/i.test(o.status))
@@ -504,6 +507,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
       const exited = t.timeExitSent && ib.state.orders.some((o) => o.ref === `mt:${t.id.slice(0, 8)}:exit` && o.action === 'SELL' && /^Filled/i.test(o.status))
       if (exited) {
         db.updateTrade(t.id, { status: 'closed', closedAt: Date.now() })
+        closed++
         log('order', `${t.symbol} swing exit filled; trade closed`)
       } else if (held && t.status === 'working') {
         db.updateTrade(t.id, { status: 'open' })
@@ -511,9 +515,75 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
       } else if (!held && !live) {
         const status = t.status === 'open' ? 'closed' : 'cancelled'
         db.updateTrade(t.id, { status, closedAt: Date.now(), exitNote: t.exitNote ?? (status === 'closed' ? 'Stop or target filled' : 'Entry never filled') })
+        if (status === 'closed') closed++
         log('order', `${t.symbol} trade ${status}`)
       }
     }
+    return closed
+  }
+
+  // ---- Fills and P&L
+  const APP_REF = /^mt:([0-9a-f-]{8})(:exit|:close)?$/
+  let fillsWarnedAt = 0
+  /** Stores today's executions of the app's orders (matched to trades by order reference); returns how many were new. */
+  async function recordFills(): Promise<number> {
+    if (ib.state.status !== 'connected') return 0
+    let execs
+    try {
+      execs = await ib.executions()
+    } catch (e) {
+      if (Date.now() - fillsWarnedAt > 3600_000) {
+        fillsWarnedAt = Date.now()
+        log('warn', `Fills couldn't be read from TWS (${(e as Error).message}); trying again`)
+      }
+      return 0
+    }
+    let added = 0
+    for (const x of execs) {
+      const m = APP_REF.exec(x.orderRef)
+      const t = m && db.tradeByRef(m[1])
+      if (!t) continue
+      if (db.addFill({ execId: x.execId, tradeId: t.id, side: x.side, shares: x.shares, price: x.price, at: x.at, commission: x.commission })) added++
+    }
+    return added
+  }
+
+  /** The account whose results are shown: the connected one, else the last one seen. */
+  const pnlAccount = () => (ib.state.status === 'connected' && ib.state.account ? ib.state.account : db.lastAccount())
+  /**
+   * Each bot's P&L in one account. Trades from before accounts were recorded count for every account. A bot no longer
+   * in settings keeps the name it had in the newest saved P&L point.
+   */
+  function pnl(account = pnlAccount()): { account: string | null; byBot: Record<string, BotPnl & { name: string }>; total: BotPnl; trades: Record<string, TradeResult> } {
+    const trades = db.allTrades().filter((t) => !account || t.account === account || t.account === '')
+    const fills = db.fillsFor(trades.map((t) => t.id))
+    const results = new Map(trades.map((t) => [t.id, tradeResult(fills.get(t.id) ?? [])]))
+    const price = (sym: string) => ib.state.positions.find((p) => p.symbol === sym)?.marketPrice ?? null
+    const sums = summarize(trades.map((t) => ({ bot: t.bot, status: t.status, result: results.get(t.id)!, marketPrice: price(t.symbol) })))
+    const old = account ? db.pnlPointBefore(account, Infinity)?.names : undefined
+    const strategyOf = new Map(trades.map((t) => [t.bot, t.strategy]))
+    const nameOf = (id: string) => settings.bots[id]?.name ?? old?.[id] ?? (strategyOf.has(id) ? 'Deleted bot' : botName(settings, id))
+    const byBot = Object.fromEntries(Object.entries(sums).map(([id, b]) => [id, { ...b, name: nameOf(id) }]))
+    const total = emptyPnl()
+    for (const b of Object.values(sums)) for (const k of Object.keys(total) as (keyof BotPnl)[]) total[k] += b[k]
+    const shown = new Set(db.listTrades().map((t) => t.id))
+    return { account, byBot, total, trades: Object.fromEntries([...results].filter(([id]) => shown.has(id))) }
+  }
+
+  let pnlSlot: string | null = null
+  let pnlClosed: string | null = null
+  /** Saves each bot's P&L every 5 minutes while the market is open, and once after the close on a weekday. */
+  function snapshotPnl(now = Date.now()) {
+    const clock = marketClock(now)
+    const dow = et(now).dow
+    const slot = `${clock.day}:${Math.floor(clock.min / 5)}`
+    const due = clock.open ? pnlSlot !== slot : dow >= 1 && dow <= 5 && clock.min >= CLOSE_MIN && pnlClosed !== clock.day
+    if (!due) return
+    const v = pnl()
+    if (!v.account) return
+    if (clock.open) pnlSlot = slot
+    else pnlClosed = clock.day
+    db.addPnlPoint(v.account, now, Object.fromEntries(Object.entries(v.byBot).map(([id, b]) => [id, Math.round(b.total * 100) / 100])), Object.fromEntries(Object.entries(v.byBot).map(([id, b]) => [id, b.name])))
   }
 
   /** 3:55 pm ET: intraday trades are closed at market and their unfilled orders cancelled. Part of the plan you approved. */
@@ -684,11 +754,17 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
   let dailyDone = ''
   let indexTried = ''
   /** Every 20 s: expire stale proposals, follow TWS, time exits, and scan just after each 5-minute bar closes. */
+  let fillsReadAt = 0
   async function tick() {
     db.expireProposals(Date.now())
-    syncTrades()
+    const closedNow = syncTrades()
     await timeExits().catch((e) => log('error', `Time exit failed: ${(e as Error).message}`))
     await swingExits().catch((e) => log('error', `Swing exits failed: ${(e as Error).message}`))
+    if (ib.state.status === 'connected' && (closedNow || Date.now() - fillsReadAt >= 60_000)) {
+      fillsReadAt = Date.now()
+      await recordFills()
+    }
+    snapshotPnl()
     const clock = marketClock()
     const slot = Math.floor(clock.min / 5)
     const secs = new Date().getSeconds()
@@ -716,6 +792,6 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     timer = null
   }
 
-  return { swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
+  return { recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
 }
 export type Engine = ReturnType<typeof createEngine>

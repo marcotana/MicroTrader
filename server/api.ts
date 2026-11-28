@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { BACKTEST_DEFAULTS, backtest, stats, type BtTrade } from '../src/core/backtest.ts'
 import { STRATEGIES, strategyById, strategyParams } from '../src/core/strategies.ts'
 import { sessionVwap } from '../src/core/indicators.ts'
+import { RANGES, rangeStart, type Range } from '../src/core/pnl.ts'
 import { MARKET_SYMBOL, cleanSymbols, resolveUniverse } from '../src/core/groups.ts'
 import { openDb } from './db.ts'
 import { createEngine, marketClock } from './engine.ts'
@@ -59,7 +60,25 @@ export function createApi(root: string) {
       proposals: db.listProposals(),
       trades: db.listTrades(),
       log: db.listLog(),
+      pnl: engine.pnl(),
     }
+  }
+
+  /** P&L history for the chart: the newest point before the range (so lines start at its left edge), the range, and now. */
+  function pnlHistory(range: Range) {
+    const now = Date.now()
+    const live = engine.pnl()
+    const account = live.account
+    if (!account) return { account, from: now - 864e5, to: now, points: [], names: {} }
+    const first = db.pnlPoints(account, 0)[0]?.at ?? null
+    const from = rangeStart(range, now, first)
+    const before = db.pnlPointBefore(account, from)
+    const saved = [...(before ? [before] : []), ...db.pnlPoints(account, from)]
+    const names: Record<string, string> = {}
+    for (const p of saved) Object.assign(names, p.names)
+    for (const [id, b] of Object.entries(live.byBot)) names[id] = b.name
+    const nowPoint = { at: now, byBot: Object.fromEntries(Object.entries(live.byBot).map(([id, b]) => [id, Math.round(b.total * 100) / 100])) }
+    return { account, from, to: now, points: [...saved.map(({ at, byBot }) => ({ at, byBot })), nowPoint], names }
   }
 
   async function runBacktest(b: Record<string, unknown>) {
@@ -106,6 +125,10 @@ export function createApi(root: string) {
     const m = req.method ?? 'GET'
     const b = await body(req)
     if (path === '/state' && m === 'GET') return send(res, 200, state())
+    if (path === '/pnl' && m === 'GET') {
+      const r = new URL(req.url ?? '', 'http://x').searchParams.get('range') as Range | null
+      return send(res, 200, pnlHistory(r && RANGES.includes(r) ? r : '1D'))
+    }
     if (path === '/bots' && m === 'GET') return send(res, 200, { strategies: STRATEGIES.map(({ id, name, style, suggests }) => ({ id, name, style, suggests })) })
     if (path === '/settings' && m === 'PUT') {
       const prev = engine.getSettings()

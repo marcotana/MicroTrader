@@ -6,7 +6,7 @@ import type { DailyScan, Group } from '../src/core/groups.ts'
 import type { Bar, Timeframe } from '../src/core/types.ts'
 import { openDb, type TradeRow } from './db.ts'
 import { createEngine as realEngine, marketClock } from './engine.ts'
-import type { Ib } from './ib.ts'
+import type { Ib, IbExecution } from './ib.ts'
 
 /** The engine with the original 30 and 40 symbol limits, which most tests here were written against. */
 function createEngine(...a: Parameters<typeof realEngine>) {
@@ -407,6 +407,78 @@ describe('engine: swing exits', () => {
     await e.swingExits(AT_351)
     expect(calls.sell).toEqual([])
     expect(db.listLog().map((l) => l.msg).join(' ')).toMatch(/Swing exit check for AAA skipped: the latest daily bar is from 2026-12-02/)
+  })
+})
+
+describe('engine: P&L', () => {
+  const ID = 'ab12cd34-0000-4000-8000-000000000000'
+  const tr = (f: Partial<TradeRow> = {}): TradeRow => ({ id: ID, symbol: 'AAA', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 50, limit: 10, stop: 9, target: 12, orderIds: [], openedAt: 1, day: '2026-12-01', status: 'closed', exitNote: null, closedAt: 2, timeExitSent: false, account: 'DU1', ...f })
+  const ex = (execId: string, orderRef: string, side: 'BUY' | 'SELL', price: number, commission: number | null = 1): IbExecution => ({ execId, orderRef, symbol: 'AAA', side, shares: 50, price, at: 5, commission })
+  function pnlIb(execs: IbExecution[] = [], account = 'DU1', connected = true) {
+    return {
+      state: { status: connected ? 'connected' : 'off', account, positions: [], orders: [], paper: true, dayPnl: 0, netLiq: 50_000 },
+      executions: async () => execs,
+    } as unknown as Ib
+  }
+
+  it("records a trade's fills from its order references", async () => {
+    const db = openDb(':memory:')
+    db.addTrade(tr())
+    const e = realEngine(db, pnlIb([ex('x1', 'mt:ab12cd34', 'BUY', 10), ex('x2', 'mt:ab12cd34:exit', 'SELL', 11)]))
+    expect(await e.recordFills()).toBe(2)
+    expect(e.pnl().byBot.rsi2).toMatchObject({ booked: 48, closed: 1, wins: 1, unknown: 0 })
+    expect(e.pnl().total.booked).toBe(48)
+  })
+
+  it("ignores executions that aren't the app's and stores each once", async () => {
+    const db = openDb(':memory:')
+    db.addTrade(tr())
+    const e = realEngine(db, pnlIb([ex('x1', 'mt:ab12cd34', 'BUY', 10), ex('x2', 'mt:ab12cd34:close', 'SELL', 11), ex('x3', '', 'BUY', 5), ex('x4', 'other:1', 'BUY', 5), ex('x5', 'mt:ffffffff', 'BUY', 5)]))
+    expect(await e.recordFills()).toBe(2)
+    expect(await e.recordFills()).toBe(0)
+    expect(db.fillsFor([ID]).get(ID)).toHaveLength(2)
+  })
+
+  it('a closed trade with no fills counts as unknown', () => {
+    const db = openDb(':memory:')
+    db.addTrade(tr())
+    expect(realEngine(db, pnlIb()).pnl().byBot.rsi2).toMatchObject({ booked: 0, closed: 0, unknown: 1 })
+  })
+
+  it("counts only the connected account's trades", async () => {
+    const db = openDb(':memory:')
+    db.addTrade(tr())
+    db.addTrade(tr({ id: 'cd34ef56-0000-4000-8000-000000000000', account: 'U2' }))
+    const e = realEngine(db, pnlIb([ex('x1', 'mt:ab12cd34', 'BUY', 10), ex('x2', 'mt:ab12cd34:exit', 'SELL', 11), ex('x3', 'mt:cd34ef56', 'BUY', 10), ex('x4', 'mt:cd34ef56:exit', 'SELL', 20)]))
+    await e.recordFills()
+    expect(e.pnl()).toMatchObject({ account: 'DU1', total: { booked: 48, closed: 1 } })
+  })
+
+  it("shows the last account's history when TWS is off", () => {
+    const db = openDb(':memory:')
+    db.addPnlPoint('DU1', 1, {}, {})
+    expect(realEngine(db, pnlIb([], 'DU1', false)).pnl().account).toBe('DU1')
+  })
+
+  it("keeps a deleted bot's name from the history", () => {
+    const db = openDb(':memory:')
+    db.addTrade(tr({ bot: 'b-1' }))
+    db.addPnlPoint('DU1', 1, { 'b-1': 0 }, { 'b-1': 'Steady payers' })
+    const e = realEngine(db, pnlIb())
+    expect(e.getSettings().bots['b-1']).toBeUndefined()
+    expect(e.pnl().byBot['b-1'].name).toBe('Steady payers')
+  })
+
+  it('saves a point every 5 minutes and one after the close', async () => {
+    const db = openDb(':memory:')
+    db.addTrade(tr())
+    const e = realEngine(db, pnlIb([ex('x1', 'mt:ab12cd34', 'BUY', 10), ex('x2', 'mt:ab12cd34:exit', 'SELL', 11)]))
+    await e.recordFills()
+    const at = (h: number, m: number, s = 0) => Date.parse(`2026-12-01T${String(h + 5).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}Z`)
+    for (const t of [at(10, 1), at(10, 3), at(10, 6), at(16, 0, 30), at(16, 5)]) e.snapshotPnl(t)
+    const pts = db.pnlPoints('DU1', 0)
+    expect(pts.map((p) => p.at)).toEqual([at(10, 1), at(10, 6), at(16, 0, 30)])
+    expect(pts[0]).toMatchObject({ byBot: { rsi2: 48 }, names: { rsi2: 'Oversold snap-back (RSI 2)' } })
   })
 })
 

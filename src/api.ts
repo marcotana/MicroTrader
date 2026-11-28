@@ -2,6 +2,7 @@ import { reactive } from 'vue'
 import type { BtStats, BtTrade } from './core/backtest'
 import type { Group } from './core/groups'
 import type { Settings } from './core/settings'
+import type { BotPnl, TradeResult } from './core/pnl'
 
 export type { Group }
 
@@ -48,6 +49,21 @@ export interface IbView {
   orders: { orderId: number; parentId: number; symbol: string; action: string; type: string; qty: number; limit: number | null; stop: number | null; status: string; filled: number }[]
   error: string | null
 }
+export interface PnlView {
+  /** The account shown: the connected one, else the last one seen */
+  account: string | null
+  byBot: Record<string, BotPnl & { name: string }>
+  total: BotPnl
+  /** Fill prices and P&L of the trades in the trade list */
+  trades: Record<string, TradeResult>
+}
+export interface PnlHistory {
+  account: string | null
+  from: number
+  to: number
+  points: { at: number; byBot: Record<string, number> }[]
+  names: Record<string, string>
+}
 export interface AppState {
   settings: Settings
   ib: IbView
@@ -58,6 +74,7 @@ export interface AppState {
   proposals: Proposal[]
   trades: Trade[]
   log: { at: number; level: string; msg: string }[]
+  pnl: PnlView
 }
 export interface BacktestResult {
   bot: string
