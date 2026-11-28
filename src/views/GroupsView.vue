@@ -154,7 +154,7 @@ const saveFilters = (g: Group) => run(`f:${g.id}`, () => call('PUT', `/groups/${
         </div>
         <p class="small muted">
           Today's movers from the TWS market scanner, rebuilt at 9:35 and 10:30 am ET while TWS is connected. Each list counts
-          toward the 30-symbol limit for intraday bots at its size, so a smaller size leaves room for your other groups.
+          toward the intraday scan limit (Settings) at its size, so a smaller size leaves room for your other groups.
         </p>
         <article v-for="g in dailies" :key="g.id" class="card stack tight">
           <div class="sec">
@@ -172,7 +172,7 @@ const saveFilters = (g: Group) => run(`f:${g.id}`, () => call('PUT', `/groups/${
               <label class="field"><span class="small">Lowest price, $</span><input v-model.number="filterOf(g).abovePrice" type="number" min="0" step="0.5" /></label>
               <label class="field"><span class="small">Highest price, $</span><input v-model.number="filterOf(g).belowPrice" type="number" min="0" step="1" /></label>
               <label class="field"><span class="small">Volume today, at least</span><input v-model.number="filterOf(g).aboveVolume" type="number" min="0" step="100000" /></label>
-              <label class="field"><span class="small">Size, 5 to 30</span><input v-model.number="filterOf(g).rows" type="number" min="5" max="30" step="1" /></label>
+              <label class="field"><span class="small">Size, 5 to 50</span><input v-model.number="filterOf(g).rows" type="number" min="5" max="50" step="1" /></label>
               <button class="btn btn--sm" :disabled="busy === `f:${g.id}`" @click="saveFilters(g)">Save filters</button>
             </div>
           </details>
@@ -187,7 +187,7 @@ const saveFilters = (g: Group) => run(`f:${g.id}`, () => call('PUT', `/groups/${
         </div>
         <p class="small muted">
           Members of the S&amp;P indexes, from Wikipedia, downloaded again every 30 days. Big lists suit swing bots: each
-          morning they keep the 40 stocks closest to a setup for the 3:30 pm check.
+          morning they keep the stocks closest to a setup, up to the swing scan limit, for the 3:30 pm check.
         </p>
         <div class="card list">
           <details v-for="g in indexes" :key="g.id" class="item" :class="{ sub: g.id.startsWith('sp500-') }">

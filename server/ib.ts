@@ -154,9 +154,12 @@ export function createIb() {
     return api
   }
 
-  /** Bars from IBKR's history: 5-minute bars for the last 10 days, or daily bars for 2 years. Regular hours only. */
-  async function bars(symbol: string, tf: Timeframe): Promise<Bar[]> {
-    const raw = await need().getHistoricalData(stock(symbol), '', tf === '5m' ? '10 D' : '2 Y', tf === '5m' ? BarSizeSetting.MINUTES_FIVE : BarSizeSetting.DAYS_ONE, WhatToShow.TRADES, 1, 2)
+  /**
+   * Bars from IBKR's history: 5-minute bars for the last 10 days, or daily bars for 2 years, regular hours only.
+   * `duration` (e.g. '3600 S') asks for just the latest stretch, for scans after the first read of the day.
+   */
+  async function bars(symbol: string, tf: Timeframe, duration?: string): Promise<Bar[]> {
+    const raw = await need().getHistoricalData(stock(symbol), '', duration ?? (tf === '5m' ? '10 D' : '2 Y'), tf === '5m' ? BarSizeSetting.MINUTES_FIVE : BarSizeSetting.DAYS_ONE, WhatToShow.TRADES, 1, 2)
     return raw
       .map((b) => {
         const t = String(b.time ?? '')

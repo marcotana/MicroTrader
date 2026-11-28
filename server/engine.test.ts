@@ -5,15 +5,21 @@ import type { BotSettings } from '../src/core/settings.ts'
 import type { DailyScan, Group } from '../src/core/groups.ts'
 import type { Bar, Timeframe } from '../src/core/types.ts'
 import { openDb } from './db.ts'
-import { createEngine, marketClock } from './engine.ts'
+import { createEngine as realEngine, marketClock } from './engine.ts'
 import type { Ib } from './ib.ts'
 
+/** The engine with the original 30 and 40 symbol limits, which most tests here were written against. */
+function createEngine(...a: Parameters<typeof realEngine>) {
+  const e = realEngine(...a)
+  e.saveSettings({ ...e.getSettings(), scanLimits: { intraday: 30, swing: 40 } }, { check: false })
+  return e
+}
 /** Just enough of the TWS connection for the engine. */
-function fakeIb(o: { connected?: boolean; scan?: (s: DailyScan) => Promise<string[]> } = {}) {
+function fakeIb(o: { connected?: boolean; scan?: (s: DailyScan) => Promise<string[]>; bars?: (s: string, tf: Timeframe, duration?: string) => Promise<Bar[]> } = {}) {
   return {
     state: { status: o.connected ? 'connected' : 'off', positions: [], orders: [], paper: true, dayPnl: 0, netLiq: 50_000 },
     scan: o.scan ?? (async () => { throw new Error('not connected') }),
-    bars: async () => { throw new Error('no TWS bars in tests') },
+    bars: o.bars ?? (async () => { throw new Error('no TWS bars in tests') }),
     price: async () => null,
   } as unknown as Ib
 }
@@ -240,6 +246,43 @@ describe('engine: bot instances', () => {
   })
 })
 
+describe('engine: scan limits', () => {
+  const bar = (t: number, c: number): Bar => ({ t, o: c, h: c, l: c, c, v: 1 })
+
+  it('reads the full history once a day, then only the latest bars', async () => {
+    const asked: (string | undefined)[] = []
+    const db = openDb(':memory:')
+    const e = realEngine(db, fakeIb({ connected: true, bars: async (_s, _tf, d) => (asked.push(d), d ? [bar(2, 2.5), bar(3, 3)] : [bar(1, 1), bar(2, 2)]) }))
+    expect((await e.bars('AAA', '5m', 0)).bars.map((b) => b.c)).toEqual([1, 2])
+    expect((await e.bars('AAA', '5m', 0)).bars.map((b) => b.c)).toEqual([1, 2.5, 3])
+    expect(asked).toEqual([undefined, '3600 S'])
+  })
+
+  it('uses the intraday limit from settings', () => {
+    const db = openDb(':memory:')
+    db.putGroup(custom('c-big', many('X', 60)))
+    const e = realEngine(db, fakeIb())
+    const s = e.getSettings()
+    expect(s.scanLimits).toEqual({ intraday: 100, swing: 100 })
+    const bots = { ...s.bots, orb: { ...s.bots.orb, groups: ['c-big'] } }
+    expect(() => e.saveSettings({ ...s, scanLimits: { intraday: 50, swing: 100 }, bots })).toThrow(/limit is 50/)
+    expect(() => e.saveSettings({ ...s, bots })).not.toThrow()
+  })
+
+  it('swing bots scan a whole group within the swing limit, with no shortlist', async () => {
+    const db = openDb(':memory:')
+    db.putGroup(custom('c-big', many('X', 60)))
+    const r = recorder()
+    const e = realEngine(db, fakeIb(), { fetchBars: r.fetchBars, pace: 0 })
+    only(e, { rsi2: { groups: ['c-big'] } })
+    await e.buildShortlist()
+    expect(e.shortlist()?.byBot.rsi2).toBeUndefined()
+    r.asked.length = 0
+    await e.scan(true)
+    expect(new Set(r.asked.filter((s) => s !== 'QQQ')).size).toBe(60)
+  })
+})
+
 describe('engine: editing groups', () => {
   it('refuses to delete a group a bot watches, naming the bot', () => {
     const db = openDb(':memory:')
@@ -285,6 +328,6 @@ describe('engine: editing groups', () => {
     const e = createEngine(db, fakeIb())
     expect(() => e.updateGroup('sp500', { symbols: ['AAA'] })).toThrow(/can't be edited/)
     expect(() => e.deleteGroup('d-gainers')).toThrow(/Only your own groups/)
-    expect(e.updateGroup('d-gainers', { scan: { scanCode: 'TOP_PERC_GAIN', abovePrice: 5, belowPrice: 50, aboveVolume: 1e6, rows: 40 } }).scan?.rows).toBe(30)
+    expect(e.updateGroup('d-gainers', { scan: { scanCode: 'TOP_PERC_GAIN', abovePrice: 5, belowPrice: 50, aboveVolume: 1e6, rows: 60 } }).scan?.rows).toBe(50)
   })
 })

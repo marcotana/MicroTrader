@@ -9,6 +9,7 @@ const limits = ref<Limits>({ ...s.value.settings.limits })
 const port = ref(s.value.settings.port)
 const clientId = ref(s.value.settings.clientId)
 const buffer = ref(s.value.settings.entryBufferPct)
+const scanLimits = ref({ ...s.value.settings.scanLimits })
 const msg = ref<string | null>(null)
 const err = ref<string | null>(null)
 
@@ -25,9 +26,10 @@ const fields: { key: keyof Limits; label: string; hint: string }[] = [
 async function save() {
   err.value = msg.value = null
   try {
-    const r = await call<Pick<AppState, 'settings'>>('PUT', '/settings', { settings: { ...s.value.settings, limits: limits.value, port: port.value, clientId: clientId.value, entryBufferPct: buffer.value } })
+    const r = await call<Pick<AppState, 'settings'>>('PUT', '/settings', { settings: { ...s.value.settings, limits: limits.value, port: port.value, clientId: clientId.value, entryBufferPct: buffer.value, scanLimits: scanLimits.value } })
     app.state = { ...s.value, ...r }
     limits.value = { ...r.settings.limits }
+    scanLimits.value = { ...r.settings.scanLimits }
     msg.value = 'Saved.'
   } catch (e) {
     err.value = (e as Error).message
@@ -57,8 +59,20 @@ const lock = () => props.act('/live-lock', { unlock: false })
       </div>
     </section>
     <section class="card stack">
-      <h2>Watchlist</h2>
-      <p class="small muted">Symbols now live in groups. Your old watchlist is the "My watchlist" group on the Groups tab, and each bot picks its groups on the Bots tab.</p>
+      <h2>Scan limits</h2>
+      <p class="small muted">How many symbols the bots read from TWS. Bots pick their groups on the Bots tab; your old watchlist is the "My watchlist" group on the Groups tab.</p>
+      <div class="fields">
+        <label class="field">
+          <span class="small"><strong>Intraday bots, symbols</strong></span>
+          <input v-model.number="scanLimits.intraday" type="number" min="30" max="200" step="5" />
+          <span class="small muted">Symbols all intraday bots together read every 5 minutes. Higher = more TWS requests.</span>
+        </label>
+        <label class="field">
+          <span class="small"><strong>Swing bots, symbols</strong></span>
+          <input v-model.number="scanLimits.swing" type="number" min="40" max="200" step="5" />
+          <span class="small muted">Symbols swing bots read near the close. Bigger groups are narrowed each morning to the closest to a setup.</span>
+        </label>
+      </div>
     </section>
     <section class="card stack">
       <h2>Connection</h2>

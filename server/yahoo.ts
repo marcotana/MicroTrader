@@ -31,6 +31,13 @@ export async function yahooBars(symbol: string, tf: Timeframe, f: typeof fetch =
   return out
 }
 
+/** `base` with `tail` merged in by bar start: a bar at the same time is replaced, newer ones are appended. */
+export function mergeBars(base: Bar[], tail: Bar[]): Bar[] {
+  const byT = new Map(base.map((b) => [b.t, b]))
+  for (const b of tail) byT.set(b.t, b)
+  return [...byT.values()].sort((a, b) => a.t - b.t)
+}
+
 /** Drops the bar still forming (its period hasn't ended), so a signal is never read off half a bar. */
 export function completed(bars: Bar[], tf: Timeframe, now = Date.now()): Bar[] {
   if (tf !== '5m') return bars

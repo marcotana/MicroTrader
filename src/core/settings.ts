@@ -1,5 +1,5 @@
 import { BOTS } from './bots'
-import { cleanSymbols, type Universe } from './groups'
+import { DEFAULT_SCAN_LIMITS, INTRADAY_BUDGET, MAX_SCAN_LIMIT, SWING_CAP, cleanSymbols, type Universe } from './groups'
 import { PROFILES, STRATEGIES, startingBot, strategyById, strategyParams, type Profile } from './strategies'
 import { DEFAULT_LIMITS, type Limits } from './types'
 
@@ -36,6 +36,8 @@ export interface Settings {
   scanner: boolean
   /** The entry limit is placed this far above the proposal's price, percent, so it fills in a moving market */
   entryBufferPct: number
+  /** Most symbols all intraday bots together read every 5 minutes, and all swing bots together near the close */
+  scanLimits: { intraday: number; swing: number }
 }
 
 /**
@@ -80,6 +82,7 @@ export function defaultSettings(): Settings {
     halted: false,
     scanner: false,
     entryBufferPct: 0.2,
+    scanLimits: { ...DEFAULT_SCAN_LIMITS },
   }
 }
 
@@ -139,6 +142,10 @@ export function cleanSettings(raw: unknown, knownGroups?: ReadonlySet<string>): 
     halted: r.halted === true,
     scanner: r.scanner === true,
     entryBufferPct: clamp(r.entryBufferPct, 0, 2, d.entryBufferPct),
+    scanLimits: {
+      intraday: Math.round(clamp(r.scanLimits?.intraday, INTRADAY_BUDGET, MAX_SCAN_LIMIT, d.scanLimits.intraday)),
+      swing: Math.round(clamp(r.scanLimits?.swing, SWING_CAP, MAX_SCAN_LIMIT, d.scanLimits.swing)),
+    },
   }
 }
 

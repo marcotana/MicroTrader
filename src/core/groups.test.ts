@@ -24,8 +24,8 @@ describe('groups', () => {
   it('counts daily groups at their row cap and refuses over 30', () => {
     const m = map(g('a', letters(20)), g('d', [], 'daily', 15))
     expect(intradayLoad([{ groups: ['a'], extra: [], exclude: [] }, { groups: ['d'], extra: [], exclude: [] }], m)).toBe(35)
-    expect(checkBudget([{ groups: ['a', 'd'], extra: [], exclude: [] }], m)).toMatch(/35 symbols.*limit is 30/)
-    expect(checkBudget([{ groups: ['d'], extra: [], exclude: [] }], m)).toBeNull()
+    expect(checkBudget([{ groups: ['a', 'd'], extra: [], exclude: [] }], m, 30)).toMatch(/35 symbols.*limit is 30/)
+    expect(checkBudget([{ groups: ['d'], extra: [], exclude: [] }], m, 30)).toBeNull()
   })
 
   it('counts a symbol shared by two bots once', () => {

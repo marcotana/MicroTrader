@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { BACKTEST_DEFAULTS, backtest, stats, type BtTrade } from '../src/core/backtest.ts'
 import { BOTS, botById, botParams } from '../src/core/bots.ts'
 import { sessionVwap } from '../src/core/indicators.ts'
-import { MARKET_SYMBOL, SWING_CAP, cleanSymbols, resolveUniverse } from '../src/core/groups.ts'
+import { MARKET_SYMBOL, cleanSymbols, resolveUniverse } from '../src/core/groups.ts'
 import { openDb } from './db.ts'
 import { createEngine, marketClock } from './engine.ts'
 import { createIb } from './ib.ts'
@@ -67,7 +67,8 @@ export function createApi(root: string) {
     if (!bot) throw Object.assign(new Error('Unknown bot'), { status: 400 })
     const s = engine.getSettings()
     const p = botParams(bot, (b.params as Record<string, number>) ?? s.bots[bot.id]?.params)
-    // Backtests read Yahoo for each symbol, so a big group is cut to the first SWING_CAP by name.
+    // Each symbol is one read, so a big group is cut to the first swing-limit symbols by name.
+    const SWING_CAP = s.scanLimits.swing
     const universe = resolveUniverse(s.bots[bot.id] ?? { groups: [], extra: [], exclude: [] }, engine.groupMap())
     const symbols = Array.isArray(b.symbols) ? cleanSymbols(b.symbols, SWING_CAP) : universe.slice(0, SWING_CAP)
     const note = !Array.isArray(b.symbols) && universe.length > SWING_CAP ? `Tested the first ${SWING_CAP} of ${universe.length} symbols this bot watches.` : null

@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { app, call, loadGroups, type AppState, type Group } from '../api'
 import { BOTS } from '../core/bots'
-import { INTRADAY_BUDGET, SWING_CAP, checkBudget, cleanSymbols, intradayLoad, resolveUniverse } from '../core/groups'
+import { checkBudget, cleanSymbols, intradayLoad, resolveUniverse } from '../core/groups'
 import type { BotSettings } from '../core/settings'
 
 /** Each bot's rules in plain words, on/off, the groups it watches and every number it reads. */
@@ -48,7 +48,8 @@ const setSymbols = (id: string, key: 'extra' | 'exclude', text: string) => (draf
 const intradayDraft = computed(() => BOTS.filter((b) => b.style === 'intraday' && draft.value[b.id].enabled).map((b) => draft.value[b.id]))
 const load = computed(() => intradayLoad(intradayDraft.value, byId.value))
 const savedLoad = computed(() => intradayLoad(BOTS.filter((b) => b.style === 'intraday' && s.value.settings.bots[b.id]?.enabled).map((b) => s.value.settings.bots[b.id]), byId.value))
-const over = computed(() => (groups.value.length ? checkBudget(intradayDraft.value, byId.value) : null))
+const limits = computed(() => s.value.settings.scanLimits)
+const over = computed(() => (groups.value.length ? checkBudget(intradayDraft.value, byId.value, limits.value.intraday) : null))
 const blocked = computed(() => !!over.value && load.value > savedLoad.value)
 const watching = (id: string) => resolveUniverse(draft.value[id], byId.value).length
 /** Today's shortlist for a bot, only while it matches the groups the bot is saved with. */
@@ -70,7 +71,7 @@ const defaults = (id: string) => (draft.value[id].params = { ...BOTS.find((b) =>
       <button class="btn btn--primary" :disabled="!dirty || blocked" @click="save">Save changes</button>
       <button class="btn" :disabled="!dirty" @click="reset">Undo</button>
       <span class="meter small" :class="{ 'meter--over': over }" :title="`TWS allows about 60 data requests per 10 minutes, and intraday bots scan every 5 minutes`">
-        Intraday bots: <strong class="num">{{ load }}</strong> of {{ INTRADAY_BUDGET }} symbols
+        Intraday bots: <strong class="num">{{ load }}</strong> of {{ limits.intraday }} symbols
       </span>
       <span v-if="msg" class="small" role="status">{{ msg }}</span>
     </div>
@@ -91,8 +92,8 @@ const defaults = (id: string) => (draft.value[id].params = { ...BOTS.find((b) =>
       </ol>
       <fieldset class="watch">
         <legend class="small"><strong>Watches {{ watching(b.id) }} symbols</strong></legend>
-        <p v-if="b.style === 'swing' && watching(b.id) > SWING_CAP" class="small muted">
-          Each morning the {{ SWING_CAP }} closest to a setup are kept for the 3:30 pm check.
+        <p v-if="b.style === 'swing' && watching(b.id) > limits.swing" class="small muted">
+          Each morning the {{ limits.swing }} closest to a setup are kept for the 3:30 pm check.
           <template v-if="todayShortlist(b.id)">Today's shortlist: {{ todayShortlist(b.id)!.symbols.length }} of {{ todayShortlist(b.id)!.from }}.</template>
         </p>
         <div v-for="k in kinds" :key="k.label" v-show="k.list.length" class="kind">

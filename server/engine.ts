@@ -2,13 +2,13 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { strategyById, strategyParams } from '../src/core/strategies.ts'
 import { CLOSE_MIN, OPEN_MIN, et, sessionVwap } from '../src/core/indicators.ts'
 import { checkOrder, proposalExpiry, sizeShares } from '../src/core/risk.ts'
-import { DAILY_SEEDS, INDEX_SOURCES, INTRADAY_BUDGET, SECTORS, SWING_CAP, checkBudget, cleanSymbols, intradayLoad, resolveUniverse, sectorGroupId, type DailyScan, type Group, type Universe } from '../src/core/groups.ts'
+import { DAILY_SEEDS, INDEX_SOURCES, SECTORS, checkBudget, cleanSymbols, intradayLoad, resolveUniverse, sectorGroupId, type DailyScan, type Group, type Universe } from '../src/core/groups.ts'
 import { MARKET_SYMBOL, MY_WATCHLIST, START_WATCHLIST, cleanSettings, migrateLegacy, type BotSettings, type Settings } from '../src/core/settings.ts'
 import type { Bar, Strategy, Timeframe } from '../src/core/types.ts'
 import type { Db } from './db.ts'
 import type { Ib } from './ib.ts'
 import { downloadIndexGroups } from './indexes.ts'
-import { completed, yahooBars } from './yahoo.ts'
+import { completed, mergeBars, yahooBars } from './yahoo.ts'
 
 /**
  * The bots' runtime: scans the watchlist, turns signals into proposals, sends an approved proposal as a bracket order
@@ -50,6 +50,8 @@ export interface Shortlist {
 const SHORTLIST_MAX_FAILED = 0.1
 /** Minimum wait between shortlist attempts, so a rate-limited Yahoo isn't asked again every tick. */
 const SHORTLIST_RETRY_MS = 15 * 60_000
+/** A scan slower than this (the next one is due 5 minutes after it started) is logged once a day. */
+const SCAN_SLOW_MS = 4 * 60_000
 const fail = (status: number, message: string) => Object.assign(new Error(message), { status })
 const clamp = (v: unknown, lo: number, hi: number, d: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d)
 
@@ -99,7 +101,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     const raw = next && typeof next === 'object' ? (next as Record<string, unknown>) : {}
     // A save that doesn't send bots (the scanner switch, say) keeps them.
     const clean = cleanSettings({ ...raw, version: 2, bots: raw.bots ?? settings.bots }, knownGroups())
-    if (check) refuseOverBudget(intradayUniverses(clean), groupMap())
+    if (check) refuseOverBudget(intradayUniverses(clean), groupMap(), clean.scanLimits.intraday)
     const gone = Object.keys(settings.bots).filter((id) => !(id in clean.bots))
     for (const t of db.activeTrades())
       if (gone.includes(t.bot)) throw fail(409, `${settings.bots[t.bot].name} has an open trade in ${t.symbol}. Delete it once that trade closes.`)
@@ -112,13 +114,18 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
    * Throws when a change leaves the intraday bots over the budget. A load already over it (an index refresh grew a
    * group) doesn't block changes that keep or lower it, so the scanner switch and risk limits always save.
    */
-  function refuseOverBudget(universes: Universe[], groups: ReadonlyMap<string, Group>) {
-    const over = checkBudget(universes, groups)
+  function refuseOverBudget(universes: Universe[], groups: ReadonlyMap<string, Group>, limit: number) {
+    const over = checkBudget(universes, groups, limit)
     if (over && intradayLoad(universes, groups) > intradayLoad(intradayUniverses(settings), groupMap())) throw fail(400, over)
   }
   const log = (level: 'info' | 'warn' | 'error' | 'order', msg: string) => db.log(level, msg)
 
-  /** Bars from TWS when connected, else Yahoo; cached briefly so one scan reads each symbol once. */
+  /** ET day of each symbol and timeframe's last full TWS read; later reads that day ask only for the newest bars. */
+  const fullRead = new Map<string, string>()
+  /**
+   * Bars from TWS when connected, else Yahoo; cached briefly so one scan reads each symbol once. After the first TWS
+   * read of the day only the last hour (5-minute) or week (daily) is asked for and merged in, so each request is small.
+   */
   async function bars(symbol: string, tf: Timeframe, maxAgeMs = 50_000): Promise<{ bars: Bar[]; source: string }> {
     const key = `${symbol}:${tf}`
     const hit = cache.get(key)
@@ -126,7 +133,12 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     let out: { bars: Bar[]; source: string } | null = null
     if (ib.state.status === 'connected') {
       try {
-        out = { bars: await ib.bars(symbol, tf), source: 'IBKR' }
+        const day = et(Date.now()).day
+        if (hit?.source === 'IBKR' && fullRead.get(key) === day) out = { bars: mergeBars(hit.bars, await ib.bars(symbol, tf, tf === '5m' ? '3600 S' : '5 D')), source: 'IBKR' }
+        else {
+          out = { bars: await ib.bars(symbol, tf), source: 'IBKR' }
+          fullRead.set(key, day)
+        }
       } catch (e) {
         log('warn', `IBKR bars for ${symbol} failed (${(e as Error).message}); using Yahoo`)
       }
@@ -145,6 +157,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
   }
 
   let cutLogged = ''
+  let slowLogged = ''
   /**
    * The symbols intraday bots may scan: all of them while within the budget. Over it (a daily list grew, say), the
    * first ones by name, logged once a day, so TWS's pacing limit is never broken.
@@ -152,11 +165,12 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
   function intradayAllowed(day: string): Set<string> {
     const groups = groupMap()
     const all = [...new Set(intradayUniverses(settings).flatMap((u) => resolveUniverse(u, groups)))].sort()
-    if (all.length > INTRADAY_BUDGET && cutLogged !== day) {
+    const limit = settings.scanLimits.intraday
+    if (all.length > limit && cutLogged !== day) {
       cutLogged = day
-      log('warn', `Intraday scan cut to ${INTRADAY_BUDGET} of ${all.length} symbols`)
+      log('warn', `Intraday scan cut to ${limit} of ${all.length} symbols`)
     }
-    return new Set(all.slice(0, INTRADAY_BUDGET))
+    return new Set(all.slice(0, limit))
   }
 
   const shortlist = (): Shortlist | null => db.getSetting<Shortlist>('shortlist') ?? null
@@ -166,13 +180,13 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     const e = sl?.day === day ? sl.byBot[botId] : undefined
     return e && e.key === uni.join(',') ? e : undefined
   }
-  /** Whether some enabled swing bot watches more than SWING_CAP symbols and has no current entry today. */
+  /** Whether some enabled swing bot watches more than the swing limit and has no current entry today. */
   function needsShortlist(day: string) {
     const groups = groupMap()
     return instances(settings).some(({ id, bs, bot: b }) => {
       if (b.style !== 'swing' || !bs?.enabled) return false
       const uni = resolveUniverse(bs, groups)
-      return uni.length > SWING_CAP && !currentEntry(id, uni, day)
+      return uni.length > settings.scanLimits.swing && !currentEntry(id, uni, day)
     })
   }
   const noShortlistLogged = new Set<string>()
@@ -183,6 +197,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
    */
   function swingCandidates(day: string): Map<string, string[]> {
     const groups = groupMap()
+    const SWING_CAP = settings.scanLimits.swing
     const per = new Map<string, string[]>()
     for (const { id, bs, bot } of instances(settings)) {
       if (bot.style !== 'swing' || !bs?.enabled) continue
@@ -225,6 +240,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
       const pace = opts.pace ?? 1500
       const read = new Map<string, Bar[] | null>()
       const day = marketClock(now).day
+      const SWING_CAP = settings.scanLimits.swing
       const prev = shortlist()
       // Entries from earlier today stay unless rebuilt, so one bot's failed read doesn't drop another's list.
       const byBot: Shortlist['byBot'] = prev?.day === day ? { ...prev.byBot } : {}
@@ -289,12 +305,12 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
         abovePrice: clamp(sc.abovePrice, 0, 10_000, g.scan.abovePrice),
         belowPrice: clamp(sc.belowPrice, 0, 100_000, g.scan.belowPrice),
         aboveVolume: Math.round(clamp(sc.aboveVolume, 0, 1e9, g.scan.aboveVolume)),
-        rows: Math.round(clamp(sc.rows, 5, 30, g.scan.rows)),
+        rows: Math.round(clamp(sc.rows, 5, 50, g.scan.rows)),
       }
     }
     const groups = groupMap()
     groups.set(id, next)
-    refuseOverBudget(intradayUniverses(settings), groups)
+    refuseOverBudget(intradayUniverses(settings), groups, settings.scanLimits.intraday)
     db.putGroup(next)
     return next
   }
@@ -329,6 +345,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     const now = Date.now()
     const clock = marketClock(now)
     let made = 0
+    const seen = new Set<string>()
     try {
       const busy = new Set([...db.activeTrades().map((t) => t.symbol), ...ib.state.positions.map((p) => p.symbol)])
       const gauge = await marketGauge().catch(() => new Map<number, boolean>())
@@ -342,6 +359,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
         const symbols = bot.style === 'swing' ? (swing.get(id) ?? []) : resolveUniverse(bs, groupMap()).filter((x) => intraday.has(x))
         for (const symbol of symbols) {
           if (busy.has(symbol)) continue
+          seen.add(symbol)
           try {
             const got = await bars(symbol, bot.timeframe)
             const list = completed(got.bars, bot.timeframe, now)
@@ -361,6 +379,11 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
         }
       }
       status.lastScan = now
+      const took = Date.now() - now
+      if (took > SCAN_SLOW_MS && slowLogged !== clock.day) {
+        slowLogged = clock.day
+        log('warn', `A scan took ${(took / 60_000).toFixed(1)} min for ${seen.size} symbols; lower the scan limits in Settings if this keeps happening.`)
+      }
       if (made === 0 && status.lastError) log('warn', `Scan finished with errors: ${status.lastError}`)
       else status.lastError = null
     } finally {

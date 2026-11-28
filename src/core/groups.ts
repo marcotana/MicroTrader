@@ -34,10 +34,15 @@ export interface Universe {
   exclude: string[]
 }
 
-/** TWS allows about 60 historical-data requests per 10 minutes, and intraday bots scan every 5 minutes. */
+/**
+ * The lowest scan limits the owner can set (Settings → Scan limits; defaults in DEFAULT_SCAN_LIMITS). IBKR's hard
+ * pacing limit (60 requests in 10 minutes) covers bars of 30 seconds or less only; 5-minute and daily bars get a soft
+ * throttle, and after the first read of the day a scan asks only for the newest bars.
+ */
 export const INTRADAY_BUDGET = 30
-/** Swing bots read fresh bars for at most this many symbols from 3:30 pm ET. */
 export const SWING_CAP = 40
+export const DEFAULT_SCAN_LIMITS = { intraday: 100, swing: 100 }
+export const MAX_SCAN_LIMIT = 200
 /** The market gauge; never scanned unless a bot lists it itself. */
 export const MARKET_SYMBOL = 'QQQ'
 
@@ -83,9 +88,9 @@ export function intradayLoad(universes: Universe[], groups: ReadonlyMap<string, 
 }
 
 /** Why the intraday bots' selection can't be saved, or null when it fits. */
-export function checkBudget(universes: Universe[], groups: ReadonlyMap<string, Group>): string | null {
+export function checkBudget(universes: Universe[], groups: ReadonlyMap<string, Group>, limit: number): string | null {
   const n = intradayLoad(universes, groups)
-  return n > INTRADAY_BUDGET ? `Intraday bots would scan ${n} symbols; the limit is ${INTRADAY_BUDGET}. Remove a group or lower a daily list's size.` : null
+  return n > limit ? `Intraday bots would scan ${n} symbols; the limit is ${limit}. Remove a group, lower a daily list's size, or raise the limit in Settings.` : null
 }
 
 export interface IndexSource {
