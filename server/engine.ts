@@ -5,8 +5,24 @@ import { checkOrder, proposalExpiry, sizeShares } from '../src/core/risk.ts'
 import { DAILY_SEEDS, INDEX_SOURCES, SECTORS, checkBudget, cleanSymbols, intradayLoad, resolveUniverse, sectorGroupId, type DailyScan, type Group, type Universe } from '../src/core/groups.ts'
 import { MARKET_SYMBOL, MY_WATCHLIST, START_WATCHLIST, botName, cleanSettings, migrateLegacy, type BotSettings, type Settings } from '../src/core/settings.ts'
 import { emptyPnl, summarize, tradeResult, type BotPnl, type TradeResult } from '../src/core/pnl.ts'
-import { WINDOW_LABEL, capUses, inMarket, spentSince, washBlocks, windowStart, type CapUse, type LimitTrade } from '../src/core/limits.ts'
-import type { LossWindow } from '../src/core/settings.ts'
+import { WINDOW_LABEL, capUses, inMarket, spentSince, washBlocks, windowEnd, windowKey, windowLoss, windowStart, type CapUse, type LimitTrade } from '../src/core/limits.ts'
+import type { LossRule, LossWindow } from '../src/core/settings.ts'
+import type { TradeRow } from './db.ts'
+
+/** A loss rule as it stands now. */
+export interface RuleView {
+  rule: LossRule
+  /** P&L in the rule's window; negative is a loss */
+  loss: number
+  reached: boolean
+  /** When the window ends and the pause lifts */
+  lifts: number
+  leftOut: number
+  unpriced: number
+  /** It already sold this window */
+  sold: boolean
+}
+type RuleState = Record<string, { key: string; sold: boolean; logged: boolean; cancelled: boolean }>
 import type { Bar, Strategy, Timeframe } from '../src/core/types.ts'
 import type { Db } from './db.ts'
 import type { Ib } from './ib.ts'
@@ -151,8 +167,131 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     return { room, blocks }
   }
   const washReason = (symbol: string, b: { until: number; soldAt: number }) => `Buying ${symbol} now would be a wash sale: it was sold at a loss on ${date(b.soldAt)}; buys resume ${date(b.until)}.`
+  // ---- Loss rules
+  const inScope = (r: LossRule, t: { bot: string; symbol: string }) => r.scope === 'all' || (r.scope === 'bot' ? t.bot === r.target : t.symbol === r.target)
+  const scopeName = (r: LossRule) => (r.scope === 'all' ? 'All bots' : r.scope === 'bot' ? (settings.bots[r.target]?.name ?? r.target) : r.target)
+  const ruleReason = (v: RuleView) => `Loss limit reached: ${scopeName(v.rule)} lost ${usd(-v.loss)} ${WINDOW_LABEL[v.rule.window]} (limit ${usd(v.rule.maxLoss)}). New trades resume ${date(v.lifts)}.`
+  /** The stock's last daily close before `from` (the price a trade held over the window start is counted from). */
+  async function closeBefore(symbol: string, from: number): Promise<number | null> {
+    try {
+      const b = (await bars(symbol, '1d', 6 * 3600_000)).bars
+      for (let i = b.length - 1; i >= 0; i--) if (b[i].t < from) return b[i].c
+    } catch {
+      /* unknown: the trade is left out and the rule says so */
+    }
+    return null
+  }
+  let lastRules: RuleView[] = []
+  /** Each rule's loss in its window now. */
+  async function ruleViews(now: number, rules: LossRule[] = settings.lossRules, trades: LimitTrade[] = limitTrades()): Promise<RuleView[]> {
+    const state = db.getSetting<RuleState>('ruleState') ?? {}
+    const out: RuleView[] = []
+    for (const rule of rules) {
+      const from = windowStart(rule.window, now)
+      const mine = trades.filter((t) => inScope(rule, t))
+      const refs = new Map<string, number | null>()
+      if (rule.count === 'window')
+        for (const t of mine) {
+          const live = t.status === 'open' || (t.result.exitedAt ?? t.closedAt ?? 0) >= from
+          if (live && t.result.enteredAt != null && t.result.enteredAt < from && !refs.has(t.symbol)) refs.set(t.symbol, await closeBefore(t.symbol, from))
+        }
+      const w = windowLoss(mine, from, rule.count, (s) => refs.get(s) ?? null)
+      const st = state[rule.id]
+      out.push({ rule, loss: w.pnl, reached: rule.on && w.pnl <= -rule.maxLoss, lifts: windowEnd(rule.window, now), leftOut: w.leftOut, unpriced: w.unpriced, sold: !!st && st.key === windowKey(rule.window, now) && st.sold })
+    }
+    return out
+  }
+  const accountOk = (t: TradeRow, account = pnlAccount()) => !account || t.account === account || t.account === ''
+  const activeIn = (r: LossRule) => db.activeTrades().filter((t) => accountOk(t) && inScope(r, t))
+  /**
+   * Cancels each trade's orders and sells the shares it holds at market under its own order reference, so the fills are
+   * recorded. Shares of a symbol bought outside the app stay. Returns what was sold, for the log.
+   */
+  async function sellTrades(trades: TradeRow[]): Promise<string[]> {
+    for (const t of trades)
+      for (const id of t.orderIds) {
+        try {
+          ib.cancel(id)
+        } catch {
+          /* already done */
+        }
+      }
+    const left = new Map(ib.state.positions.filter((p) => p.shares > 0).map((p) => [p.symbol, p.shares]))
+    const sold: string[] = []
+    for (const t of trades) {
+      const n = Math.min(left.get(t.symbol) ?? 0, t.shares)
+      if (n <= 0) continue
+      left.set(t.symbol, (left.get(t.symbol) ?? 0) - n)
+      await ib.sellMarket(t.symbol, n, `mt:${t.id.slice(0, 8)}:close`)
+      sold.push(`${n} ${t.symbol}`)
+    }
+    return sold
+  }
+  /**
+   * Every tick: a reached rule is logged once, cancels the unfilled entries in its scope once, and with "also sell"
+   * sells the trades it covers once per window, during regular hours only. Its pause on new trades lifts with the window.
+   */
+  async function checkRules(now = Date.now()): Promise<RuleView[]> {
+    const views = await ruleViews(now)
+    lastRules = views
+    const state = db.getSetting<RuleState>('ruleState') ?? {}
+    const connected = ib.state.status === 'connected'
+    const open = marketClock(now).open
+    let changed = false
+    for (const v of views) {
+      if (!v.reached) continue
+      const key = windowKey(v.rule.window, now)
+      const st = state[v.rule.id]?.key === key ? state[v.rule.id] : { key, sold: false, logged: false, cancelled: false }
+      state[v.rule.id] = st
+      changed = true
+      if (!st.logged) {
+        st.logged = true
+        log('warn', ruleReason(v))
+      }
+      if (connected && !st.cancelled) {
+        st.cancelled = true
+        const working = activeIn(v.rule).filter((t) => t.status === 'working')
+        for (const t of working)
+          for (const id of t.orderIds) {
+            try {
+              ib.cancel(id)
+            } catch {
+              /* already done */
+            }
+          }
+        if (working.length) log('order', `Loss limit: cancelled the unfilled entries in ${working.map((t) => t.symbol).join(', ')}`)
+      }
+      if (v.rule.sell && connected && open && !st.sold) {
+        st.sold = true
+        db.putSetting('ruleState', state)
+        const sold = await sellTrades(activeIn(v.rule).filter((t) => t.status === 'open'))
+        log('order', `Loss limit "${scopeName(v.rule)} ${WINDOW_LABEL[v.rule.window]}" reached: sold ${sold.join(', ') || 'nothing (no shares held)'} at market`)
+      }
+    }
+    if (changed) db.putSetting('ruleState', state)
+    return views
+  }
+  /**
+   * Saves settings from the page. A rule with "also sell" that is added, changed or turned on while already reached
+   * would sell at the next tick: it needs `confirmSell`, so the owner sees what would be sold first.
+   */
+  async function updateSettings(next: unknown, o: { confirmSell?: boolean } = {}) {
+    if (!o.confirmSell) {
+      const raw = next && typeof next === 'object' ? (next as Record<string, unknown>) : {}
+      const clean = cleanSettings({ ...raw, version: 2, bots: raw.bots ?? settings.bots }, knownGroups())
+      const before = new Map(settings.lossRules.map((r) => [r.id, JSON.stringify(r)]))
+      const touched = clean.lossRules.filter((r) => r.on && r.sell && before.get(r.id) !== JSON.stringify(r))
+      if (touched.length) {
+        const reached = (await ruleViews(Date.now(), touched)).filter((v) => v.reached)
+        const symbols = [...new Set(reached.flatMap((v) => activeIn(v.rule).filter((t) => t.status === 'open').map((t) => t.symbol)))]
+        if (symbols.length) throw fail(409, `This rule is already reached: it would sell ${symbols.join(', ')} now. Save again to confirm.`)
+      }
+    }
+    return saveSettings(next)
+  }
+
   /** How much of every cap is used, and which stocks the wash-sale rule blocks, for the Dashboard. */
-  function limitsView(now = Date.now()): { all: CapUse[]; bots: Record<string, CapUse[]>; rules: unknown[]; wash: { symbol: string; until: number }[] } {
+  function limitsView(now = Date.now()): { all: CapUse[]; bots: Record<string, CapUse[]>; rules: RuleView[]; wash: { symbol: string; until: number }[] } {
     const trades = limitTrades()
     const bots: Record<string, CapUse[]> = {}
     for (const [id, bs] of Object.entries(settings.bots)) {
@@ -163,7 +302,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     }
     const wash = [...blockedSymbols(now, trades)].map(([symbol, b]) => ({ symbol, until: b.until })).sort((a, b) => a.symbol.localeCompare(b.symbol))
     const l = settings.limits
-    return { all: capUses(trades, { perDay: l.newPerDay, perWeek: l.newPerWeek, perMonth: l.newPerMonth }, now), bots, rules: [], wash }
+    return { all: capUses(trades, { perDay: l.newPerDay, perWeek: l.newPerWeek, perMonth: l.newPerMonth }, now), bots, rules: lastRules, wash }
   }
 
   const intradayUniverses = (s: Settings): Universe[] => instances(s).filter(({ bs, bot }) => bot.style === 'intraday' && bs.enabled).map(({ bs }) => bs)
@@ -460,8 +599,10 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
       const blocked = blockedSymbols(now, trades)
       const intraday = intradayAllowed(clock.day, blocked)
       const swing = swingCandidates(clock.day, blocked)
+      const reached = (await ruleViews(now, settings.lossRules, trades)).filter((v) => v.reached)
       for (const { id, bs, bot } of instances(settings)) {
         if (!bs?.enabled) continue
+        if (reached.some((v) => v.rule.scope === 'all' || (v.rule.scope === 'bot' && v.rule.target === id))) continue
         if (bot.style === 'intraday' && !clock.open && !force) continue
         if (bot.style === 'swing' && !force && !(clock.open && clock.min >= SWING_FROM_MIN)) continue
         const p = strategyParams(bot, bs.params)
@@ -478,7 +619,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
         }
         const symbols = bot.style === 'swing' ? (swing.get(id) ?? []) : watched.filter((x) => intraday.has(x))
         for (const symbol of symbols) {
-          if (busy.has(symbol)) continue
+          if (busy.has(symbol) || reached.some((v) => v.rule.scope === 'symbol' && v.rule.target === symbol)) continue
           seen.add(symbol)
           try {
             const got = await bars(symbol, bot.timeframe, undefined, { dividends: bot.needsDividends })
@@ -577,6 +718,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     g.blocks.push(...capCheck(p.bot, cost, now, trades).blocks)
     const wash = blockedSymbols(now, trades).get(p.symbol)
     if (wash) g.blocks.push(washReason(p.symbol, wash))
+    for (const v of await ruleViews(now, settings.lossRules, trades)) if (v.reached && inScope(v.rule, p)) g.blocks.push(ruleReason(v))
     if (g.blocks.length) {
       log('warn', `Blocked ${p.symbol} (${p.bot}): ${g.blocks.join(' ')}`)
       return { ok: false, blocks: g.blocks, warnings: g.warnings }
@@ -825,16 +967,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
    */
   async function flatten() {
     if (ib.state.status !== 'connected') throw new Error('Not connected to TWS')
-    const trades = db.activeTrades()
-    for (const t of trades) for (const id of t.orderIds) ib.cancel(id)
-    const left = new Map(ib.state.positions.filter((p) => p.shares > 0).map((p) => [p.symbol, p.shares]))
-    for (const t of trades) {
-      const n = Math.min(left.get(t.symbol) ?? 0, t.shares)
-      if (n <= 0) continue
-      left.set(t.symbol, (left.get(t.symbol) ?? 0) - n)
-      await ib.sellMarket(t.symbol, n, `mt:${t.id.slice(0, 8)}:close`)
-      log('order', `Flatten: sold ${n} ${t.symbol} at market`)
-    }
+    for (const s of await sellTrades(db.activeTrades())) log('order', `Flatten: sold ${s} at market`)
   }
 
   /** Rebuilds every daily group from the TWS scanner; a group keeps its last list when the scanner can't answer. */
@@ -881,6 +1014,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
       fillsReadAt = Date.now()
       await recordFills()
     }
+    await checkRules().catch((e) => log('error', `Loss limits couldn't be checked: ${(e as Error).message}`))
     snapshotPnl()
     const clock = marketClock()
     const slot = Math.floor(clock.min / 5)
@@ -909,6 +1043,6 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     timer = null
   }
 
-  return { limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
+  return { checkRules, updateSettings, limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
 }
 export type Engine = ReturnType<typeof createEngine>

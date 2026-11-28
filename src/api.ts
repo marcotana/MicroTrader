@@ -1,7 +1,7 @@
 import { reactive } from 'vue'
 import type { BtStats, BtTrade } from './core/backtest'
 import type { Group } from './core/groups'
-import type { Settings } from './core/settings'
+import type { LossRule, Settings } from './core/settings'
 import type { BotPnl, TradeResult } from './core/pnl'
 
 export type { Group }
@@ -71,10 +71,19 @@ export interface CapUse {
   cap: number
   lifts: number | null
 }
+export interface RuleView {
+  rule: LossRule
+  loss: number
+  reached: boolean
+  lifts: number
+  leftOut: number
+  unpriced: number
+  sold: boolean
+}
 export interface LimitsView {
   all: CapUse[]
   bots: Record<string, CapUse[]>
-  rules: unknown[]
+  rules: RuleView[]
   wash: { symbol: string; until: number }[]
 }
 

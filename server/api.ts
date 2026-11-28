@@ -136,7 +136,7 @@ export function createApi(root: string) {
     if (path === '/settings' && m === 'PUT') {
       const prev = engine.getSettings()
       // The kill switch and the live lock change only through their own actions.
-      const next = engine.saveSettings({ ...(b.settings as object), halted: prev.halted, liveUnlocked: prev.liveUnlocked })
+      const next = await engine.updateSettings({ ...(b.settings as object), halted: prev.halted, liveUnlocked: prev.liveUnlocked }, { confirmSell: b.confirmSell === true })
       return send(res, 200, { settings: next })
     }
     if (path === '/live-lock' && m === 'POST') {

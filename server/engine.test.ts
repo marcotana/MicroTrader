@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { rsi2Dip } from '../src/core/bots.ts'
 import { sizeShares } from '../src/core/risk.ts'
-import type { BotSettings } from '../src/core/settings.ts'
+import type { BotSettings, LossRule } from '../src/core/settings.ts'
 import type { DailyScan, Group } from '../src/core/groups.ts'
 import type { Bar, Timeframe } from '../src/core/types.ts'
 import { openDb, type TradeRow } from './db.ts'
@@ -739,5 +739,118 @@ describe('engine: caps and wash sales', () => {
     expect(r.asked.includes('AAA')).toBe(false)
     expect(db.listProposals()).toEqual([])
     expect(db.listLog().filter((l) => l.msg === `${NAME}: every stock it watches is blocked by the wash-sale rule`)).toHaveLength(1)
+  })
+})
+
+describe('engine: loss rules', () => {
+  const NAME_RE = 'Oversold snap-back \\(RSI 2\\)'
+  /** New York time on Tuesday 1 December 2026 (EST). */
+  const T = (h: number, m = 0, day = '2026-12-01') => Date.parse(`${day}T${String(h + 5).padStart(2, '0')}:${String(m).padStart(2, '0')}:00Z`)
+  let k = 0
+  const tid = () => `${(++k + 0x100).toString(16).padStart(8, '0')}-0000-4000-8000-000000000000`
+  function add(db: ReturnType<typeof openDb>, o: Partial<TradeRow>, fills: ['BUY' | 'SELL', number, number, number][]) {
+    const t: TradeRow = { id: tid(), symbol: 'AAA', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 10, limit: 10, stop: 9, target: 12, orderIds: [], openedAt: fills[0]?.[3] ?? Date.now(), day: '2026-12-01', status: 'closed', exitNote: null, closedAt: null, timeExitSent: false, account: '', ...o }
+    db.addTrade(t)
+    for (const [side, shares, price, at] of fills) db.addFill({ execId: `${t.id}${side}${at}`, tradeId: t.id, side, shares, price, at, commission: 1 })
+    return t
+  }
+  /** A losing round trip of rsi2 in BBB, $52 after commissions, that ended at `end`. */
+  const lose52 = (db: ReturnType<typeof openDb>, end: number) => add(db, { symbol: 'BBB', closedAt: end }, [['BUY', 10, 10, end - 3600e3], ['SELL', 10, 5, end]])
+  function rulesIb(positions: unknown[] = []) {
+    const sold: [string, number, string][] = []
+    const cancelled: number[] = []
+    const ib = { ...fakeIb({ connected: true }), state: { status: 'connected', account: 'DU1', positions, orders: [], paper: true, dayPnl: 0, netLiq: 50_000 }, price: async () => 20, placeBracket: async () => [1, 2, 3], cancel: (id: number) => cancelled.push(id), sellMarket: async (s: string, n: number, ref: string) => (sold.push([s, n, ref]), 1) }
+    return Object.assign(ib as unknown as Ib, { sold, cancelled })
+  }
+  const rule = (o: Partial<LossRule> = {}): LossRule => ({ id: 'r1', on: true, scope: 'bot', target: 'rsi2', window: 'day', maxLoss: 50, sell: false, count: 'window', ...o })
+  const withRules = (e: ReturnType<typeof realEngine>, rules: LossRule[]) => e.saveSettings({ ...e.getSettings(), lossRules: rules })
+  const pos = (shares: number, marketPrice: number) => ({ symbol: 'AAA', shares, avgCost: 10, marketPrice, marketValue: shares * marketPrice, unrealized: 0 })
+
+  it('a reached bot rule stops that bot proposing and blocks approval', async () => {
+    const db = openDb(':memory:')
+    db.putGroup(custom('c-x', ['AAA']))
+    lose52(db, Date.now() - 60e3)
+    const r = recorder((s) => (s === 'AAA' ? dailyBars(true) : []))
+    const e = createEngine(db, rulesIb(), { fetchBars: r.fetchBars })
+    only(e, { rsi2: { groups: ['c-x'] } })
+    withRules(e, [rule()])
+    await e.scan(true)
+    expect(db.listProposals()).toEqual([])
+    const id = tid()
+    db.addProposal({ id, createdAt: Date.now(), expiresAt: Date.now() + 600_000, symbol: 'AAA', bot: 'rsi2', strategy: 'rsi2', style: 'swing', barT: 1, entry: 20, stop: 19, target: 22, shares: 5, why: [], source: 'test', status: 'open', note: null, decidedAt: null })
+    const res = await e.approve(id)
+    expect(res.blocks.find((b) => b.startsWith('Loss limit reached:'))).toMatch(new RegExp(`^Loss limit reached: ${NAME_RE} lost \\$52 today \\(limit \\$50\\)\\. New trades resume \\w{3} \\d{1,2}\\.$`))
+  })
+
+  it('a reached rule cancels unfilled entries in its scope', async () => {
+    const db = openDb(':memory:')
+    lose52(db, T(9, 45))
+    add(db, { status: 'working', orderIds: [7, 8, 9], symbol: 'CCC' }, [])
+    add(db, { status: 'working', orderIds: [11], symbol: 'DDD', bot: 'orb', strategy: 'orb' }, [])
+    const ib = rulesIb()
+    const e = realEngine(db, ib)
+    withRules(e, [rule()])
+    await e.checkRules(T(10))
+    expect(ib.cancelled).toEqual([7, 8, 9])
+  })
+
+  it('also sell sells each trade in scope with its own reference, during market hours only', async () => {
+    const db = openDb(':memory:')
+    lose52(db, T(9, 45))
+    const t = add(db, { status: 'open', shares: 10 }, [['BUY', 10, 10, T(9, 40)]])
+    const ib = rulesIb([pos(30, 10)])
+    const e = realEngine(db, ib)
+    withRules(e, [rule({ sell: true })])
+    await e.checkRules(T(17))
+    expect(ib.sold).toEqual([])
+    await e.checkRules(T(10))
+    expect(ib.sold).toEqual([['AAA', 10, `mt:${t.id.slice(0, 8)}:close`]])
+  })
+
+  it('sells at most once per window across restarts', async () => {
+    const db = openDb(':memory:')
+    lose52(db, T(9, 45))
+    add(db, { status: 'open', shares: 10 }, [['BUY', 10, 10, T(9, 40)]])
+    const a = rulesIb([pos(10, 10)])
+    const first = realEngine(db, a)
+    withRules(first, [rule({ sell: true })])
+    await first.checkRules(T(10))
+    await first.checkRules(T(10, 1))
+    const b = rulesIb([pos(10, 10)])
+    await realEngine(db, b).checkRules(T(10, 2))
+    expect(a.sold).toHaveLength(1)
+    expect(b.sold).toEqual([])
+  })
+
+  it('the pause lifts when the window ends', async () => {
+    const db = openDb(':memory:')
+    lose52(db, T(9, 45))
+    const e = realEngine(db, rulesIb())
+    withRules(e, [rule()])
+    expect((await e.checkRules(T(10)))[0]).toMatchObject({ reached: true, loss: -52, lifts: T(0, 0, '2026-12-02') })
+    expect((await e.checkRules(T(10, 0, '2026-12-02')))[0]).toMatchObject({ reached: false, loss: 0 })
+  })
+
+  it('a rule saved while reached sells only after the owner confirmed', async () => {
+    const db = openDb(':memory:')
+    lose52(db, Date.now() - 60e3)
+    add(db, { status: 'open', shares: 10 }, [['BUY', 10, 10, Date.now() - 120e3]])
+    const e = realEngine(db, rulesIb([pos(10, 10)]))
+    const next = { ...e.getSettings(), lossRules: [rule({ sell: true })] }
+    await expect(e.updateSettings(next)).rejects.toMatchObject({ status: 409, message: 'This rule is already reached: it would sell AAA now. Save again to confirm.' })
+    expect(e.getSettings().lossRules).toEqual([])
+    await e.updateSettings(next, { confirmSell: true })
+    expect(e.getSettings().lossRules).toHaveLength(1)
+  })
+
+  it('window count does not sell a swing trade for an earlier loss', async () => {
+    const db = openDb(':memory:')
+    add(db, { status: 'open', shares: 50 }, [['BUY', 50, 10, T(10, 0, '2026-11-24')]])
+    const closes: Bar[] = [{ t: Date.parse('2026-11-30T14:30:00Z'), o: 8, h: 8, l: 8, c: 8, v: 1 }]
+    const e = realEngine(db, rulesIb([pos(50, 8)]), { fetchBars: async () => closes })
+    withRules(e, [rule()])
+    expect((await e.checkRules(T(10)))[0]).toMatchObject({ reached: false, loss: 0 })
+    withRules(e, [rule({ count: 'whole' })])
+    expect((await e.checkRules(T(10)))[0]).toMatchObject({ reached: true, loss: -101 })
   })
 })
