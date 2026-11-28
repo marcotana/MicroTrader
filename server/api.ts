@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { BACKTEST_DEFAULTS, backtest, stats, type BtTrade } from '../src/core/backtest.ts'
 import { BOTS, botById, botParams } from '../src/core/bots.ts'
 import { sessionVwap } from '../src/core/indicators.ts'
-import { MARKET_SYMBOL, cleanSymbols } from '../src/core/groups.ts'
+import { MARKET_SYMBOL, SWING_CAP, cleanSymbols, resolveUniverse } from '../src/core/groups.ts'
 import { openDb } from './db.ts'
 import { createEngine, marketClock } from './engine.ts'
 import { createIb } from './ib.ts'
@@ -14,7 +14,12 @@ import { createIb } from './ib.ts'
  * app's own page.
  *
  *   GET  /api/state                        everything the page shows
- *   PUT  /api/settings  {settings}          limits, watchlist, bots, connection
+ *   PUT  /api/settings  {settings}          limits, bots (what each watches), connection
+ *   GET  /api/groups                        every group with its symbols
+ *   POST /api/groups  {name, symbols}       a new group of your own
+ *   PUT  /api/groups/:id  {name?, symbols?, scan?}
+ *   DELETE /api/groups/:id                  your own groups, when no bot watches them
+ *   POST /api/groups/:id/refresh            index lists: download again; daily lists: ask the TWS scanner
  *   POST /api/connect | /api/disconnect
  *   POST /api/scan                          scan now (swing bots too)
  *   POST /api/proposals/:id/approve | /reject
@@ -36,7 +41,7 @@ export function createApi(root: string) {
     res.end(JSON.stringify(body))
   }
   async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
-    if (req.method === 'GET') return {}
+    if (req.method === 'GET' || req.method === 'DELETE') return {}
     if (!String(req.headers['content-type'] ?? '').startsWith('application/json')) throw Object.assign(new Error('Expected JSON'), { status: 415 })
     const chunks: Buffer[] = []
     for await (const c of req) chunks.push(c as Buffer)
@@ -50,6 +55,7 @@ export function createApi(root: string) {
       ib: ib.state,
       clock: marketClock(),
       scanner: engine.status,
+      shortlist: engine.shortlist(),
       proposals: db.listProposals(),
       trades: db.listTrades(),
       log: db.listLog(),
@@ -61,7 +67,10 @@ export function createApi(root: string) {
     if (!bot) throw Object.assign(new Error('Unknown bot'), { status: 400 })
     const s = engine.getSettings()
     const p = botParams(bot, (b.params as Record<string, number>) ?? s.bots[bot.id]?.params)
-    const symbols = cleanSymbols(b.symbols, 40)
+    // Backtests read Yahoo for each symbol, so a big group is cut to the first SWING_CAP by name.
+    const universe = resolveUniverse(s.bots[bot.id] ?? { groups: [], extra: [], exclude: [] }, engine.groupMap())
+    const symbols = Array.isArray(b.symbols) ? cleanSymbols(b.symbols, SWING_CAP) : universe.slice(0, SWING_CAP)
+    const note = !Array.isArray(b.symbols) && universe.length > SWING_CAP ? `Tested the first ${SWING_CAP} of ${universe.length} symbols this bot watches.` : null
     let marketOk: ((t: number) => boolean | undefined) | undefined
     if (bot.style === 'intraday') {
       try {
@@ -86,7 +95,7 @@ export function createApi(root: string) {
       }
     }
     all.sort((a, c) => a.exitT - c.exitT)
-    return { bot: bot.id, params: p, rows, overall: stats(all), costs: BACKTEST_DEFAULTS }
+    return { bot: bot.id, params: p, rows, overall: stats(all), costs: BACKTEST_DEFAULTS, note }
   }
 
   async function route(req: IncomingMessage, res: ServerResponse, path: string) {
@@ -103,7 +112,7 @@ export function createApi(root: string) {
     if (path === '/live-lock' && m === 'POST') {
       const unlock = b.unlock === true && b.confirm === 'TRADE LIVE'
       if (b.unlock === true && !unlock) return send(res, 400, { error: 'Type TRADE LIVE to unlock live trading' })
-      engine.saveSettings({ ...engine.getSettings(), liveUnlocked: unlock })
+      engine.saveSettings({ ...engine.getSettings(), liveUnlocked: unlock }, { check: false })
       db.log('warn', unlock ? 'Live trading UNLOCKED' : 'Live trading locked')
       return send(res, 200, state())
     }
@@ -144,6 +153,15 @@ export function createApi(root: string) {
       return send(res, 200, state())
     }
     if (path === '/backtest' && m === 'POST') return send(res, 200, await runBacktest(b))
+    if (path === '/groups' && m === 'GET') return send(res, 200, { groups: db.listGroups() })
+    if (path === '/groups' && m === 'POST') return send(res, 200, { group: engine.createGroup(b) })
+    const gr = path.match(/^\/groups\/([a-z0-9-]{1,40})(\/refresh)?$/)
+    if (gr && !gr[2] && m === 'PUT') return send(res, 200, { group: engine.updateGroup(gr[1], b) })
+    if (gr && !gr[2] && m === 'DELETE') {
+      engine.deleteGroup(gr[1])
+      return send(res, 200, { ok: true })
+    }
+    if (gr && gr[2] && m === 'POST') return send(res, 200, { group: await engine.refreshGroup(gr[1]) })
     send(res, 404, { error: 'Not found' })
   }
 

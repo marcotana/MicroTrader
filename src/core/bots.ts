@@ -195,6 +195,13 @@ export const rsi2Dip: Bot = {
     return c[i] > s ? `Closed above the ${p.exitSma}-day average` : null
   },
   maxHold: (p) => p.hold,
+  nearSetup(bars, i, p) {
+    const c = closes(bars)
+    const r = cached(bars, 'rsi2', () => rsi(c, 2))[i]
+    if (!(r <= p.rsiMax + 25)) return null
+    if (p.trendFilter && !(c[i] > cached(bars, 'sma200', () => sma(c, 200))[i])) return null
+    return Math.max(0, r - p.rsiMax)
+  },
 }
 function downDays(c: number[], i: number) {
   let n = 0
@@ -244,6 +251,13 @@ export const reboundSwing: Bot = {
     ])
   },
   maxHold: (p) => p.hold,
+  nearSetup(bars, i, p) {
+    if (i < 61) return null
+    const hi = Math.max(...bars.slice(i - 60, i + 1).map((q) => q.h))
+    const lo = Math.min(...bars.slice(i - 20, i + 1).map((q) => q.l))
+    const dd = ((hi - lo) / hi) * 100
+    return dd < 0.8 * p.drawdownPct ? null : Math.max(0, p.drawdownPct - dd)
+  },
 }
 
 export const BOTS: Bot[] = [openingRangeBreakout, vwapReclaim, trendPullback, rsi2Dip, reboundSwing]

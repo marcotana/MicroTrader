@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import type { DailyScan } from '../src/core/groups.ts'
+import { rsi2Dip } from '../src/core/bots.ts'
+import type { DailyScan, Group } from '../src/core/groups.ts'
+import type { Bar, Timeframe } from '../src/core/types.ts'
 import { openDb } from './db.ts'
-import { createEngine } from './engine.ts'
+import { createEngine, marketClock } from './engine.ts'
 import type { Ib } from './ib.ts'
 
 /** Just enough of the TWS connection for the engine. */
@@ -63,5 +65,116 @@ describe('engine: groups', () => {
     db.putGroup({ ...db.getGroup('d-volume')!, symbols: ['OLD'], refreshedAt: Date.parse('2026-11-30T15:00:00Z') })
     await e.rebuildDaily(AT_936)
     expect(db.getGroup('d-volume')?.symbols).toEqual(['OLD'])
+  })
+})
+
+const custom = (id: string, symbols: string[]): Group => ({ id, name: id, kind: 'custom', symbols, refreshedAt: null, note: null, scan: null })
+const many = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => `${prefix}${String.fromCharCode(65 + Math.floor(i / 26))}${String.fromCharCode(65 + (i % 26))}`)
+const OFF = { enabled: false, groups: [], extra: [], exclude: [] }
+/** Only the named bots on, each watching what's given. */
+function only(e: ReturnType<typeof createEngine>, bots: Record<string, { groups?: string[]; extra?: string[]; exclude?: string[] }>) {
+  const s = e.getSettings()
+  e.saveSettings({ ...s, bots: Object.fromEntries(Object.keys(s.bots).map((id) => [id, bots[id] ? { ...OFF, ...s.bots[id], groups: [], extra: [], exclude: [], ...bots[id], enabled: true } : { ...s.bots[id], ...OFF }])) })
+}
+/** Daily bars: a steady uptrend, or one that ends in five down closes. */
+const dailyBars = (dip: boolean): Bar[] => {
+  const t0 = Date.parse('2026-06-01T14:30:00Z')
+  const c = Array.from({ length: 60 }, (_, i) => 20 + i * 0.1).concat(dip ? [25, 24, 23, 22, 21] : [26.1, 26.2, 26.3, 26.4, 26.5])
+  return c.map((v, i) => ({ t: t0 + i * 864e5, o: v, h: v + 0.2, l: v - 0.2, c: v, v: 1e6 }))
+}
+function recorder(pick: (s: string) => Bar[] = () => []) {
+  const asked: string[] = []
+  const fetchBars = async (s: string, _tf: Timeframe) => (asked.push(s), pick(s))
+  return { asked, fetchBars }
+}
+
+describe('engine: scanning groups', () => {
+  it('scans what an intraday bot watches, minus excluded symbols', async () => {
+    const db = openDb(':memory:')
+    db.putGroup(custom('c-a', ['AAA', 'BBB']))
+    const r = recorder()
+    const e = createEngine(db, fakeIb(), { fetchBars: r.fetchBars })
+    only(e, { orb: { groups: ['c-a'], exclude: ['BBB'] } })
+    await e.scan(true)
+    expect(new Set(r.asked)).toEqual(new Set(['QQQ', 'AAA']))
+  })
+
+  it('reads only the shortlist of a swing bot watching a big group', async () => {
+    const db = openDb(':memory:')
+    db.putGroup(custom('c-big', many('X', 60)))
+    const r = recorder()
+    const e = createEngine(db, fakeIb(), { fetchBars: r.fetchBars })
+    only(e, { rsi2: { groups: ['c-big'] } })
+    const five = many('X', 5)
+    db.putSetting('shortlist', { day: marketClock().day, byBot: { rsi2: { from: 60, symbols: five } } })
+    await e.scan(true)
+    expect(r.asked.filter((s) => s !== 'QQQ').sort()).toEqual(five)
+  })
+
+  it('reads at most 40 symbols for all swing bots together', async () => {
+    const db = openDb(':memory:')
+    db.putGroup(custom('c-a', many('A', 45)))
+    db.putGroup(custom('c-b', many('B', 45)))
+    const r = recorder()
+    const e = createEngine(db, fakeIb(), { fetchBars: r.fetchBars })
+    only(e, { rsi2: { groups: ['c-a'] }, rebound: { groups: ['c-b'] } })
+    db.putSetting('shortlist', { day: marketClock().day, byBot: { rsi2: { from: 45, symbols: many('A', 35) }, rebound: { from: 45, symbols: many('B', 35) } } })
+    await e.scan(true)
+    expect(new Set(r.asked.filter((s) => s !== 'QQQ')).size).toBe(40)
+  })
+
+  it('shortlists the symbols near a setup before the open', async () => {
+    const db = openDb(':memory:')
+    const symbols = many('S', 45)
+    db.putGroup(custom('c-big', symbols))
+    const r = recorder((s) => dailyBars(s === symbols[3] || s === symbols[7]))
+    const e = createEngine(db, fakeIb(), { fetchBars: r.fetchBars, pace: 0 })
+    only(e, { rsi2: { groups: ['c-big'] } })
+    await e.buildShortlist(Date.parse('2026-12-01T12:00:00Z')) // 7:00 am EST
+    expect(e.shortlist()?.byBot.rsi2).toEqual({ from: 45, symbols: [symbols[3], symbols[7]].sort() })
+    expect(db.getSetting('shortlist')).toMatchObject({ day: '2026-12-01' })
+  })
+
+  it('scores RSI-2 dips as near and steady uptrends as not', () => {
+    const up = dailyBars(false)
+    const dip = dailyBars(true)
+    expect(rsi2Dip.nearSetup!(up, up.length - 1, rsi2Dip.defaults)).toBeNull()
+    expect(rsi2Dip.nearSetup!(dip, dip.length - 1, rsi2Dip.defaults)).toBeLessThanOrEqual(25)
+  })
+})
+
+describe('engine: editing groups', () => {
+  it('refuses to delete a group a bot watches, naming the bot', () => {
+    const db = openDb(':memory:')
+    const e = createEngine(db, fakeIb())
+    expect(() => e.deleteGroup('mine')).toThrow(/Opening-range breakout/)
+    const g = e.createGroup({ name: 'Spare', symbols: ['soun'] })
+    expect(g).toMatchObject({ kind: 'custom', symbols: ['SOUN'] })
+    expect(g.id).toMatch(/^c-[0-9a-f]{8}$/)
+    e.deleteGroup(g.id)
+    expect(db.getGroup(g.id)).toBeNull()
+  })
+
+  it('refuses a group edit that puts intraday bots over 30 symbols', () => {
+    const db = openDb(':memory:')
+    const e = createEngine(db, fakeIb())
+    expect(() => e.updateGroup('mine', { symbols: many('M', 31) })).toThrow(/31 symbols; the limit is 30/)
+    expect(db.getGroup('mine')?.symbols).toContain('SOUN')
+  })
+
+  it('refuses settings that put intraday bots over 30 symbols', () => {
+    const db = openDb(':memory:')
+    db.putGroup(custom('c-big', many('X', 31)))
+    const e = createEngine(db, fakeIb())
+    const s = e.getSettings()
+    expect(() => e.saveSettings({ ...s, bots: { ...s.bots, orb: { ...s.bots.orb, groups: ['c-big'] } } })).toThrow(/limit is 30/)
+  })
+
+  it('lets only custom groups change their symbols', () => {
+    const db = openDb(':memory:')
+    const e = createEngine(db, fakeIb())
+    expect(() => e.updateGroup('sp500', { symbols: ['AAA'] })).toThrow(/can't be edited/)
+    expect(() => e.deleteGroup('d-gainers')).toThrow(/Only your own groups/)
+    expect(e.updateGroup('d-gainers', { scan: { scanCode: 'TOP_PERC_GAIN', abovePrice: 5, belowPrice: 50, aboveVolume: 1e6, rows: 40 } }).scan?.rows).toBe(30)
   })
 })

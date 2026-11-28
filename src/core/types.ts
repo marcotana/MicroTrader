@@ -51,6 +51,11 @@ export interface Bot {
   exitAt?(bars: Bar[], i: number, p: Record<string, number>, entry: number): string | null
   /** Most bars to hold (swing) before exiting at the close */
   maxHold?(p: Record<string, number>): number
+  /**
+   * Swing bots watching a big group: how close bar i is to a signal, read before the open to pick which symbols get
+   * fresh bars near the close. null = not close; lower = closer; 0 = it would signal now. Without it every symbol is kept.
+   */
+  nearSetup?(bars: Bar[], i: number, p: Record<string, number>): number | null
 }
 
 export interface Limits {

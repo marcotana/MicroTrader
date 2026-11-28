@@ -1,6 +1,9 @@
 import { reactive } from 'vue'
 import type { BtStats, BtTrade } from './core/backtest'
+import type { Group } from './core/groups'
 import type { Settings } from './core/settings'
+
+export type { Group }
 
 export interface Proposal {
   id: string
@@ -48,6 +51,8 @@ export interface AppState {
   ib: IbView
   clock: { open: boolean; label: string; day: string }
   scanner: { lastScan: number; scanning: boolean; lastError: string | null; sources: Record<string, string> }
+  /** Today's swing shortlists (bots watching more than 40 symbols), or null before the first one */
+  shortlist: { day: string; byBot: Record<string, { from: number; symbols: string[] }> } | null
   proposals: Proposal[]
   trades: Trade[]
   log: { at: number; level: string; msg: string }[]
@@ -58,6 +63,8 @@ export interface BacktestResult {
   rows: { symbol: string; source: string; stats: BtStats; trades: BtTrade[]; error?: string }[]
   overall: BtStats
   costs: { slipPct: number; commissionPerShare: number; minCommission: number }
+  /** Set when a big group was cut for the test */
+  note: string | null
 }
 
 export async function call<T = AppState>(method: string, path: string, body?: unknown): Promise<T> {
@@ -66,6 +73,9 @@ export async function call<T = AppState>(method: string, path: string, body?: un
   if (!res.ok) throw new Error(data.error ?? `Request failed (${res.status})`)
   return data as T
 }
+
+/** Every group with its symbols. Not part of /state: the index lists hold over a thousand symbols. */
+export const loadGroups = () => call<{ groups: Group[] }>('GET', '/groups').then((r) => r.groups)
 
 /** The page's copy of the server state, refreshed every few seconds. */
 export const app = reactive<{ state: AppState | null; error: string | null }>({ state: null, error: null })

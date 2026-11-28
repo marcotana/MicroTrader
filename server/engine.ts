@@ -1,12 +1,13 @@
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { BOTS, botParams } from '../src/core/bots.ts'
 import { CLOSE_MIN, OPEN_MIN, et, sessionVwap } from '../src/core/indicators.ts'
 import { checkOrder, proposalExpiry, sizeShares } from '../src/core/risk.ts'
-import { DAILY_SEEDS, INDEX_SOURCES, SECTORS, cleanSymbols, sectorGroupId, type Group } from '../src/core/groups.ts'
+import { DAILY_SEEDS, INDEX_SOURCES, INTRADAY_BUDGET, SECTORS, SWING_CAP, checkBudget, cleanSymbols, resolveUniverse, sectorGroupId, type DailyScan, type Group, type Universe } from '../src/core/groups.ts'
 import { MARKET_SYMBOL, MY_WATCHLIST, START_WATCHLIST, cleanSettings, migrateLegacy, type Settings } from '../src/core/settings.ts'
 import type { Bar, Timeframe } from '../src/core/types.ts'
 import type { Db } from './db.ts'
 import type { Ib } from './ib.ts'
+import { downloadIndexGroups } from './indexes.ts'
 import { completed, yahooBars } from './yahoo.ts'
 
 /**
@@ -34,6 +35,18 @@ const TIME_EXIT_MIN = 15 * 60 + 55
 const SWING_FROM_MIN = 15 * 60 + 30
 /** Daily groups are rebuilt from the TWS scanner at these ET minutes: once the opening gaps are known, then mid-morning. */
 const DAILY_AT = [9 * 60 + 35, 10 * 60 + 30]
+/** Swing shortlists are built from 6:00 am ET until the 3:30 pm check, once per trading day. */
+const SHORTLIST_FROM_MIN = 6 * 60
+/** Index lists older than this are downloaded again. */
+const INDEX_MAX_AGE_MS = 30 * 864e5
+
+/** Per trading day, the symbols each swing bot with a big group reads near the close, closest to a setup first. */
+export interface Shortlist {
+  day: string
+  byBot: Record<string, { from: number; symbols: string[] }>
+}
+const fail = (status: number, message: string) => Object.assign(new Error(message), { status })
+const clamp = (v: unknown, lo: number, hi: number, d: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d)
 
 /**
  * Adds the groups every database needs (My watchlist, the daily lists, the index lists) without touching ones that
@@ -54,15 +67,25 @@ function seedGroups(db: Db): unknown {
   return raw
 }
 
-export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBars } = {}) {
+/** `pace`: milliseconds between Yahoo requests while building shortlists (tests pass 0). */
+export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBars; pace?: number } = {}) {
   const knownGroups = () => new Set(db.listGroups().map((g) => g.id))
   let settings: Settings = cleanSettings(seedGroups(db), knownGroups())
   const status = { lastScan: 0, scanning: false, lastError: null as string | null, sources: {} as Record<string, string> }
   const cache = new Map<string, { at: number; bars: Bar[]; source: string }>()
 
   const getSettings = () => settings
-  function saveSettings(next: unknown) {
-    settings = cleanSettings(next, knownGroups())
+  const groupMap = () => new Map(db.listGroups().map((g) => [g.id, g]))
+  const intradayUniverses = (s: Settings): Universe[] => BOTS.filter((b) => b.style === 'intraday' && s.bots[b.id]?.enabled).map((b) => s.bots[b.id])
+  /**
+   * Saves settings. Refused when the intraday bots would scan more than the budget; the kill switch and the live lock
+   * pass `check: false`, because they must never fail.
+   */
+  function saveSettings(next: unknown, { check = true } = {}) {
+    const clean = cleanSettings(next, knownGroups())
+    const over = check ? checkBudget(intradayUniverses(clean), groupMap()) : null
+    if (over) throw fail(400, over)
+    settings = clean
     db.putSetting('settings', settings)
     return settings
   }
@@ -94,6 +117,153 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     return new Map(q.map((b, i) => [b.t, b.c > vw[i]]))
   }
 
+  let cutLogged = ''
+  /**
+   * The symbols intraday bots may scan: all of them while within the budget. Over it (a daily list grew, say), the
+   * first ones by name, logged once a day, so TWS's pacing limit is never broken.
+   */
+  function intradayAllowed(day: string): Set<string> {
+    const groups = groupMap()
+    const all = [...new Set(intradayUniverses(settings).flatMap((u) => resolveUniverse(u, groups)))].sort()
+    if (all.length > INTRADAY_BUDGET && cutLogged !== day) {
+      cutLogged = day
+      log('warn', `Intraday scan cut to ${INTRADAY_BUDGET} of ${all.length} symbols`)
+    }
+    return new Set(all.slice(0, INTRADAY_BUDGET))
+  }
+
+  const shortlist = (): Shortlist | null => db.getSetting<Shortlist>('shortlist') ?? null
+  const noShortlistLogged = new Set<string>()
+  /**
+   * What each swing bot reads near the close: today's shortlist when it has one, else its whole universe. All swing
+   * bots together read at most SWING_CAP symbols, best-ranked first.
+   */
+  function swingCandidates(day: string): Map<string, string[]> {
+    const groups = groupMap()
+    const sl = shortlist()
+    const per = new Map<string, string[]>()
+    for (const bot of BOTS) {
+      const bs = settings.bots[bot.id]
+      if (bot.style !== 'swing' || !bs?.enabled) continue
+      const uni = resolveUniverse(bs, groups)
+      const listed = sl?.day === day ? sl.byBot[bot.id] : undefined
+      if (listed) per.set(bot.id, listed.symbols.filter((x) => uni.includes(x)))
+      else {
+        if (uni.length > SWING_CAP && !noShortlistLogged.has(`${day}:${bot.id}`)) {
+          noShortlistLogged.add(`${day}:${bot.id}`)
+          log('warn', `No shortlist today for ${bot.name} (the server wasn't running before the open); scanning ${SWING_CAP} of ${uni.length}`)
+        }
+        per.set(bot.id, uni.slice(0, SWING_CAP))
+      }
+    }
+    const best = new Map<string, number>()
+    for (const list of per.values()) list.forEach((x, i) => best.set(x, Math.min(best.get(x) ?? Infinity, i)))
+    const keep = new Set([...best].sort((a, b) => a[1] - b[1] || a[0].localeCompare(b[0])).slice(0, SWING_CAP).map(([x]) => x))
+    for (const [id, list] of per) per.set(id, list.filter((x) => keep.has(x)))
+    return per
+  }
+
+  let building = false
+  /**
+   * Stage 1 for swing bots watching more than SWING_CAP symbols: reads each symbol's completed daily bars from Yahoo
+   * (paced, so the free endpoint isn't hammered and TWS's limit is left to the intraday bots) and keeps the symbols
+   * within reach of a setup, closest first.
+   */
+  async function buildShortlist(now = Date.now()) {
+    if (building) return
+    building = true
+    try {
+      const groups = groupMap()
+      const fetchBars = opts.fetchBars ?? yahooBars
+      const pace = opts.pace ?? 1500
+      const read = new Map<string, Bar[] | null>()
+      const byBot: Shortlist['byBot'] = {}
+      for (const bot of BOTS) {
+        const bs = settings.bots[bot.id]
+        if (bot.style !== 'swing' || !bs?.enabled) continue
+        const uni = resolveUniverse(bs, groups)
+        if (uni.length <= SWING_CAP) continue
+        const p = botParams(bot, bs.params)
+        const scored: [string, number][] = []
+        for (const symbol of uni) {
+          if (!read.has(symbol)) {
+            if (read.size && pace) await new Promise((r) => setTimeout(r, pace))
+            read.set(symbol, await fetchBars(symbol, '1d').catch(() => null))
+          }
+          const b = read.get(symbol)
+          if (!b || b.length < 31) continue
+          const score = bot.nearSetup ? bot.nearSetup(b, b.length - 1, p) : 0
+          if (score != null) scored.push([symbol, score])
+        }
+        scored.sort((a, b) => a[1] - b[1] || a[0].localeCompare(b[0]))
+        byBot[bot.id] = { from: uni.length, symbols: scored.map(([x]) => x) }
+      }
+      db.putSetting('shortlist', { day: marketClock(now).day, byBot } satisfies Shortlist)
+      const n = Object.values(byBot).map((v) => `${v.symbols.length} of ${v.from}`)
+      if (n.length) log('info', `Swing shortlist ready: ${n.join(', ')}`)
+    } finally {
+      building = false
+    }
+  }
+
+  // ---------------------------------------------------------------- groups the owner edits
+  const groupName = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 60) : null)
+  function createGroup(b: { name?: unknown; symbols?: unknown }): Group {
+    const g: Group = { id: `c-${randomBytes(4).toString('hex')}`, name: groupName(b.name) ?? 'New group', kind: 'custom', symbols: cleanSymbols(b.symbols), refreshedAt: null, note: null, scan: null }
+    db.putGroup(g)
+    return g
+  }
+  /** Custom groups change name and symbols, daily lists name and filters, index lists only their name. */
+  function updateGroup(id: string, b: { name?: unknown; symbols?: unknown; scan?: unknown }): Group {
+    const g = db.getGroup(id)
+    if (!g) throw fail(404, 'No such group')
+    const next: Group = { ...g, name: groupName(b.name) ?? g.name }
+    if (b.symbols !== undefined) {
+      if (g.kind !== 'custom') throw fail(400, `${g.name} can't be edited: it's ${g.kind === 'index' ? 'an index list' : 'rebuilt from the TWS scanner every morning'}. Make your own group from it instead.`)
+      next.symbols = cleanSymbols(b.symbols)
+    }
+    if (b.scan !== undefined) {
+      if (g.kind !== 'daily' || !g.scan) throw fail(400, 'Only daily lists have scanner filters.')
+      const sc = (b.scan ?? {}) as Partial<DailyScan>
+      next.scan = {
+        scanCode: g.scan.scanCode,
+        abovePrice: clamp(sc.abovePrice, 0, 10_000, g.scan.abovePrice),
+        belowPrice: clamp(sc.belowPrice, 0, 100_000, g.scan.belowPrice),
+        aboveVolume: Math.round(clamp(sc.aboveVolume, 0, 1e9, g.scan.aboveVolume)),
+        rows: Math.round(clamp(sc.rows, 5, 30, g.scan.rows)),
+      }
+    }
+    const groups = groupMap()
+    groups.set(id, next)
+    const over = checkBudget(intradayUniverses(settings), groups)
+    if (over) throw fail(400, over)
+    db.putGroup(next)
+    return next
+  }
+  function deleteGroup(id: string) {
+    const g = db.getGroup(id)
+    if (!g) throw fail(404, 'No such group')
+    if (g.kind !== 'custom') throw fail(400, 'Only your own groups can be deleted.')
+    const users = BOTS.filter((b) => settings.bots[b.id]?.groups.includes(id)).map((b) => b.name)
+    if (users.length) throw fail(409, `${users.join(', ')} ${users.length === 1 ? 'watches' : 'watch'} ${g.name}. Take it off ${users.length === 1 ? 'that bot' : 'those bots'} first.`)
+    db.deleteGroup(id)
+  }
+  /** Downloads the index lists again; a list that fails keeps its last version and says why. */
+  async function refreshIndexes(now = Date.now()) {
+    const r = await downloadIndexGroups(groupMap(), fetch, now)
+    for (const g of r.groups) db.putGroup(g)
+    for (const e of r.errors) log('warn', `Index list refresh failed: ${e}`)
+    return r
+  }
+  async function refreshGroup(id: string) {
+    const g = db.getGroup(id)
+    if (!g) throw fail(404, 'No such group')
+    if (g.kind === 'index') await refreshIndexes()
+    else if (g.kind === 'daily') await rebuildDaily()
+    else throw fail(400, 'Your own groups change only when you edit them.')
+    return db.getGroup(id)
+  }
+
   /** One pass over every enabled bot and symbol. `force` reads swing bots outside the last half hour too. */
   async function scan(force = false): Promise<number> {
     if (status.scanning) return 0
@@ -104,13 +274,16 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     try {
       const busy = new Set([...db.activeTrades().map((t) => t.symbol), ...ib.state.positions.map((p) => p.symbol)])
       const gauge = await marketGauge().catch(() => new Map<number, boolean>())
+      const intraday = intradayAllowed(clock.day)
+      const swing = swingCandidates(clock.day)
       for (const bot of BOTS) {
         const bs = settings.bots[bot.id]
         if (!bs?.enabled) continue
         if (bot.style === 'intraday' && !clock.open && !force) continue
         if (bot.style === 'swing' && !force && !(clock.open && clock.min >= SWING_FROM_MIN)) continue
         const p = botParams(bot, bs.params)
-        for (const symbol of bs.extra) {
+        const symbols = bot.style === 'swing' ? (swing.get(bot.id) ?? []) : resolveUniverse(bs, groupMap()).filter((x) => intraday.has(x))
+        for (const symbol of symbols) {
           if (busy.has(symbol)) continue
           try {
             const got = await bars(symbol, bot.timeframe)
@@ -245,7 +418,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
    * stops and targets (cancelling those would leave them unprotected); Flatten sells them.
    */
   function halt() {
-    saveSettings({ ...settings, halted: true, scanner: false })
+    saveSettings({ ...settings, halted: true, scanner: false }, { check: false })
     let n = 0
     if (ib.state.status === 'connected')
       for (const o of ib.state.orders)
@@ -256,7 +429,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     log('warn', `KILL SWITCH: trading halted, scanner off, ${n} unfilled entr${n === 1 ? 'y' : 'ies'} cancelled. Stops on open positions stay.`)
   }
   function resume() {
-    saveSettings({ ...settings, halted: false })
+    saveSettings({ ...settings, halted: false }, { check: false })
     log('info', 'Trading resumed')
   }
   /** Sells every position the bots opened, at market, after cancelling their orders. */
@@ -298,6 +471,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
 
   let lastSlot = -1
   let dailyDone = ''
+  let indexTried = ''
   /** Every 20 s: expire stale proposals, follow TWS, time exits, and scan just after each 5-minute bar closes. */
   async function tick() {
     db.expireProposals(Date.now())
@@ -306,6 +480,13 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     const clock = marketClock()
     const slot = Math.floor(clock.min / 5)
     const secs = new Date().getSeconds()
+    const dow = et(Date.now()).dow
+    if (dow >= 1 && dow <= 5 && clock.min >= SHORTLIST_FROM_MIN && clock.min < SWING_FROM_MIN && shortlist()?.day !== clock.day && !building)
+      void buildShortlist().catch((e) => log('error', `Swing shortlist failed: ${(e as Error).message}`))
+    if (indexTried !== clock.day && db.listGroups().some((g) => g.kind === 'index' && (!g.refreshedAt || Date.now() - g.refreshedAt > INDEX_MAX_AGE_MS))) {
+      indexTried = clock.day
+      void refreshIndexes().catch((e) => log('error', `Index list refresh failed: ${(e as Error).message}`))
+    }
     const dueDaily = DAILY_AT.filter((m) => clock.min >= m).length
     if (clock.open && dueDaily && dailyDone !== `${clock.day}:${dueDaily}`) {
       dailyDone = `${clock.day}:${dueDaily}`
@@ -323,6 +504,6 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     timer = null
   }
 
-  return { getSettings, saveSettings, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
+  return { getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
 }
 export type Engine = ReturnType<typeof createEngine>
