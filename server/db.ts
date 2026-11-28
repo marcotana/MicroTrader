@@ -228,9 +228,12 @@ export function openDb(path: string) {
       return (db.prepare('SELECT * FROM trades ORDER BY opened_at').all() as Raw[]).map(trade)
     },
     /** Stores an execution once; true when it was new. */
+    /** Stores a fill once; a commission report that arrives after the fill was stored fills in its commission. */
     addFill(f: Fill): boolean {
       const r = db.prepare('INSERT OR IGNORE INTO fills (exec_id, trade_id, side, shares, price, at, commission) VALUES (?, ?, ?, ?, ?, ?, ?)').run(f.execId, f.tradeId, f.side, f.shares, f.price, f.at, f.commission)
-      return Number(r.changes) > 0
+      if (Number(r.changes) > 0) return true
+      if (f.commission != null) db.prepare('UPDATE fills SET commission = ? WHERE exec_id = ? AND commission IS NULL').run(f.commission, f.execId)
+      return false
     },
     fillsFor(tradeIds: string[]): Map<string, Fill[]> {
       const out = new Map<string, Fill[]>()

@@ -35,7 +35,7 @@ describe('P&L of a trade', () => {
 describe('P&L per bot', () => {
   it('a closed trade with no fills is unknown, not zero', () => {
     expect(summarize([{ bot: 'a', status: 'closed', result: tradeResult([]), marketPrice: null }])).toEqual({
-      a: { booked: 0, open: 0, total: 0, closed: 0, wins: 0, unknown: 1, openTrades: 0 },
+      a: { booked: 0, open: 0, total: 0, closed: 0, wins: 0, unknown: 1, openTrades: 0, unpriced: 0 },
     })
   })
 
@@ -50,9 +50,46 @@ describe('P&L per bot', () => {
         { bot: 'b', status: 'closed', result: loss, marketPrice: null },
       ]),
     ).toEqual({
-      a: { booked: 18, open: 9, total: 27, closed: 1, wins: 1, unknown: 0, openTrades: 1 },
-      b: { booked: -12, open: 0, total: -12, closed: 1, wins: 0, unknown: 0, openTrades: 0 },
+      a: { booked: 18, open: 9, total: 27, closed: 1, wins: 1, unknown: 0, openTrades: 1, unpriced: 0 },
+      b: { booked: -12, open: 0, total: -12, closed: 1, wins: 0, unknown: 0, openTrades: 0, unpriced: 0 },
     })
+  })
+})
+
+describe('P&L with incomplete or odd fills', () => {
+  it('an exit larger than the entry seen is not booked', () => {
+    expect(tradeResult([fill('BUY', 30, 10, 1), fill('SELL', 50, 11, 1)]).realized).toBeNull()
+  })
+
+  it('an oversell (stop and exit both filled) is not booked', () => {
+    expect(tradeResult([fill('BUY', 50, 10, 1), fill('SELL', 50, 10, 1), fill('SELL', 50, 10, 1)]).realized).toBeNull()
+  })
+
+  it('an IBKR execution correction replaces the first report', () => {
+    const r = tradeResult([
+      { ...fill('BUY', 50, 10, 1), execId: '0000e0d5.6575a3b4.01.01' },
+      { ...fill('BUY', 50, 10, 1), execId: '0000e0d5.6575a3b4.01.02' },
+      fill('SELL', 50, 11, 1),
+    ])
+    expect(r.bought).toBe(50)
+    expect(r.realized).toBeCloseTo(48)
+  })
+
+  it('estimates the commission per side, not per partial fill', () => {
+    const r = tradeResult([fill('BUY', 10, 10), fill('BUY', 10, 10), fill('BUY', 10, 10), fill('SELL', 30, 11)])
+    expect(r.commission).toBe(2)
+  })
+
+  it('a trade marked cancelled that has fills counts as closed', () => {
+    const loss = tradeResult([fill('BUY', 10, 10, 1), fill('SELL', 10, 9, 1)])
+    expect(summarize([{ bot: 'a', status: 'cancelled', result: loss, marketPrice: null }]).a).toMatchObject({ booked: -12, closed: 1, unknown: 0 })
+    expect(summarize([{ bot: 'a', status: 'cancelled', result: tradeResult([]), marketPrice: null }]).a).toMatchObject({ closed: 0, unknown: 0 })
+  })
+
+  it('an open trade held without a market price is counted as unpriced', () => {
+    const open = tradeResult([fill('BUY', 10, 10, 1)])
+    expect(summarize([{ bot: 'a', status: 'open', result: open, marketPrice: null }]).a).toMatchObject({ open: 0, unpriced: 1 })
+    expect(summarize([{ bot: 'a', status: 'open', result: tradeResult([]), marketPrice: null }]).a).toMatchObject({ unpriced: 0 })
   })
 })
 

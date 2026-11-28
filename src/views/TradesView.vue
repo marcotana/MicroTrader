@@ -8,8 +8,8 @@ const res = (id: string) => s.value.pnl.trades[id]
 /** A closed trade's P&L, or why there is none. */
 function pnlOf(t: { id: string; status: string }): { text: string; cls: string } {
   const r = res(t.id)
-  if (t.status !== 'closed') return { text: '', cls: '' }
-  if (r?.realized == null) return { text: 'Fill not recorded', cls: 'muted' }
+  if (t.status !== 'closed' && !(t.status === 'cancelled' && r?.bought)) return { text: '', cls: '' }
+  if (r?.realized == null) return { text: r?.bought || r?.sold ? 'Fills incomplete' : 'Fill not recorded', cls: 'muted' }
   return { text: signed(r.realized), cls: r.realized > 0 ? 'up' : r.realized < 0 ? 'down' : '' }
 }
 </script>
@@ -30,7 +30,7 @@ function pnlOf(t: { id: string; status: string }): { text: string; cls: string }
         </tbody>
       </table>
     </div>
-    <p class="small muted">Entry and exit are average fill prices from TWS; P&amp;L is after commissions. TWS only reports a day's fills that same day, so a trade that filled while the app was off shows "Fill not recorded" and isn't counted in the results.</p>
+    <p class="small muted">Entry and exit are average fill prices from TWS; P&amp;L is after commissions. TWS only reports a day's fills that same day, so a trade that filled while the app was off shows "Fill not recorded" and isn't counted in the results. "Fills incomplete" means the shares sold don't match the shares bought (part of a fill was missed, or a sell filled twice): that trade isn't counted either.</p>
   </section>
   <section class="card stack">
     <h2>Activity log</h2>

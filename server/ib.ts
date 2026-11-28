@@ -43,6 +43,12 @@ export interface IbExecution {
   commission: number | null
 }
 
+type Quote = Pick<IbPosition, 'marketPrice' | 'marketValue' | 'unrealized'>
+/** Positions with the prices from the portfolio updates; TWS's positions list carries none of its own. */
+export function pricePositions(positions: IbPosition[], quotes: Map<string, Quote>): IbPosition[] {
+  return positions.map((p) => ({ ...p, ...(quotes.get(p.symbol) ?? {}) }))
+}
+
 /** UTC offset of a time zone at a moment, in ms (e.g. -5 h for New York in winter). */
 function zoneOffset(zone: string, t: number): number {
   const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: zone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(new Date(t)).map((x) => [x.type, x.value]))
@@ -97,10 +103,15 @@ export function createIb() {
   let subs: Subscription[] = []
   const state: IbState = { status: 'off', host: '127.0.0.1', port: 7497, account: null, paper: false, netLiq: null, cash: null, dayPnl: null, unrealized: null, realized: null, positions: [], orders: [], error: null, updatedAt: 0 }
   const touch = () => (state.updatedAt = Date.now())
+  // Positions come from one TWS stream and their prices from another; state.positions joins the two.
+  let rawPositions: IbPosition[] = []
+  let quotes = new Map<string, Quote>()
 
   function disconnect() {
     subs.forEach((s) => s.unsubscribe())
     subs = []
+    rawPositions = []
+    quotes = new Map()
     api?.disconnect()
     api = null
     Object.assign(state, { status: 'off', account: null, paper: false, positions: [], orders: [], netLiq: null, cash: null, dayPnl: null })
@@ -148,9 +159,17 @@ export function createIb() {
         }),
         a.getPositions().subscribe((u) => {
           const list = state.account ? (u.all.get(state.account) ?? []) : [...u.all.values()].flat()
-          state.positions = list
+          rawPositions = list
             .filter((p) => p.pos !== 0)
-            .map((p) => ({ symbol: fromIb(p.contract.symbol), shares: p.pos, avgCost: p.avgCost ?? 0, marketPrice: num(p.marketPrice), marketValue: num(p.marketValue), unrealized: num(p.unrealizedPNL) }))
+            .map((p) => ({ symbol: fromIb(p.contract.symbol), shares: p.pos, avgCost: p.avgCost ?? 0, marketPrice: null, marketValue: null, unrealized: null }))
+          state.positions = pricePositions(rawPositions, quotes)
+          touch()
+        }),
+        // Market price, value and unrealised P&L per position: TWS sends them through account updates, about every 3 minutes.
+        a.getAccountUpdates(state.account ?? undefined).subscribe((u) => {
+          const list = state.account ? (u.all.portfolio?.get(state.account) ?? []) : [...(u.all.portfolio?.values() ?? [])].flat()
+          quotes = new Map(list.map((p) => [fromIb(p.contract.symbol ?? ''), { marketPrice: num(p.marketPrice), marketValue: num(p.marketValue), unrealized: num(p.unrealizedPNL) }]))
+          state.positions = pricePositions(rawPositions, quotes)
           touch()
         }),
         a.getOpenOrders().subscribe((u) => {

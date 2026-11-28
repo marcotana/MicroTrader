@@ -34,11 +34,11 @@ const trend = computed(() => {
     </header>
     <dl class="facts num">
       <div><dt>Booked</dt><dd :class="sign(pnl.booked)">{{ signed(pnl.booked) }}</dd></div>
-      <div><dt>Open</dt><dd :class="sign(pnl.open)">{{ signed(pnl.open) }}</dd></div>
+      <div><dt>Open</dt><dd :class="sign(pnl.open)">{{ pnl.unpriced ? 'Waiting for TWS' : signed(pnl.open) }}</dd></div>
       <div><dt>Win rate</dt><dd>{{ winRate }}</dd></div>
       <div><dt>Trades</dt><dd>{{ trades }}<span v-if="pnl.openTrades" class="muted small"> ({{ pnl.openTrades }} open)</span></dd></div>
     </dl>
-    <p v-if="pnl.unknown" class="note small">{{ pnl.unknown }} trade{{ pnl.unknown === 1 ? '' : 's' }} without recorded fills {{ pnl.unknown === 1 ? "isn't" : "aren't" }} counted.</p>
+    <p v-if="pnl.unknown" class="note small">{{ pnl.unknown }} trade{{ pnl.unknown === 1 ? '' : 's' }} without complete fills {{ pnl.unknown === 1 ? "isn't" : "aren't" }} counted.</p>
   </article>
 </template>
 

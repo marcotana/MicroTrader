@@ -100,6 +100,15 @@ describe('db', () => {
     expect(db.fillsFor(['t2']).get('t2')).toBeUndefined()
   })
 
+  it("a fill stored before its commission report gets the commission later", () => {
+    const db = openDb(':memory:')
+    const f = { execId: 'x1', tradeId: 't1', side: 'BUY' as const, shares: 5, price: 10, at: 1, commission: null }
+    expect(db.addFill(f)).toBe(true)
+    expect(db.addFill({ ...f, commission: 0.35 })).toBe(false)
+    expect(db.addFill({ ...f, commission: 9 })).toBe(false)
+    expect(db.fillsFor(['t1']).get('t1')?.[0].commission).toBe(0.35)
+  })
+
   it('finds a trade by its order reference', () => {
     const db = openDb(':memory:')
     db.addTrade(trade('ab12cd34-0000-4000-8000-000000000000'))

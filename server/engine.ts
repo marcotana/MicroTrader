@@ -580,7 +580,8 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     const due = clock.open ? pnlSlot !== slot : dow >= 1 && dow <= 5 && clock.min >= CLOSE_MIN && pnlClosed !== clock.day
     if (!due) return
     const v = pnl()
-    if (!v.account) return
+    // An open trade without a market price (TWS off, or no portfolio update yet) would save a false dip.
+    if (!v.account || v.total.unpriced) return
     if (clock.open) pnlSlot = slot
     else pnlClosed = clock.day
     db.addPnlPoint(v.account, now, Object.fromEntries(Object.entries(v.byBot).map(([id, b]) => [id, Math.round(b.total * 100) / 100])), Object.fromEntries(Object.entries(v.byBot).map(([id, b]) => [id, b.name])))
@@ -713,14 +714,21 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     saveSettings({ ...settings, halted: false }, { check: false })
     log('info', 'Trading resumed')
   }
-  /** Sells every position the bots opened, at market, after cancelling their orders. */
+  /**
+   * Sells the shares each bot trade holds, at market, after cancelling its orders. Each sell carries its trade's order
+   * reference, so its fills are recorded; shares of the symbol bought outside the app stay.
+   */
   async function flatten() {
     if (ib.state.status !== 'connected') throw new Error('Not connected to TWS')
-    const symbols = new Set(db.activeTrades().map((t) => t.symbol))
-    for (const t of db.activeTrades()) for (const id of t.orderIds) ib.cancel(id)
-    for (const p of ib.state.positions.filter((x) => symbols.has(x.symbol) && x.shares > 0)) {
-      await ib.sellMarket(p.symbol, p.shares, 'mt:flatten')
-      log('order', `Flatten: sold ${p.shares} ${p.symbol} at market`)
+    const trades = db.activeTrades()
+    for (const t of trades) for (const id of t.orderIds) ib.cancel(id)
+    const left = new Map(ib.state.positions.filter((p) => p.shares > 0).map((p) => [p.symbol, p.shares]))
+    for (const t of trades) {
+      const n = Math.min(left.get(t.symbol) ?? 0, t.shares)
+      if (n <= 0) continue
+      left.set(t.symbol, (left.get(t.symbol) ?? 0) - n)
+      await ib.sellMarket(t.symbol, n, `mt:${t.id.slice(0, 8)}:close`)
+      log('order', `Flatten: sold ${n} ${t.symbol} at market`)
     }
   }
 

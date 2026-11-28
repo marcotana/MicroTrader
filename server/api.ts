@@ -77,7 +77,9 @@ export function createApi(root: string) {
     const names: Record<string, string> = {}
     for (const p of saved) Object.assign(names, p.names)
     for (const [id, b] of Object.entries(live.byBot)) names[id] = b.name
-    const nowPoint = { at: now, byBot: Object.fromEntries(Object.entries(live.byBot).map(([id, b]) => [id, Math.round(b.total * 100) / 100])) }
+    // Without market prices for open trades the live value would dip; the last saved point stands in for now.
+    const last = live.total.unpriced ? db.pnlPointBefore(account, Infinity) : undefined
+    const nowPoint = { at: now, byBot: last?.byBot ?? Object.fromEntries(Object.entries(live.byBot).map(([id, b]) => [id, Math.round(b.total * 100) / 100])) }
     return { account, from, to: now, points: [...saved.map(({ at, byBot }) => ({ at, byBot })), nowPoint], names }
   }
 

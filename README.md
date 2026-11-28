@@ -76,7 +76,7 @@ them at a time. The site refuses requests that don't come from this PC (IIS rule
 - Results: `src/core/pnl.ts` turns fills into each trade's average entry and exit and its P&L after IBKR fixed
   commissions (what TWS reports, else $0.005 a share with a $1 minimum). Every minute the engine reads today's
   executions from TWS and keeps those whose order reference is the app's (`mt:<trade>`, `mt:<trade>:exit`,
-  `mt:<trade>:close`), each once. Open trades are valued at the TWS market price. A point with each bot's P&L is saved
+  `mt:<trade>:close`), each once. Open trades are valued at the market price TWS sends with its portfolio updates (about every 3 minutes); while an open trade has no price (TWS off, or just connected) no point is saved and the chart's right-hand end shows the last saved point. A trade is booked only when the shares sold match the shares bought; otherwise it shows "Fills incomplete" and is left out. Flatten sells each trade under its own order reference, so its fills are recorded too. A point with each bot's P&L is saved
   every 5 minutes while the market is open and once after the close, per IBKR account, so paper and live never mix;
   `GET /api/pnl?range=1D|1W|1M|All` serves them to the Dashboard's chart. TWS only reports a day's executions that
   same day: a trade that filled while the app was off shows "Fill not recorded" and is left out of the totals.

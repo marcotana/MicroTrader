@@ -112,7 +112,7 @@ const openCount = computed(() => s.value.ib.positions.filter((p) => p.shares !==
     <div class="tile">
       <div class="label">P&amp;L, all bots</div>
       <div class="value num" :class="sign(pnl.total.total)">{{ signed(pnl.total.total) }}</div>
-      <div class="sub num">Booked {{ signed(pnl.total.booked) }} · Open {{ signed(pnl.total.open) }}</div>
+      <div class="sub num">Booked {{ signed(pnl.total.booked) }} · Open {{ pnl.total.unpriced ? 'waiting for TWS prices' : signed(pnl.total.open) }}</div>
     </div>
     <div class="tile">
       <div class="label">Today</div>

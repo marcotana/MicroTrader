@@ -25,7 +25,7 @@ export interface TradeResult {
   enteredAt: number | null
   exitedAt: number | null
   commission: number
-  /** Known once every share bought has been sold */
+  /** Known once the shares sold match the shares bought: a mismatch means fills are missing or doubled */
   realized: number | null
 }
 
@@ -34,15 +34,38 @@ const avg = (fs: Fill[]) => {
   return n ? fs.reduce((a, f) => a + f.shares * f.price, 0) / n : null
 }
 
-export function tradeResult(fills: Fill[]): TradeResult {
+/**
+ * IBKR reports a corrected execution under the same id with a new last part ("….01.01" then "….01.02"): the latest
+ * report replaces the earlier ones.
+ */
+function latestReports(fills: Fill[]): Fill[] {
+  const byBase = new Map<string, Fill>()
+  for (const f of fills) {
+    const dot = f.execId.lastIndexOf('.')
+    const base = dot > 0 ? f.execId.slice(0, dot) : f.execId
+    const had = byBase.get(base)
+    if (!had || f.execId > had.execId) byBase.set(base, f)
+  }
+  return [...byBase.values()]
+}
+
+/** What IBKR charged; fills without a commission report are estimated together per side, since the minimum is per order. */
+function commissionOf(fs: Fill[]): number {
+  const known = fs.reduce((a, f) => a + (f.commission ?? 0), 0)
+  const unreported = fs.filter((f) => f.commission == null).reduce((a, f) => a + f.shares, 0)
+  return known + (unreported ? estCommission(unreported) : 0)
+}
+
+export function tradeResult(all: Fill[]): TradeResult {
+  const fills = latestReports(all)
   const buys = fills.filter((f) => f.side === 'BUY')
   const sells = fills.filter((f) => f.side === 'SELL')
   const bought = buys.reduce((a, f) => a + f.shares, 0)
   const sold = sells.reduce((a, f) => a + f.shares, 0)
   const entryPrice = avg(buys)
   const exitPrice = avg(sells)
-  const commission = fills.reduce((a, f) => a + (f.commission ?? estCommission(f.shares)), 0)
-  const realized = bought > 0 && sold >= bought && entryPrice != null && exitPrice != null ? sold * exitPrice - bought * entryPrice - commission : null
+  const commission = commissionOf(buys) + commissionOf(sells)
+  const realized = bought > 0 && sold === bought && entryPrice != null && exitPrice != null ? sold * exitPrice - bought * entryPrice - commission : null
   return {
     bought,
     sold,
@@ -68,17 +91,20 @@ export interface BotPnl {
   /** Closed trades whose P&L is known */
   closed: number
   wins: number
-  /** Closed trades with no fills recorded: left out of every total */
+  /** Closed trades whose fills are missing or don't add up: left out of every total */
   unknown: number
   openTrades: number
+  /** Open trades holding shares that TWS gave no market price for: their open P&L is left out */
+  unpriced: number
 }
-export const emptyPnl = (): BotPnl => ({ booked: 0, open: 0, total: 0, closed: 0, wins: 0, unknown: 0, openTrades: 0 })
+export const emptyPnl = (): BotPnl => ({ booked: 0, open: 0, total: 0, closed: 0, wins: 0, unknown: 0, openTrades: 0, unpriced: 0 })
 
 export function summarize(trades: { bot: string; status: string; result: TradeResult; marketPrice: number | null }[]): Record<string, BotPnl> {
   const out: Record<string, BotPnl> = {}
   for (const t of trades) {
     const b = (out[t.bot] ??= emptyPnl())
-    if (t.status === 'closed') {
+    // A trade marked cancelled that has fills was filled and stopped out between two looks at TWS.
+    if (t.status === 'closed' || (t.status === 'cancelled' && t.result.bought > 0)) {
       if (t.result.realized == null) b.unknown++
       else {
         b.closed++
@@ -87,7 +113,9 @@ export function summarize(trades: { bot: string; status: string; result: TradeRe
       }
     } else if (t.status === 'open') {
       b.openTrades++
-      b.open += openPnl(t.result, t.marketPrice) ?? 0
+      const v = openPnl(t.result, t.marketPrice)
+      if (v == null && t.result.bought > t.result.sold) b.unpriced++
+      b.open += v ?? 0
     }
   }
   for (const b of Object.values(out)) b.total = b.booked + b.open

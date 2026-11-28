@@ -414,12 +414,48 @@ describe('engine: P&L', () => {
   const ID = 'ab12cd34-0000-4000-8000-000000000000'
   const tr = (f: Partial<TradeRow> = {}): TradeRow => ({ id: ID, symbol: 'AAA', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 50, limit: 10, stop: 9, target: 12, orderIds: [], openedAt: 1, day: '2026-12-01', status: 'closed', exitNote: null, closedAt: 2, timeExitSent: false, account: 'DU1', ...f })
   const ex = (execId: string, orderRef: string, side: 'BUY' | 'SELL', price: number, commission: number | null = 1): IbExecution => ({ execId, orderRef, symbol: 'AAA', side, shares: 50, price, at: 5, commission })
-  function pnlIb(execs: IbExecution[] = [], account = 'DU1', connected = true) {
+  function pnlIb(execs: IbExecution[] = [], account = 'DU1', connected = true, positions: unknown[] = []) {
+    const sold: [string, number, string][] = []
     return {
-      state: { status: connected ? 'connected' : 'off', account, positions: [], orders: [], paper: true, dayPnl: 0, netLiq: 50_000 },
+      state: { status: connected ? 'connected' : 'off', account, positions, orders: [], paper: true, dayPnl: 0, netLiq: 50_000 },
       executions: async () => execs,
-    } as unknown as Ib
+      cancel: () => {},
+      sellMarket: async (s: string, n: number, ref: string) => (sold.push([s, n, ref]), 1),
+      sold,
+    } as unknown as Ib & { sold: [string, number, string][] }
   }
+  const at = (h: number, m: number, s = 0) => Date.parse(`2026-12-01T${String(h + 5).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}Z`)
+  const held = (shares: number, marketPrice: number | null) => ({ symbol: 'AAA', shares, avgCost: 10, marketPrice, marketValue: null, unrealized: null })
+
+  it('values an open trade at the TWS market price', async () => {
+    const db = openDb(':memory:')
+    db.addTrade(tr({ status: 'open', closedAt: null }))
+    const e = realEngine(db, pnlIb([ex('x1', 'mt:ab12cd34', 'BUY', 10)], 'DU1', true, [held(50, 12)]))
+    await e.recordFills()
+    expect(e.pnl().byBot.rsi2).toMatchObject({ open: 99, unpriced: 0 })
+  })
+
+  it("saves no point while an open trade has no market price", async () => {
+    const db = openDb(':memory:')
+    db.addTrade(tr({ status: 'open', closedAt: null }))
+    const ib = pnlIb([ex('x1', 'mt:ab12cd34', 'BUY', 10)])
+    const e = realEngine(db, ib)
+    await e.recordFills()
+    e.snapshotPnl(at(10, 1))
+    expect(db.pnlPoints('DU1', 0)).toEqual([])
+    ;(ib.state as { positions: unknown[] }).positions = [held(50, 12)]
+    e.snapshotPnl(at(10, 6))
+    expect(db.pnlPoints('DU1', 0).map((p) => p.byBot)).toEqual([{ rsi2: 99 }])
+  })
+
+  it('Flatten sells each trade with its own order reference, so its fills are recorded', async () => {
+    const db = openDb(':memory:')
+    db.addTrade(tr({ status: 'open', closedAt: null, shares: 50 }))
+    const ib = pnlIb([], 'DU1', true, [held(80, 12)])
+    const e = realEngine(db, ib)
+    await e.flatten()
+    expect(ib.sold).toEqual([['AAA', 50, 'mt:ab12cd34:close']])
+  })
 
   it("records a trade's fills from its order references", async () => {
     const db = openDb(':memory:')
@@ -474,7 +510,6 @@ describe('engine: P&L', () => {
     db.addTrade(tr())
     const e = realEngine(db, pnlIb([ex('x1', 'mt:ab12cd34', 'BUY', 10), ex('x2', 'mt:ab12cd34:exit', 'SELL', 11)]))
     await e.recordFills()
-    const at = (h: number, m: number, s = 0) => Date.parse(`2026-12-01T${String(h + 5).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}Z`)
     for (const t of [at(10, 1), at(10, 3), at(10, 6), at(16, 0, 30), at(16, 5)]) e.snapshotPnl(t)
     const pts = db.pnlPoints('DU1', 0)
     expect(pts.map((p) => p.at)).toEqual([at(10, 1), at(10, 6), at(16, 0, 30)])
