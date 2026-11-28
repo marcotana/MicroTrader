@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { app, call, signed, time, usd, type BacktestResult } from '../api'
-import { BOTS } from '../core/bots'
+import { PROFILE_LABEL, strategyById } from '../core/strategies'
 import type { BtStats } from '../core/backtest'
 
 /**
@@ -9,6 +9,10 @@ import type { BtStats } from '../core/backtest'
  * days of 5-minute bars for intraday bots, 2 years of daily bars for swing bots.
  */
 const s = computed(() => app.state!)
+/** Your bots in settings order, with what each runs. */
+const BOTS = computed(() =>
+  Object.entries(s.value.settings.bots).map(([id, bs]) => ({ id, name: bs.name, enabled: bs.enabled, timeframe: strategyById(bs.strategy)?.timeframe, sub: `${PROFILE_LABEL[bs.profile]} · ${strategyById(bs.strategy)?.name ?? bs.strategy}` })),
+)
 const results = ref<Record<string, BacktestResult>>({})
 const running = ref<string | null>(null)
 const error = ref<string | null>(null)
@@ -26,7 +30,7 @@ async function run(id: string) {
   }
 }
 async function runAll() {
-  for (const b of BOTS) await run(b.id)
+  for (const b of BOTS.value) if (b.enabled) await run(b.id)
 }
 const pct = (v: number) => `${Math.round(v * 100)}%`
 const pf = (v: number | null) => (v == null ? '∞' : v.toFixed(2))
@@ -49,11 +53,11 @@ const days = (from: number | null, to: number | null) => (from && to ? `${new Da
       {{ usd(s.settings.limits.riskPerTrade, 0) }} risk and {{ usd(s.settings.limits.maxPosition, 0) }} at most per trade.
       Past results, on a short and unusual stretch (a steep decline), don’t promise future ones.
     </p>
-    <div><button class="btn btn--primary" :disabled="!!running" @click="runAll">{{ running ? 'Running…' : 'Backtest every bot' }}</button></div>
+    <div><button class="btn btn--primary" :disabled="!!running" @click="runAll">{{ running ? 'Running…' : 'Backtest every bot that’s on' }}</button></div>
     <p v-if="error" class="note note--bad">{{ error }}</p>
     <article v-for="b in BOTS" :key="b.id" class="card stack">
       <div class="head">
-        <h2>{{ b.name }}</h2>
+        <h2>{{ b.name }} <span class="muted small">· {{ b.sub }}{{ b.enabled ? '' : ' · off' }}</span></h2>
         <button class="btn btn--sm" :disabled="!!running" @click="run(b.id)">{{ running === b.id ? 'Running…' : results[b.id] ? 'Run again' : 'Run' }}</button>
       </div>
       <template v-if="results[b.id]">

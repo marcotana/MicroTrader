@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { app, call, signed, time, usd, type AppState, type Proposal } from '../api'
-import { botById } from '../core/bots'
+import { botName } from '../core/settings'
 
 const props = defineProps<{ act: (path: string, body?: unknown) => Promise<void>; busy: boolean }>()
 const s = computed(() => app.state!)
@@ -105,7 +105,7 @@ const confirmFlatten = ref(false)
     <p v-if="!openProps.length" class="muted small">None right now. Intraday proposals expire after {{ s.settings.limits.proposalTtlMin }} minutes, because the price moves on; swing proposals stay open until 3:58 pm ET.</p>
     <article v-for="p in openProps" :key="p.id" class="card stack proposal">
       <div class="row">
-        <h3>{{ p.symbol }} <span class="muted small">· {{ botById(p.bot)?.name ?? p.bot }} · {{ p.style }}</span></h3>
+        <h3>{{ p.symbol }} <span class="muted small">· {{ botName(s.settings, p.bot, p.strategy) }} · {{ p.style }}</span></h3>
         <span class="small muted">{{ age(p) }} min ago</span>
       </div>
       <div class="nums num">
@@ -134,7 +134,7 @@ const confirmFlatten = ref(false)
             <tr v-for="p in recent" :key="p.id">
               <td>{{ time(p.createdAt) }}</td>
               <td>{{ p.symbol }}</td>
-              <td>{{ botById(p.bot)?.name }}</td>
+              <td>{{ botName(s.settings, p.bot, p.strategy) }}</td>
               <td class="num">{{ p.shares }} @ {{ usd(p.entry) }}</td>
               <td>{{ p.status }}</td>
               <td class="muted">{{ p.note }}</td>

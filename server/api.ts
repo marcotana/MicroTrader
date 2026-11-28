@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
 import { BACKTEST_DEFAULTS, backtest, stats, type BtTrade } from '../src/core/backtest.ts'
-import { BOTS, botById, botParams } from '../src/core/bots.ts'
+import { STRATEGIES, strategyById, strategyParams } from '../src/core/strategies.ts'
 import { sessionVwap } from '../src/core/indicators.ts'
 import { MARKET_SYMBOL, cleanSymbols, resolveUniverse } from '../src/core/groups.ts'
 import { openDb } from './db.ts'
@@ -63,15 +63,18 @@ export function createApi(root: string) {
   }
 
   async function runBacktest(b: Record<string, unknown>) {
-    const bot = botById(String(b.bot))
-    if (!bot) throw Object.assign(new Error('Unknown bot'), { status: 400 })
     const s = engine.getSettings()
-    const p = botParams(bot, (b.params as Record<string, number>) ?? s.bots[bot.id]?.params)
+    const id = String(b.bot)
+    const bs = s.bots[id]
+    const bot = bs && strategyById(bs.strategy)
+    if (!bs || !bot) throw Object.assign(new Error('Unknown bot'), { status: 400 })
+    const p = strategyParams(bot, (b.params as Record<string, number>) ?? bs.params)
+    const limits = { ...s.limits, riskPerTrade: s.limits.riskPerTrade * bs.riskMult }
     // Each symbol is one read, so a big group is cut to the first swing-limit symbols by name.
-    const SWING_CAP = s.scanLimits.swing
-    const universe = resolveUniverse(s.bots[bot.id] ?? { groups: [], extra: [], exclude: [] }, engine.groupMap())
-    const symbols = Array.isArray(b.symbols) ? cleanSymbols(b.symbols, SWING_CAP) : universe.slice(0, SWING_CAP)
-    const note = !Array.isArray(b.symbols) && universe.length > SWING_CAP ? `Tested the first ${SWING_CAP} of ${universe.length} symbols this bot watches.` : null
+    const cap = s.scanLimits.swing
+    const universe = resolveUniverse(bs, engine.groupMap())
+    const symbols = Array.isArray(b.symbols) ? cleanSymbols(b.symbols, cap) : universe.slice(0, cap)
+    const note = !Array.isArray(b.symbols) && universe.length > cap ? `Tested the first ${cap} of ${universe.length} symbols this bot watches.` : null
     let marketOk: ((t: number) => boolean | undefined) | undefined
     if (bot.style === 'intraday') {
       try {
@@ -88,7 +91,7 @@ export function createApi(root: string) {
     for (const symbol of symbols) {
       try {
         const got = await engine.bars(symbol, bot.timeframe, 10 * 60_000, { dividends: bot.needsDividends })
-        const r = backtest(bot, got.bars, p, s.limits, { ...BACKTEST_DEFAULTS, marketOk })
+        const r = backtest(bot, got.bars, p, limits, { ...BACKTEST_DEFAULTS, marketOk })
         all.push(...r.trades)
         rows.push({ symbol, source: got.source, stats: r.stats, trades: r.trades.slice(-40) })
       } catch (e) {
@@ -96,14 +99,14 @@ export function createApi(root: string) {
       }
     }
     all.sort((a, c) => a.exitT - c.exitT)
-    return { bot: bot.id, params: p, rows, overall: stats(all), costs: BACKTEST_DEFAULTS, note }
+    return { bot: id, params: p, rows, overall: stats(all), costs: BACKTEST_DEFAULTS, note }
   }
 
   async function route(req: IncomingMessage, res: ServerResponse, path: string) {
     const m = req.method ?? 'GET'
     const b = await body(req)
     if (path === '/state' && m === 'GET') return send(res, 200, state())
-    if (path === '/bots' && m === 'GET') return send(res, 200, { bots: BOTS.map(({ id, name }) => ({ id, name })) })
+    if (path === '/bots' && m === 'GET') return send(res, 200, { strategies: STRATEGIES.map(({ id, name, style, suggests }) => ({ id, name, style, suggests })) })
     if (path === '/settings' && m === 'PUT') {
       const prev = engine.getSettings()
       // The kill switch and the live lock change only through their own actions.

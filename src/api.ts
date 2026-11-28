@@ -10,6 +10,7 @@ export interface Proposal {
   createdAt: number
   symbol: string
   bot: string
+  strategy: string
   style: 'intraday' | 'swing'
   entry: number
   stop: number
@@ -24,6 +25,7 @@ export interface Trade {
   id: string
   symbol: string
   bot: string
+  strategy: string
   style: string
   shares: number
   limit: number
