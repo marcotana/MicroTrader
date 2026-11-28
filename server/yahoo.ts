@@ -5,9 +5,12 @@ import type { Bar, Timeframe } from '../src/core/types.ts'
  * years of daily) and as the fallback when TWS isn't connected. It can change or rate-limit without notice; the page
  * says which source each set of bars came from.
  */
+/** Yahoo writes class shares with a dash: BRK.B is BRK-B. */
+export const yahooSymbol = (s: string) => s.replace(/\./g, '-')
+
 export async function yahooBars(symbol: string, tf: Timeframe, f: typeof fetch = fetch): Promise<Bar[]> {
   const q = tf === '5m' ? 'interval=5m&range=60d' : 'interval=1d&range=2y'
-  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?${q}&includePrePost=false`
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol(symbol))}?${q}&includePrePost=false`
   const res = await f(url, { headers: { 'User-Agent': 'Mozilla/5.0 (local research tool)' }, signal: AbortSignal.timeout(20_000) })
   if (!res.ok) throw new Error(`Yahoo answered ${res.status} for ${symbol}`)
   const j = (await res.json()) as {

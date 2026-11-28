@@ -1,0 +1,93 @@
+|-
+![[Ticker symbol|Symbol]]
+! Security !! [[Global Industry Classification Standard|GICS]] Sector !! GICS Sub-Industry !! Headquarters Location !! Date added !! [[Central Index Key|CIK]] !! Founded
+|-
+|| {{NyseSymbol|MMM}}
+|| [[3M]]
+|| Industrials 
+|| Industrial Conglomerates 
+|| [[Saint Paul, Minnesota]] 
+|| 1957-03-04 
+|| 0000066740
+|| 1902
+|-
+|| {{NyseSymbol|AOS}}
+|| [[A. O. Smith]]
+|| Industrials 
+|| Building Products 
+|| [[Milwaukee]], Wisconsin 
+|| 2017-07-26 
+|| 0000091142 
+|| 1916
+|-
+|| {{NyseSymbol|ABT}}
+|| [[Abbott Laboratories]]
+|| Health Care 
+|| Health Care Equipment 
+|| [[North Chicago, Illinois]] 
+|| 1957-03-04 
+|| 0000001800 
+|| 1888
+|-
+|| {{NyseSymbol|ABBV}}
+|| [[AbbVie]]
+|| Health Care 
+|| Biotechnology 
+|| [[North Chicago, Illinois]] 
+|| 2012-12-31 
+|| 0001551152 
+|| 2013 (1888)
+|-
+|| {{NyseSymbol|ACN}}
+|| [[Accenture]]
+|| Information Technology 
+|| IT Consulting & Other Services 
+|| [[Dublin]], Ireland 
+|| 2011-07-06 
+|| 0001467373 
+|| 1989
+|-
+|| {{NasdaqSymbol|ADBE}}
+|| [[Adobe Inc.]]
+|| Information Technology 
+|| Application Software 
+|| [[San Jose, California]] 
+|| 1997-05-05 
+|| 0000796343 
+|| 1982
+|-
+|| {{NasdaqSymbol|AMD}}
+|| [[AMD|Advanced Micro Devices]]
+|| Information Technology 
+|| Semiconductors 
+|| [[Santa Clara, California]] 
+|| 2017-03-20 
+|| 0000002488 
+|| 1969
+|-
+|| {{NyseSymbol|AES}}
+|| [[AES Corporation]]
+|| Utilities 
+|| Independent Power Producers & Energy Traders 
+|| [[Arlington, Virginia]] 
+|| 1998-10-02 
+|| 0000874761 
+|| 1981
+|-
+|| {{NyseSymbol|AFL}}
+|| [[Aflac]]
+|| Financials 
+|| Life & Health Insurance 
+|| [[Columbus, Georgia]] 
+|| 1999-05-28 
+|| 0000004977 
+|| 1955
+|-
+|| {{NyseSymbol|A}}
+|| [[Agilent Technologies]]
+|| Health Care 
+|| Life Sciences Tools & Services 
+|| [[Santa Clara, California]] 
+|| 2000-06-05 
+|| 0001090872 
+|| 1999

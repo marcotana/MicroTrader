@@ -51,7 +51,9 @@ const num = (v: unknown): number | null => {
   const n = typeof v === 'string' ? Number(v) : typeof v === 'number' ? v : NaN
   return Number.isFinite(n) && Math.abs(n) < 1e300 ? n : null
 }
-const stock = (symbol: string) => new Stock(symbol, 'SMART', 'USD')
+/** IBKR writes class shares with a space: BRK.B is "BRK B". */
+const stock = (symbol: string) => new Stock(symbol.replace(/\./g, ' '), 'SMART', 'USD')
+const fromIb = (symbol: string | undefined) => (symbol ?? '?').replace(/ /g, '.')
 
 export function createIb() {
   let api: IBApiNext | null = null
@@ -111,14 +113,14 @@ export function createIb() {
           const list = state.account ? (u.all.get(state.account) ?? []) : [...u.all.values()].flat()
           state.positions = list
             .filter((p) => p.pos !== 0)
-            .map((p) => ({ symbol: p.contract.symbol ?? '?', shares: p.pos, avgCost: p.avgCost ?? 0, marketPrice: num(p.marketPrice), marketValue: num(p.marketValue), unrealized: num(p.unrealizedPNL) }))
+            .map((p) => ({ symbol: fromIb(p.contract.symbol), shares: p.pos, avgCost: p.avgCost ?? 0, marketPrice: num(p.marketPrice), marketValue: num(p.marketValue), unrealized: num(p.unrealizedPNL) }))
           touch()
         }),
         a.getOpenOrders().subscribe((u) => {
           state.orders = u.all.map((o) => ({
             orderId: o.orderId,
             parentId: o.order.parentId ?? 0,
-            symbol: o.contract.symbol ?? '?',
+            symbol: fromIb(o.contract.symbol),
             action: String(o.order.action),
             type: String(o.order.orderType),
             qty: o.order.totalQuantity ?? 0,
