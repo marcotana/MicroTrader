@@ -1,6 +1,6 @@
 import { et } from './indicators'
 import { sizeShares } from './risk'
-import type { Bar, Bot, Limits } from './types'
+import type { Bar, Limits, Strategy } from './types'
 
 /**
  * Replays a bot over past bars the way it would trade: the signal at a bar's close, the entry at the next bar's
@@ -51,7 +51,7 @@ export interface BtStats {
 
 const commission = (shares: number, o: BacktestOptions) => Math.max(o.minCommission, shares * o.commissionPerShare)
 
-export function backtest(bot: Bot, bars: Bar[], p: Record<string, number>, limits: Pick<Limits, 'riskPerTrade' | 'maxPosition'>, o: BacktestOptions = BACKTEST_DEFAULTS): { trades: BtTrade[]; stats: BtStats } {
+export function backtest(bot: Strategy, bars: Bar[], p: Record<string, number>, limits: Pick<Limits, 'riskPerTrade' | 'maxPosition'>, o: BacktestOptions = BACKTEST_DEFAULTS): { trades: BtTrade[]; stats: BtStats } {
   const trades: BtTrade[] = []
   const slip = o.slipPct / 100
   const intraday = bot.style === 'intraday'

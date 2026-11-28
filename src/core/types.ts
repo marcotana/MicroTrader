@@ -6,6 +6,8 @@ export interface Bar {
   l: number
   c: number
   v: number
+  /** Cash dividend whose ex-date is this bar's day (daily bars from Yahoo, or merged in for income strategies) */
+  div?: number
 }
 
 export type Timeframe = '5m' | '1d'
@@ -34,12 +36,22 @@ export interface BotContext {
   marketOk?: boolean
 }
 
-export interface Bot {
+/** A bot's style label. A strategy suggests one and starting numbers for each. */
+export type Profile = 'aggressive' | 'balanced' | 'conservative' | 'income'
+
+/** Trading rules in code. The owner's bots are instances of these (settings.bots), each with its own numbers. */
+export interface Strategy {
   id: string
   name: string
   timeframe: Timeframe
   /** intraday trades are closed by 3:55 pm ET; swing trades are held for days */
   style: 'intraday' | 'swing'
+  /** The style a new bot on this strategy starts with */
+  suggests: Profile
+  /** Starting numbers per style, over `defaults`; a style without an entry starts from the defaults */
+  presets?: Partial<Record<Profile, Record<string, number>>>
+  /** Reads dividends (bars carry `div`); the engine merges them in and skips a symbol whose dividends can't be read */
+  needsDividends?: true
   summary: string
   /** How it decides, step by step */
   rules: string[]

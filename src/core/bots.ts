@@ -1,5 +1,5 @@
 import { OPEN_MIN, atr, cached, closes, dayStart, ema, et, rsi, sessionVwap, sma } from './indicators'
-import type { Bar, Bot, BotContext, Signal } from './types'
+import type { Bar, BotContext, Signal, Strategy } from './types'
 
 /*
  * The starting bots. None of them is known to be profitable on these stocks: the Backtest page measures each one on
@@ -7,32 +7,37 @@ import type { Bar, Bot, BotContext, Signal } from './types'
  * setting.
  */
 
-const money = (v: number) => `$${v.toFixed(2)}`
-const cents = (v: number) => Math.round(v * 100) / 100
-const x = (v: number) => `${v.toFixed(1)}×`
-const atr14 = (bars: Bar[]) => cached(bars, 'atr14', () => atr(bars, 14))
-const vwapOf = (bars: Bar[]) => cached(bars, 'vwap', () => sessionVwap(bars))
+export const money = (v: number) => `$${v.toFixed(2)}`
+export const cents = (v: number) => Math.round(v * 100) / 100
+export const x = (v: number) => `${v.toFixed(1)}×`
+export const atr14 = (bars: Bar[]) => cached(bars, 'atr14', () => atr(bars, 14))
+export const vwapOf = (bars: Bar[]) => cached(bars, 'vwap', () => sessionVwap(bars))
 
 /** Stop and target from the entry, the stop and a reward-to-risk multiple; null when the stop isn't below the entry. */
-function plan(entry: number, stop: number, rr: number, why: string[]): Signal | null {
+export function plan(entry: number, stop: number, rr: number, why: string[]): Signal | null {
   const s = cents(stop)
   if (!(s < entry) || !Number.isFinite(s)) return null
   const target = cents(entry + rr * (entry - s))
   return { entry: cents(entry), stop: s, target, why: [...why, `Stop ${money(s)} (risk ${money(entry - s)} a share), target ${money(target)} (${rr}× the risk)`] }
 }
-const marketLine = (p: Record<string, number>, ctx?: BotContext): string | null | false => {
+export const marketLine = (p: Record<string, number>, ctx?: BotContext): string | null | false => {
   if (!p.marketFilter) return null
   if (ctx?.marketOk === false) return false
   return ctx?.marketOk ? 'The market (QQQ) is above its VWAP' : null
 }
 /** Minutes since 9:30 ET at the close of bar i (5-minute bars). */
-const minutesIn = (bars: Bar[], i: number) => et(bars[i].t).min + 5 - OPEN_MIN
+export const minutesIn = (bars: Bar[], i: number) => et(bars[i].t).min + 5 - OPEN_MIN
 
-export const openingRangeBreakout: Bot = {
+export const openingRangeBreakout: Strategy = {
   id: 'orb',
   name: 'Opening-range breakout',
   timeframe: '5m',
   style: 'intraday',
+  suggests: 'aggressive',
+  presets: {
+    aggressive: { volMult: 1.3, rr: 2.5, lastEntry: 180 },
+    conservative: { volMult: 2, atrStop: 1.5, marketFilter: 1, lastEntry: 90 },
+  },
   summary: 'Buys the first break above the opening range on strong volume. Small, volatile stocks often trend for an hour or two once they clear the morning range.',
   rules: [
     'Opening range: the high and low of the first 30 minutes',
@@ -74,8 +79,10 @@ export const openingRangeBreakout: Bot = {
   },
 }
 
-export const vwapReclaim: Bot = {
+export const vwapReclaim: Strategy = {
   id: 'vwap',
+  suggests: 'balanced',
+  presets: { aggressive: { rr: 2.5, endMin: 330 }, conservative: { dipAtr: 2, marketFilter: 1 } },
   name: 'VWAP reclaim after a flush',
   timeframe: '5m',
   style: 'intraday',
@@ -117,8 +124,10 @@ export const vwapReclaim: Bot = {
   },
 }
 
-export const trendPullback: Bot = {
+export const trendPullback: Strategy = {
   id: 'pullback',
+  suggests: 'balanced',
+  presets: { aggressive: { rr: 2.5 }, conservative: { slow: 30, marketFilter: 1 } },
   name: 'Intraday trend pullback',
   timeframe: '5m',
   style: 'intraday',
@@ -159,8 +168,10 @@ export const trendPullback: Bot = {
   },
 }
 
-export const rsi2Dip: Bot = {
+export const rsi2Dip: Strategy = {
   id: 'rsi2',
+  suggests: 'balanced',
+  presets: { aggressive: { rsiMax: 15, rr: 2.5 }, conservative: { trendFilter: 1, rsiMax: 5, atrStop: 3 } },
   name: 'Oversold snap-back (RSI 2)',
   timeframe: '1d',
   style: 'swing',
@@ -209,8 +220,10 @@ function downDays(c: number[], i: number) {
   return n
 }
 
-export const reboundSwing: Bot = {
+export const reboundSwing: Strategy = {
   id: 'rebound',
+  suggests: 'aggressive',
+  presets: { aggressive: { drawdownPct: 30, rr: 3 }, conservative: { drawdownPct: 40, volMult: 1.5 } },
   name: 'Rebound after a deep decline',
   timeframe: '1d',
   style: 'swing',
@@ -260,10 +273,10 @@ export const reboundSwing: Bot = {
   },
 }
 
-export const BOTS: Bot[] = [openingRangeBreakout, vwapReclaim, trendPullback, rsi2Dip, reboundSwing]
+export const BOTS: Strategy[] = [openingRangeBreakout, vwapReclaim, trendPullback, rsi2Dip, reboundSwing]
 export const botById = (id: string) => BOTS.find((b) => b.id === id)
 /** A bot's settings: its defaults with the saved values that are still in range. */
-export function botParams(bot: Bot, saved?: Record<string, number>): Record<string, number> {
+export function botParams(bot: Strategy, saved?: Record<string, number>): Record<string, number> {
   const out = { ...bot.defaults }
   for (const q of bot.params) {
     const v = saved?.[q.key]
