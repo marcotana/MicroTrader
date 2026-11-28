@@ -73,10 +73,20 @@ them at a time. The site refuses requests that don't come from this PC (IIS rule
   rule fires on today's bar, or once it has been held its most days (the same rules the backtest uses). Its stop
   and target are cancelled first. These run whatever the kill switch says, and an exit that didn't fill is sent
   again the next day. A check missed while the app or TWS was down is not made up later.
+- Results: `src/core/pnl.ts` turns fills into each trade's average entry and exit and its P&L after IBKR fixed
+  commissions (what TWS reports, else $0.005 a share with a $1 minimum). Every minute the engine reads today's
+  executions from TWS and keeps those whose order reference is the app's (`mt:<trade>`, `mt:<trade>:exit`,
+  `mt:<trade>:close`), each once. Open trades are valued at the TWS market price. A point with each bot's P&L is saved
+  every 5 minutes while the market is open and once after the close, per IBKR account, so paper and live never mix;
+  `GET /api/pnl?range=1D|1W|1M|All` serves them to the Dashboard's chart. TWS only reports a day's executions that
+  same day: a trade that filled while the app was off shows "Fill not recorded" and is left out of the totals.
+- Dashboard: tiles (P&L of all bots, today, open positions, account), your proposals, the P&L chart with a line per
+  bot plus "All bots", and a card per bot with its week's trend, booked and open P&L, win rate and trades. The look
+  (colours, light and dark themes, tiles, tabs) comes from CryptoTrade; the tokens are in `src/style.css`.
 - `server/ib.ts`: TWS socket API via `@stoqey/ib`. `server/yahoo.ts`: Yahoo Finance bars (unofficial) for backtests
   and as the fallback when TWS isn't connected, and dividends: income bots read each symbol's last two years of
   dividends from Yahoo once a day, and skip a symbol whose dividends can't be read.
-- `data/microtrader.db`: settings, proposals, trades, log (not in git). Before a database upgrade the old file is
+- `data/microtrader.db`: settings, proposals, trades and their fills, P&L points, log (not in git). Before a database upgrade the old file is
   copied to `data/backup-<day>-v<version>.db`.
 
 Not investment advice. Backtests over a short, unusual stretch don't predict results.
