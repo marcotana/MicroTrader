@@ -4,7 +4,7 @@ import { checkOrder, sizeShares, type GuardInput } from './risk'
 import { backtest } from './backtest'
 import { openingRangeBreakout, reboundSwing, rsi2Dip, vwapReclaim } from './bots'
 import { DEFAULT_LIMITS, type Bar } from './types'
-import { cleanSettings } from './settings'
+import { MY_WATCHLIST, cleanSettings, defaultSettings, migrateLegacy } from './settings'
 
 /** 5-minute bars for one ET session starting 9:30 (14:30 UTC in winter), from closes; tight highs/lows. */
 function session(day: string, closes: number[], vols?: number[], start = '14:30'): Bar[] {
@@ -122,11 +122,28 @@ describe('the bots and the backtester', () => {
   })
 
   it('keeps settings in range', () => {
-    const s = cleanSettings({ limits: { maxPosition: -5, riskPerTrade: 150 }, watchlist: ['soun', 'bad symbol!', 'RXRX'], port: 1234, liveUnlocked: 'yes' })
+    const s = cleanSettings({ limits: { maxPosition: -5, riskPerTrade: 150 }, bots: { orb: { extra: ['soun', 'bad symbol!', 'RXRX'] } }, port: 1234, liveUnlocked: 'yes' })
     expect(s.limits.maxPosition).toBe(50)
-    expect(s.watchlist).toEqual(['SOUN', 'RXRX'])
+    expect(s.bots.orb.extra).toEqual(['SOUN', 'RXRX'])
     expect(s.port).toBe(7497)
     expect(s.liveUnlocked).toBe(false)
     expect(s.bots.orb.params.orMinutes).toBe(30)
+    expect(defaultSettings().bots.orb).toMatchObject({ groups: [MY_WATCHLIST], extra: [], exclude: [] })
+  })
+
+  it('migrates the old watchlist into My watchlist without changing what bots watch', () => {
+    const old = { watchlist: ['SOUN', 'RXRX', 'IONQ'], bots: { orb: { enabled: true, symbols: ['IONQ', 'SOUN', 'RXRX'] }, rsi2: { enabled: false, symbols: ['SOUN'] } } }
+    const { raw, watchlist } = migrateLegacy(old)
+    expect(watchlist).toEqual(['SOUN', 'RXRX', 'IONQ'])
+    const s = cleanSettings(raw)
+    expect(s.bots.orb).toMatchObject({ groups: ['mine'], extra: [], exclude: [] })
+    expect(s.bots.rsi2).toMatchObject({ enabled: false, groups: [], extra: ['SOUN'] })
+    expect('watchlist' in s).toBe(false)
+    expect(migrateLegacy(raw).watchlist).toBeNull() // a second run does nothing
+  })
+
+  it('drops unknown groups when the known set is given', () => {
+    const s = cleanSettings({ bots: { orb: { groups: ['mine', 'gone'], extra: ['soun'], exclude: [] } } }, new Set(['mine']))
+    expect(s.bots.orb).toMatchObject({ groups: ['mine'], extra: ['SOUN'] })
   })
 })

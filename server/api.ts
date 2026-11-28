@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { BACKTEST_DEFAULTS, backtest, stats, type BtTrade } from '../src/core/backtest.ts'
 import { BOTS, botById, botParams } from '../src/core/bots.ts'
 import { sessionVwap } from '../src/core/indicators.ts'
-import { MARKET_SYMBOL } from '../src/core/settings.ts'
+import { MARKET_SYMBOL, cleanSymbols } from '../src/core/groups.ts'
 import { openDb } from './db.ts'
 import { createEngine, marketClock } from './engine.ts'
 import { createIb } from './ib.ts'
@@ -61,7 +61,7 @@ export function createApi(root: string) {
     if (!bot) throw Object.assign(new Error('Unknown bot'), { status: 400 })
     const s = engine.getSettings()
     const p = botParams(bot, (b.params as Record<string, number>) ?? s.bots[bot.id]?.params)
-    const symbols = (Array.isArray(b.symbols) ? (b.symbols as string[]) : s.watchlist).filter((x) => s.watchlist.includes(x))
+    const symbols = cleanSymbols(b.symbols, 40)
     let marketOk: ((t: number) => boolean | undefined) | undefined
     if (bot.style === 'intraday') {
       try {

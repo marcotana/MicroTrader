@@ -87,7 +87,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
         if (bot.style === 'intraday' && !clock.open && !force) continue
         if (bot.style === 'swing' && !force && !(clock.open && clock.min >= SWING_FROM_MIN)) continue
         const p = botParams(bot, bs.params)
-        for (const symbol of bs.symbols) {
+        for (const symbol of bs.extra) {
           if (busy.has(symbol)) continue
           try {
             const got = await bars(symbol, bot.timeframe)

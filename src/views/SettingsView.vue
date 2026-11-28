@@ -1,13 +1,11 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { app, call, type AppState } from '../api'
-import { START_WATCHLIST } from '../core/settings'
 import type { Limits } from '../core/types'
 
 const props = defineProps<{ act: (path: string, body?: unknown) => Promise<void> }>()
 const s = computed(() => app.state!)
 const limits = ref<Limits>({ ...s.value.settings.limits })
-const watch = ref(s.value.settings.watchlist.join(', '))
 const port = ref(s.value.settings.port)
 const clientId = ref(s.value.settings.clientId)
 const buffer = ref(s.value.settings.entryBufferPct)
@@ -27,14 +25,9 @@ const fields: { key: keyof Limits; label: string; hint: string }[] = [
 async function save() {
   err.value = msg.value = null
   try {
-    const watchlist = watch.value.split(/[\s,]+/).map((x) => x.trim().toUpperCase()).filter(Boolean)
-    // Bots keep watching their symbols; a symbol new to the watchlist is added to every bot.
-    const added = watchlist.filter((x) => !s.value.settings.watchlist.includes(x))
-    const bots = Object.fromEntries(Object.entries(s.value.settings.bots).map(([k, v]) => [k, { ...v, symbols: [...v.symbols, ...added] }]))
-    const r = await call<Pick<AppState, 'settings'>>('PUT', '/settings', { settings: { ...s.value.settings, limits: limits.value, watchlist, bots, port: port.value, clientId: clientId.value, entryBufferPct: buffer.value } })
+    const r = await call<Pick<AppState, 'settings'>>('PUT', '/settings', { settings: { ...s.value.settings, limits: limits.value, port: port.value, clientId: clientId.value, entryBufferPct: buffer.value } })
     app.state = { ...s.value, ...r }
     limits.value = { ...r.settings.limits }
-    watch.value = r.settings.watchlist.join(', ')
     msg.value = 'Saved.'
   } catch (e) {
     err.value = (e as Error).message
@@ -65,11 +58,7 @@ const lock = () => props.act('/live-lock', { unlock: false })
     </section>
     <section class="card stack">
       <h2>Watchlist</h2>
-      <input v-model="watch" type="text" aria-label="Watchlist symbols" />
-      <p class="small muted">
-        Comma-separated. Started with {{ START_WATCHLIST.join(', ') }}: your RXRX, SOUN and SERV, plus IONQ, RKLB, ACHR and
-        BBAI, liquid high-beta names retail traders crowd into, which tend to swing with them. QQQ is read as the market gauge.
-      </p>
+      <p class="small muted">Symbols now live in groups: Groups tab.</p>
     </section>
     <section class="card stack">
       <h2>Connection</h2>

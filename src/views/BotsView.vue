@@ -18,10 +18,6 @@ async function save() {
   reset()
   msg.value = 'Saved. The scanner uses these from its next pass.'
 }
-const toggleSymbol = (id: string, sym: string, on: boolean) => {
-  const list = draft.value[id].symbols
-  draft.value[id].symbols = on ? [...new Set([...list, sym])] : list.filter((x) => x !== sym)
-}
 const defaults = (id: string) => (draft.value[id].params = { ...BOTS.find((b) => b.id === id)!.defaults })
 </script>
 
@@ -50,10 +46,7 @@ const defaults = (id: string) => (draft.value[id].params = { ...BOTS.find((b) =>
       </ol>
       <fieldset class="syms">
         <legend class="small muted">Watches</legend>
-        <label v-for="sym in s.settings.watchlist" :key="sym" class="chip">
-          <input type="checkbox" :checked="draft[b.id].symbols.includes(sym)" @change="toggleSymbol(b.id, sym, ($event.target as HTMLInputElement).checked)" />
-          {{ sym }}
-        </label>
+        <span v-for="sym in draft[b.id].extra" :key="sym" class="chip">{{ sym }}</span>
       </fieldset>
       <details>
         <summary class="small">Settings ({{ b.params.length }})</summary>
