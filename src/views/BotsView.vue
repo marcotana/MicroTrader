@@ -260,7 +260,7 @@ function undoDelete() {
 <style scoped>
 .bar {
   position: sticky;
-  top: 104px;
+  top: var(--header-h, 92px);
   z-index: 2;
   display: flex;
   gap: 8px;
@@ -319,7 +319,7 @@ function undoDelete() {
   gap: 8px;
 }
 .bot {
-  scroll-margin-top: 180px;
+  scroll-margin-top: calc(var(--header-h, 92px) + 76px);
 }
 /* On a phone the header and this bar wrap to several rows; a sticky bar would cover most of the screen. */
 @media (max-width: 640px) {
@@ -327,7 +327,7 @@ function undoDelete() {
     position: static;
   }
   .bot {
-    scroll-margin-top: 160px;
+    scroll-margin-top: calc(var(--header-h, 92px) + 12px);
   }
 }
 .card > p,

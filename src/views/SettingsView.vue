@@ -131,6 +131,7 @@ h2 {
 .field {
   display: grid;
   gap: 4px;
+  align-content: start;
 }
 .bar {
   display: flex;

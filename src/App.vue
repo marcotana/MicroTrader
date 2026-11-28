@@ -19,11 +19,21 @@ const tabs = [
 const tab = ref<(typeof tabs)[number]['id']>('dash')
 
 let timer: ReturnType<typeof setInterval> | undefined
+// The header's height, for sticky bars below it (it wraps to more rows on narrow screens).
+const header = ref<HTMLElement | null>(null)
+let ro: ResizeObserver | undefined
 onMounted(() => {
+  if (header.value) {
+    ro = new ResizeObserver(([e]) => document.documentElement.style.setProperty('--header-h', `${Math.ceil(e.target.getBoundingClientRect().height)}px`))
+    ro.observe(header.value)
+  }
   void refresh()
   timer = setInterval(() => void refresh(), 5000)
 })
-onUnmounted(() => clearInterval(timer))
+onUnmounted(() => {
+  clearInterval(timer)
+  ro?.disconnect()
+})
 
 const s = computed(() => app.state)
 const open = computed(() => s.value?.proposals.filter((p) => p.status === 'open').length ?? 0)
@@ -41,7 +51,7 @@ async function act(path: string, body: unknown = {}) {
 </script>
 
 <template>
-  <header class="top">
+  <header ref="header" class="top">
     <div class="top__row">
       <h1>Microtrader</h1>
       <template v-if="s">
@@ -84,13 +94,14 @@ async function act(path: string, body: unknown = {}) {
 </template>
 
 <style scoped>
+/* CryptoTrade's header: brand and status on one line, tabs as quiet rounded buttons under it. */
 .top {
   position: sticky;
   top: 0;
   z-index: 5;
   background: var(--surface);
-  border-bottom: 1px solid var(--border);
-  padding: 10px 16px 0;
+  border-bottom: 1px solid var(--line);
+  padding: 10px 20px 8px;
 }
 .top__row {
   display: flex;
@@ -99,7 +110,9 @@ async function act(path: string, body: unknown = {}) {
   gap: 8px;
 }
 .top h1 {
-  font-size: 18px;
+  font-size: 1.1rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
   margin-right: 6px;
 }
 .grow {
@@ -107,41 +120,55 @@ async function act(path: string, body: unknown = {}) {
 }
 .tabs {
   display: flex;
-  gap: 4px;
+  gap: 2px;
   overflow-x: auto;
-  margin-top: 8px;
+  scrollbar-width: none; /* the cut-off last tab shows the strip scrolls */
+  margin: 8px -4px 0;
 }
 .tab {
   min-height: var(--tap);
-  padding: 0 14px;
+  padding: 0 12px;
   border: 0;
-  border-bottom: 3px solid transparent;
+  border-radius: 7px;
   background: none;
   cursor: pointer;
-  font-weight: 600;
-  color: var(--muted);
+  color: var(--text-2);
   white-space: nowrap;
 }
+.tab:hover {
+  background: var(--surface-2);
+  color: var(--text-1);
+}
 .tab--on {
-  color: var(--text);
-  border-bottom-color: var(--primary);
+  background: var(--surface-2);
+  color: var(--text-1);
+  font-weight: 600;
 }
 .count {
   margin-left: 6px;
-  padding: 1px 7px;
+  padding: 0 7px;
   border-radius: 999px;
-  background: var(--primary);
-  color: var(--primary-text);
+  background: var(--accent);
+  color: var(--accent-ink);
   font-size: 12px;
+  font-weight: 600;
 }
 .main {
-  max-width: 1100px;
+  max-width: 1200px;
   margin: 0 auto;
-  padding: 16px;
+  padding: 16px 20px 48px;
   display: grid;
-  gap: 14px;
+  gap: 16px;
 }
 .foot {
   margin-top: 12px;
+}
+@media (max-width: 640px) {
+  .top {
+    padding: 8px 12px 6px;
+  }
+  .main {
+    padding: 12px 12px 40px;
+  }
 }
 </style>
