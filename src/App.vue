@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { app, call, refresh, signed, usd } from './api'
 import Dashboard from './views/Dashboard.vue'
 import BotsView from './views/BotsView.vue'
+import GroupsView from './views/GroupsView.vue'
 import BacktestView from './views/BacktestView.vue'
 import TradesView from './views/TradesView.vue'
 import SettingsView from './views/SettingsView.vue'
@@ -10,6 +11,7 @@ import SettingsView from './views/SettingsView.vue'
 const tabs = [
   { id: 'dash', label: 'Dashboard' },
   { id: 'bots', label: 'Bots' },
+  { id: 'groups', label: 'Groups' },
   { id: 'backtest', label: 'Backtest' },
   { id: 'trades', label: 'Trades & log' },
   { id: 'settings', label: 'Settings' },
@@ -69,6 +71,7 @@ async function act(path: string, body: unknown = {}) {
     <template v-else>
       <Dashboard v-if="tab === 'dash'" :act="act" :busy="busy" />
       <BotsView v-else-if="tab === 'bots'" />
+      <GroupsView v-else-if="tab === 'groups'" />
       <BacktestView v-else-if="tab === 'backtest'" />
       <TradesView v-else-if="tab === 'trades'" />
       <SettingsView v-else :act="act" />

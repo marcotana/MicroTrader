@@ -1,23 +1,54 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { app, call, type AppState } from '../api'
+import { computed, onMounted, ref, watch } from 'vue'
+import { app, call, loadGroups, type AppState, type Group } from '../api'
 import { BOTS } from '../core/bots'
+import { INTRADAY_BUDGET, SWING_CAP, checkBudget, cleanSymbols, intradayLoad, resolveUniverse } from '../core/groups'
 import type { BotSettings } from '../core/settings'
 
-/** Each bot's rules in plain words, on/off, the symbols it watches and every number it reads. */
+/** Each bot's rules in plain words, on/off, the groups it watches and every number it reads. */
 const s = computed(() => app.state!)
+const groups = ref<Group[]>([])
+const groupError = ref<string | null>(null)
+onMounted(() => loadGroups().then((g) => (groups.value = g)).catch((e) => (groupError.value = (e as Error).message)))
+const byId = computed(() => new Map(groups.value.map((g) => [g.id, g])))
+const kinds = computed(() => [
+  { label: 'Yours', list: groups.value.filter((g) => g.kind === 'custom') },
+  { label: 'Daily lists · change every morning', list: groups.value.filter((g) => g.kind === 'daily') },
+  { label: 'Index lists', list: groups.value.filter((g) => g.kind === 'index' && !g.id.startsWith('sp500-')) },
+  { label: 'S&P 500 sectors', list: groups.value.filter((g) => g.id.startsWith('sp500-')), short: true },
+])
+const count = (g: Group) => (g.kind === 'daily' ? `${g.scan?.rows ?? 0} max` : g.symbols.length || 'empty')
 const draft = ref<Record<string, BotSettings>>({})
 const reset = () => (draft.value = JSON.parse(JSON.stringify(s.value.settings.bots)))
 reset()
 watch(() => s.value.settings.bots, (v, old) => JSON.stringify(v) !== JSON.stringify(old) && reset())
 const dirty = computed(() => JSON.stringify(draft.value) !== JSON.stringify(s.value.settings.bots))
 const msg = ref<string | null>(null)
+const err = ref<string | null>(null)
 async function save() {
-  const r = await call<Pick<AppState, 'settings'>>('PUT', '/settings', { settings: { ...s.value.settings, bots: draft.value } })
-  app.state = { ...s.value, ...r }
-  reset()
-  msg.value = 'Saved. The scanner uses these from its next pass.'
+  err.value = msg.value = null
+  try {
+    const r = await call<Pick<AppState, 'settings'>>('PUT', '/settings', { settings: { ...s.value.settings, bots: draft.value } })
+    app.state = { ...s.value, ...r }
+    reset()
+    msg.value = 'Saved. The scanner uses these from its next pass.'
+  } catch (e) {
+    err.value = (e as Error).message
+  }
 }
+const toggleGroup = (id: string, gid: string, on: boolean) => {
+  const list = draft.value[id].groups
+  draft.value[id].groups = on ? [...new Set([...list, gid])] : list.filter((x) => x !== gid)
+}
+const symbolsText = (list: string[]) => list.join(', ')
+const setSymbols = (id: string, key: 'extra' | 'exclude', text: string) => (draft.value[id][key] = cleanSymbols(text.split(/[\s,;]+/)))
+
+// Intraday bots share TWS's data limit: the page refuses a selection the server would refuse.
+const intradayDraft = computed(() => BOTS.filter((b) => b.style === 'intraday' && draft.value[b.id].enabled).map((b) => draft.value[b.id]))
+const load = computed(() => intradayLoad(intradayDraft.value, byId.value))
+const over = computed(() => (groups.value.length ? checkBudget(intradayDraft.value, byId.value) : null))
+const watching = (id: string) => resolveUniverse(draft.value[id], byId.value).length
+const todayShortlist = (id: string) => (s.value.shortlist?.day === s.value.clock.day ? s.value.shortlist.byBot[id] : undefined)
 const defaults = (id: string) => (draft.value[id].params = { ...BOTS.find((b) => b.id === id)!.defaults })
 </script>
 
@@ -28,10 +59,16 @@ const defaults = (id: string) => (draft.value[id].params = { ...BOTS.find((b) =>
       propose trades on the paper account for a few weeks before trusting it.
     </p>
     <div class="bar">
-      <button class="btn btn--primary" :disabled="!dirty" @click="save">Save changes</button>
+      <button class="btn btn--primary" :disabled="!dirty || !!over" @click="save">Save changes</button>
       <button class="btn" :disabled="!dirty" @click="reset">Undo</button>
+      <span class="meter small" :class="{ 'meter--over': over }" :title="`TWS allows about 60 data requests per 10 minutes, and intraday bots scan every 5 minutes`">
+        Intraday bots: <strong class="num">{{ load }}</strong> of {{ INTRADAY_BUDGET }} symbols
+      </span>
       <span v-if="msg" class="small" role="status">{{ msg }}</span>
     </div>
+    <p v-if="over" class="note note--bad" role="alert">{{ over }}</p>
+    <p v-if="err" class="note note--bad" role="alert">{{ err }}</p>
+    <p v-if="groupError" class="note note--bad" role="alert">Couldn't load the groups: {{ groupError }}. Reload the page to try again.</p>
     <article v-for="b in BOTS" :key="b.id" class="card stack" :class="{ off: !draft[b.id].enabled }">
       <div class="head">
         <label class="toggle">
@@ -44,9 +81,31 @@ const defaults = (id: string) => (draft.value[id].params = { ...BOTS.find((b) =>
       <ol class="rules small">
         <li v-for="(r, i) in b.rules" :key="i">{{ r }}</li>
       </ol>
-      <fieldset class="syms">
-        <legend class="small muted">Watches</legend>
-        <span v-for="sym in draft[b.id].extra" :key="sym" class="chip">{{ sym }}</span>
+      <fieldset class="watch">
+        <legend class="small"><strong>Watches {{ watching(b.id) }} symbols</strong></legend>
+        <p v-if="b.style === 'swing' && watching(b.id) > SWING_CAP" class="small muted">
+          Each morning the {{ SWING_CAP }} closest to a setup are kept for the 3:30 pm check.
+          <template v-if="todayShortlist(b.id)">Today's shortlist: {{ todayShortlist(b.id)!.symbols.length }} of {{ todayShortlist(b.id)!.from }}.</template>
+        </p>
+        <div v-for="k in kinds" :key="k.label" v-show="k.list.length" class="kind">
+          <span class="small muted">{{ k.label }}</span>
+          <div class="chips">
+            <label v-for="g in k.list" :key="g.id" class="chip" :class="{ 'chip--on': draft[b.id].groups.includes(g.id) }">
+              <input type="checkbox" :checked="draft[b.id].groups.includes(g.id)" @change="toggleGroup(b.id, g.id, ($event.target as HTMLInputElement).checked)" />
+              {{ k.short ? g.name.replace('S&P 500 · ', '') : g.name }} <span class="muted num">{{ count(g) }}</span>
+            </label>
+          </div>
+        </div>
+        <div class="extras">
+          <label class="field">
+            <span class="small">Also watch</span>
+            <input type="text" :value="symbolsText(draft[b.id].extra)" placeholder="e.g. NVDA, PLTR" spellcheck="false" @change="setSymbols(b.id, 'extra', ($event.target as HTMLInputElement).value)" />
+          </label>
+          <label class="field">
+            <span class="small">Never watch</span>
+            <input type="text" :value="symbolsText(draft[b.id].exclude)" placeholder="e.g. TSLA" spellcheck="false" @change="setSymbols(b.id, 'exclude', ($event.target as HTMLInputElement).value)" />
+          </label>
+        </div>
       </fieldset>
       <details>
         <summary class="small">Settings ({{ b.params.length }})</summary>
@@ -107,16 +166,47 @@ const defaults = (id: string) => (draft.value[id].params = { ...BOTS.find((b) =>
   display: grid;
   gap: 2px;
 }
-.syms {
+.watch {
   border: 0;
   padding: 0;
   margin: 0;
+  display: grid;
+  gap: 10px;
+}
+.watch legend {
+  margin-bottom: 4px;
+}
+.watch p {
+  margin: 0;
+}
+.kind {
+  display: grid;
+  gap: 4px;
+}
+.chips {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
 }
-.syms legend {
-  margin-bottom: 4px;
+.chip--on {
+  border-color: var(--primary);
+  background: var(--sunken);
+}
+.extras {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+.field {
+  display: grid;
+  gap: 4px;
+}
+.meter {
+  margin-left: auto;
+}
+.meter--over {
+  color: var(--loss);
+  font-weight: 600;
 }
 .chip {
   display: inline-flex;

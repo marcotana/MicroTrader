@@ -140,7 +140,7 @@ const daily = (id: string, name: string, scanCode: ScanCode): Group => ({
   kind: 'daily',
   symbols: [],
   refreshedAt: null,
-  note: 'Built from the TWS scanner after the open',
+  note: null,
   scan: { scanCode, abovePrice: 2, belowPrice: 200, aboveVolume: 500_000, rows: 15 },
 })
 export const DAILY_SEEDS: Group[] = [

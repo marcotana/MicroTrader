@@ -58,7 +58,7 @@ const lock = () => props.act('/live-lock', { unlock: false })
     </section>
     <section class="card stack">
       <h2>Watchlist</h2>
-      <p class="small muted">Symbols now live in groups: Groups tab.</p>
+      <p class="small muted">Symbols now live in groups. Your old watchlist is the "My watchlist" group on the Groups tab, and each bot picks its groups on the Bots tab.</p>
     </section>
     <section class="card stack">
       <h2>Connection</h2>
