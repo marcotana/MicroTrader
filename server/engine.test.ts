@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { rsi2Dip } from '../src/core/bots.ts'
+import { sizeShares } from '../src/core/risk.ts'
+import type { BotSettings } from '../src/core/settings.ts'
 import type { DailyScan, Group } from '../src/core/groups.ts'
 import type { Bar, Timeframe } from '../src/core/types.ts'
 import { openDb } from './db.ts'
@@ -72,7 +74,7 @@ const custom = (id: string, symbols: string[]): Group => ({ id, name: id, kind: 
 const many = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => `${prefix}${String.fromCharCode(65 + Math.floor(i / 26))}${String.fromCharCode(65 + (i % 26))}`)
 const OFF = { enabled: false, groups: [], extra: [], exclude: [] }
 /** Only the named bots on, each watching what's given. */
-function only(e: ReturnType<typeof createEngine>, bots: Record<string, { groups?: string[]; extra?: string[]; exclude?: string[] }>) {
+function only(e: ReturnType<typeof createEngine>, bots: Record<string, Partial<BotSettings>>) {
   const s = e.getSettings()
   e.saveSettings({ ...s, bots: Object.fromEntries(Object.keys(s.bots).map((id) => [id, bots[id] ? { ...OFF, ...s.bots[id], groups: [], extra: [], exclude: [], ...bots[id], enabled: true } : { ...s.bots[id], ...OFF }])) })
 }
@@ -173,6 +175,68 @@ describe('engine: scanning groups', () => {
     const dip = dailyBars(true)
     expect(rsi2Dip.nearSetup!(up, up.length - 1, rsi2Dip.defaults)).toBeNull()
     expect(rsi2Dip.nearSetup!(dip, dip.length - 1, rsi2Dip.defaults)).toBeLessThanOrEqual(25)
+  })
+})
+
+describe('engine: bot instances', () => {
+  const dip = () => recorder((s) => (s === 'AAA' ? dailyBars(true) : []))
+
+  it("sizes a bot's proposals with its risk multiplier", async () => {
+    const db = openDb(':memory:')
+    db.putGroup(custom('c-x', ['AAA']))
+    const r = dip()
+    const e = createEngine(db, fakeIb(), { fetchBars: r.fetchBars })
+    only(e, { rsi2: { groups: ['c-x'], riskMult: 0.5 } })
+    await e.scan(true)
+    const [p] = db.listProposals()
+    expect(p).toMatchObject({ bot: 'rsi2', strategy: 'rsi2', symbol: 'AAA' })
+    const l = e.getSettings().limits
+    expect(p.shares).toBe(sizeShares(p.entry, p.stop, { riskPerTrade: l.riskPerTrade * 0.5, maxPosition: l.maxPosition }))
+  })
+
+  it('two bots on one strategy each propose', async () => {
+    const db = openDb(':memory:')
+    db.putGroup(custom('c-x', ['AAA']))
+    const r = dip()
+    const e = createEngine(db, fakeIb(), { fetchBars: r.fetchBars })
+    const s = e.getSettings()
+    const mine = (name: string): BotSettings => ({ ...s.bots.rsi2, name, enabled: true, groups: ['c-x'] })
+    e.saveSettings({ ...s, bots: { a: mine('Dip A'), b: mine('Dip B') } })
+    await e.scan(true)
+    expect(db.listProposals().map((p) => [p.bot, p.strategy]).sort()).toEqual([['a', 'rsi2'], ['b', 'rsi2']])
+  })
+
+  it('refuses to delete a bot with an open trade', () => {
+    const db = openDb(':memory:')
+    const e = createEngine(db, fakeIb())
+    db.addTrade({ id: 't1', symbol: 'AAA', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 5, limit: 10, stop: 9, target: 12, orderIds: [], openedAt: 1, day: '2026-11-27', status: 'open', exitNote: null, closedAt: null, timeExitSent: false })
+    const { rsi2: _gone, ...rest } = e.getSettings().bots
+    expect(() => e.saveSettings({ ...e.getSettings(), bots: rest })).toThrow(/Oversold snap-back \(RSI 2\) has an open trade in AAA/)
+    expect(e.getSettings().bots.rsi2).toBeDefined()
+  })
+
+  it('deleting a bot rejects its open proposals', () => {
+    const db = openDb(':memory:')
+    const e = createEngine(db, fakeIb())
+    db.addProposal({ id: 'p1', createdAt: 1, expiresAt: Date.now() + 6e5, symbol: 'AAA', bot: 'vwap', strategy: 'vwap', style: 'intraday', barT: 1, entry: 10, stop: 9, target: 12, shares: 5, why: [], source: 'test', status: 'open', note: null, decidedAt: null })
+    const { vwap: _gone, ...rest } = e.getSettings().bots
+    e.saveSettings({ ...e.getSettings(), bots: rest })
+    expect(db.getProposal('p1')).toMatchObject({ status: 'rejected', note: 'Bot deleted' })
+  })
+
+  it('a save without bots keeps them', () => {
+    const db = openDb(':memory:')
+    const e = createEngine(db, fakeIb())
+    const { bots: _b, ...rest } = e.getSettings()
+    e.saveSettings({ ...rest, scanner: true })
+    expect(Object.keys(e.getSettings().bots)).toContain('orb')
+  })
+
+  it('saves upgraded settings at startup so starter bots are added once', () => {
+    const db = openDb(':memory:')
+    db.putSetting('settings', { bots: { orb: { enabled: true, groups: ['mine'], extra: [], exclude: [], params: {} } } })
+    createEngine(db, fakeIb())
+    expect(db.getSetting<{ version: number }>('settings')?.version).toBe(2)
   })
 })
 

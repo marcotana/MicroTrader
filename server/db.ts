@@ -160,6 +160,10 @@ export function openDb(path: string) {
     decideProposal(id: string, status: ProposalRow['status'], note: string | null) {
       db.prepare('UPDATE proposals SET status = ?, note = ?, decided_at = ? WHERE id = ?').run(status, note, Date.now(), id)
     },
+    /** A deleted bot's open proposals can't be approved any more. */
+    rejectOpenProposals(bot: string, note: string) {
+      db.prepare("UPDATE proposals SET status = 'rejected', note = ?, decided_at = ? WHERE bot = ? AND status = 'open'").run(note, Date.now(), bot)
+    },
     /** Open proposals whose deadline has passed become expired. */
     expireProposals(now: number): number {
       return Number(db.prepare("UPDATE proposals SET status = 'expired', decided_at = ? WHERE status = 'open' AND expires_at < ?").run(now, now).changes)

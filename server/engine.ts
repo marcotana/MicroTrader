@@ -1,10 +1,10 @@
 import { randomBytes, randomUUID } from 'node:crypto'
-import { BOTS, botParams } from '../src/core/bots.ts'
+import { strategyById, strategyParams } from '../src/core/strategies.ts'
 import { CLOSE_MIN, OPEN_MIN, et, sessionVwap } from '../src/core/indicators.ts'
 import { checkOrder, proposalExpiry, sizeShares } from '../src/core/risk.ts'
 import { DAILY_SEEDS, INDEX_SOURCES, INTRADAY_BUDGET, SECTORS, SWING_CAP, checkBudget, cleanSymbols, intradayLoad, resolveUniverse, sectorGroupId, type DailyScan, type Group, type Universe } from '../src/core/groups.ts'
-import { MARKET_SYMBOL, MY_WATCHLIST, START_WATCHLIST, cleanSettings, migrateLegacy, type Settings } from '../src/core/settings.ts'
-import type { Bar, Timeframe } from '../src/core/types.ts'
+import { MARKET_SYMBOL, MY_WATCHLIST, START_WATCHLIST, cleanSettings, migrateLegacy, type BotSettings, type Settings } from '../src/core/settings.ts'
+import type { Bar, Strategy, Timeframe } from '../src/core/types.ts'
 import type { Db } from './db.ts'
 import type { Ib } from './ib.ts'
 import { downloadIndexGroups } from './indexes.ts'
@@ -75,20 +75,35 @@ function seedGroups(db: Db): unknown {
 /** `pace`: milliseconds between Yahoo requests while building shortlists (tests pass 0). */
 export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBars; pace?: number } = {}) {
   const knownGroups = () => new Set(db.listGroups().map((g) => g.id))
-  let settings: Settings = cleanSettings(seedGroups(db), knownGroups())
+  const stored = seedGroups(db)
+  let settings: Settings = cleanSettings(stored, knownGroups())
+  // Settings from before bot instances are saved once in the new shape, so the starter bots are added only once.
+  if (stored && (stored as { version?: number }).version !== 2) db.putSetting('settings', settings)
   const status = { lastScan: 0, scanning: false, lastError: null as string | null, sources: {} as Record<string, string> }
   const cache = new Map<string, { at: number; bars: Bar[]; source: string }>()
 
   const getSettings = () => settings
   const groupMap = () => new Map(db.listGroups().map((g) => [g.id, g]))
-  const intradayUniverses = (s: Settings): Universe[] => BOTS.filter((b) => b.style === 'intraday' && s.bots[b.id]?.enabled).map((b) => s.bots[b.id])
+  /** The bots whose strategy is known, in settings order, each with its strategy as `bot`. */
+  const instances = (s: Settings): { id: string; bs: BotSettings; bot: Strategy }[] =>
+    Object.entries(s.bots).flatMap(([id, bs]) => {
+      const bot = strategyById(bs.strategy)
+      return bot ? [{ id, bs, bot }] : []
+    })
+  const intradayUniverses = (s: Settings): Universe[] => instances(s).filter(({ bs, bot }) => bot.style === 'intraday' && bs.enabled).map(({ bs }) => bs)
   /**
    * Saves settings. Refused when the intraday bots would scan more than the budget; the kill switch and the live lock
    * pass `check: false`, because they must never fail.
    */
   function saveSettings(next: unknown, { check = true } = {}) {
-    const clean = cleanSettings(next, knownGroups())
+    const raw = next && typeof next === 'object' ? (next as Record<string, unknown>) : {}
+    // A save that doesn't send bots (the scanner switch, say) keeps them.
+    const clean = cleanSettings({ ...raw, version: 2, bots: raw.bots ?? settings.bots }, knownGroups())
     if (check) refuseOverBudget(intradayUniverses(clean), groupMap())
+    const gone = Object.keys(settings.bots).filter((id) => !(id in clean.bots))
+    for (const t of db.activeTrades())
+      if (gone.includes(t.bot)) throw fail(409, `${settings.bots[t.bot].name} has an open trade in ${t.symbol}. Delete it once that trade closes.`)
+    for (const id of gone) db.rejectOpenProposals(id, 'Bot deleted')
     settings = clean
     db.putSetting('settings', settings)
     return settings
@@ -154,11 +169,10 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
   /** Whether some enabled swing bot watches more than SWING_CAP symbols and has no current entry today. */
   function needsShortlist(day: string) {
     const groups = groupMap()
-    return BOTS.some((b) => {
-      const bs = settings.bots[b.id]
+    return instances(settings).some(({ id, bs, bot: b }) => {
       if (b.style !== 'swing' || !bs?.enabled) return false
       const uni = resolveUniverse(bs, groups)
-      return uni.length > SWING_CAP && !currentEntry(b.id, uni, day)
+      return uni.length > SWING_CAP && !currentEntry(id, uni, day)
     })
   }
   const noShortlistLogged = new Set<string>()
@@ -170,18 +184,17 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
   function swingCandidates(day: string): Map<string, string[]> {
     const groups = groupMap()
     const per = new Map<string, string[]>()
-    for (const bot of BOTS) {
-      const bs = settings.bots[bot.id]
+    for (const { id, bs, bot } of instances(settings)) {
       if (bot.style !== 'swing' || !bs?.enabled) continue
       const uni = resolveUniverse(bs, groups)
-      const listed = uni.length > SWING_CAP ? currentEntry(bot.id, uni, day) : undefined
-      if (listed) per.set(bot.id, listed.symbols)
+      const listed = uni.length > SWING_CAP ? currentEntry(id, uni, day) : undefined
+      if (listed) per.set(id, listed.symbols)
       else {
-        if (uni.length > SWING_CAP && !noShortlistLogged.has(`${day}:${bot.id}`)) {
-          noShortlistLogged.add(`${day}:${bot.id}`)
-          log('warn', `No current shortlist for ${bot.name} (not built yet today, or its groups changed); scanning the first ${SWING_CAP} of ${uni.length} by name`)
+        if (uni.length > SWING_CAP && !noShortlistLogged.has(`${day}:${id}`)) {
+          noShortlistLogged.add(`${day}:${id}`)
+          log('warn', `No current shortlist for ${bs.name} (not built yet today, or its groups changed); scanning the first ${SWING_CAP} of ${uni.length} by name`)
         }
-        per.set(bot.id, uni.slice(0, SWING_CAP))
+        per.set(id, uni.slice(0, SWING_CAP))
       }
     }
     const best = new Map<string, number>()
@@ -215,15 +228,14 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
       const prev = shortlist()
       // Entries from earlier today stay unless rebuilt, so one bot's failed read doesn't drop another's list.
       const byBot: Shortlist['byBot'] = prev?.day === day ? { ...prev.byBot } : {}
-      for (const bot of BOTS) {
-        const bs = settings.bots[bot.id]
+      for (const { id, bs, bot } of instances(settings)) {
         if (bot.style !== 'swing' || !bs?.enabled) continue
         const uni = resolveUniverse(bs, groups)
         if (uni.length <= SWING_CAP) continue
         const key = uni.join(',')
-        if (byBot[bot.id]?.key === key) continue
-        delete byBot[bot.id]
-        const p = botParams(bot, bs.params)
+        if (byBot[id]?.key === key) continue
+        delete byBot[id]
+        const p = strategyParams(bot, bs.params)
         const scored: [string, number][] = []
         let failed = 0
         for (const symbol of uni) {
@@ -238,12 +250,12 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
           if (score != null) scored.push([symbol, score])
         }
         if (failed > uni.length * SHORTLIST_MAX_FAILED) {
-          log('warn', `Swing shortlist for ${bot.name}: ${failed} of ${uni.length} symbols could not be read from Yahoo; trying again later`)
+          log('warn', `Swing shortlist for ${bs.name}: ${failed} of ${uni.length} symbols could not be read from Yahoo; trying again later`)
           continue
         }
-        if (failed) log('warn', `Swing shortlist for ${bot.name}: ${failed} of ${uni.length} symbols could not be read from Yahoo and were skipped`)
+        if (failed) log('warn', `Swing shortlist for ${bs.name}: ${failed} of ${uni.length} symbols could not be read from Yahoo and were skipped`)
         scored.sort((a, b) => a[1] - b[1] || a[0].localeCompare(b[0]))
-        byBot[bot.id] = { from: uni.length, key, symbols: scored.map(([x]) => x) }
+        byBot[id] = { from: uni.length, key, symbols: scored.map(([x]) => x) }
       }
       db.putSetting('shortlist', { day, byBot } satisfies Shortlist)
       const n = Object.values(byBot).map((v) => `${v.symbols.length} of ${v.from}`)
@@ -290,7 +302,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     const g = db.getGroup(id)
     if (!g) throw fail(404, 'No such group')
     if (g.kind !== 'custom') throw fail(400, 'Only your own groups can be deleted.')
-    const users = BOTS.filter((b) => settings.bots[b.id]?.groups.includes(id)).map((b) => b.name)
+    const users = instances(settings).filter(({ bs }) => bs.groups.includes(id)).map(({ bs }) => bs.name)
     if (users.length) throw fail(409, `${users.join(', ')} ${users.length === 1 ? 'watches' : 'watch'} ${g.name}. Take it off ${users.length === 1 ? 'that bot' : 'those bots'} first.`)
     db.deleteGroup(id)
   }
@@ -322,13 +334,12 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
       const gauge = await marketGauge().catch(() => new Map<number, boolean>())
       const intraday = intradayAllowed(clock.day)
       const swing = swingCandidates(clock.day)
-      for (const bot of BOTS) {
-        const bs = settings.bots[bot.id]
+      for (const { id, bs, bot } of instances(settings)) {
         if (!bs?.enabled) continue
         if (bot.style === 'intraday' && !clock.open && !force) continue
         if (bot.style === 'swing' && !force && !(clock.open && clock.min >= SWING_FROM_MIN)) continue
-        const p = botParams(bot, bs.params)
-        const symbols = bot.style === 'swing' ? (swing.get(bot.id) ?? []) : resolveUniverse(bs, groupMap()).filter((x) => intraday.has(x))
+        const p = strategyParams(bot, bs.params)
+        const symbols = bot.style === 'swing' ? (swing.get(id) ?? []) : resolveUniverse(bs, groupMap()).filter((x) => intraday.has(x))
         for (const symbol of symbols) {
           if (busy.has(symbol)) continue
           try {
@@ -339,10 +350,10 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
             // An intraday signal must come from the bar that just closed, today.
             if (bot.style === 'intraday' && (et(list[i].t).day !== clock.day || now - list[i].t > 12 * 60_000)) continue
             const sig = bot.evaluate(list, i, p, { marketOk: gauge.get(list[i].t) })
-            if (!sig || db.hasProposal(bot.id, symbol, list[i].t)) continue
-            const shares = sizeShares(sig.entry, sig.stop, settings.limits)
-            db.addProposal({ id: randomUUID(), createdAt: now, expiresAt: proposalExpiry(bot.style, now, settings.limits.proposalTtlMin), symbol, bot: bot.id, style: bot.style, barT: list[i].t, entry: sig.entry, stop: sig.stop, target: sig.target, shares, why: sig.why, source: got.source, status: 'open', note: null, decidedAt: null })
-            log('info', `${bot.name}: ${symbol} at $${sig.entry.toFixed(2)}, stop $${sig.stop.toFixed(2)}, target $${sig.target.toFixed(2)}, ${shares} shares`)
+            if (!sig || db.hasProposal(id, symbol, list[i].t)) continue
+            const shares = sizeShares(sig.entry, sig.stop, { ...settings.limits, riskPerTrade: settings.limits.riskPerTrade * bs.riskMult })
+            db.addProposal({ id: randomUUID(), createdAt: now, expiresAt: proposalExpiry(bot.style, now, settings.limits.proposalTtlMin), symbol, bot: id, strategy: bot.id, style: bot.style, barT: list[i].t, entry: sig.entry, stop: sig.stop, target: sig.target, shares, why: sig.why, source: got.source, status: 'open', note: null, decidedAt: null })
+            log('info', `${bs.name}: ${symbol} at $${sig.entry.toFixed(2)}, stop $${sig.stop.toFixed(2)}, target $${sig.target.toFixed(2)}, ${shares} shares`)
             made++
           } catch (e) {
             status.lastError = `${symbol}: ${(e as Error).message}`
@@ -406,7 +417,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     const limit = Math.round(p.entry * (1 + settings.entryBufferPct / 100) * 100) / 100
     try {
       const orderIds = await ib.placeBracket({ symbol: p.symbol, shares: p.shares, limit, stop: p.stop, target: p.target, swing: p.style === 'swing', ref: `mt:${p.id.slice(0, 8)}` })
-      db.addTrade({ id: p.id, symbol: p.symbol, bot: p.bot, style: p.style, shares: p.shares, limit, stop: p.stop, target: p.target, orderIds, openedAt: now, day: clock.day, status: 'working', exitNote: null, closedAt: null, timeExitSent: false })
+      db.addTrade({ id: p.id, symbol: p.symbol, bot: p.bot, strategy: p.strategy, style: p.style, shares: p.shares, limit, stop: p.stop, target: p.target, orderIds, openedAt: now, day: clock.day, status: 'working', exitNote: null, closedAt: null, timeExitSent: false })
       db.decideProposal(id, 'approved', `Bracket sent: buy ${p.shares} at ≤ $${limit.toFixed(2)}`)
       log('order', `${ib.state.paper ? 'PAPER' : 'LIVE'} buy ${p.shares} ${p.symbol} limit $${limit.toFixed(2)}, stop $${p.stop.toFixed(2)}, target $${p.target.toFixed(2)} (orders ${orderIds.join(', ')})`)
       return { ok: true, blocks: [], warnings: g.warnings }
