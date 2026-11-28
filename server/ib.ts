@@ -43,6 +43,29 @@ export interface IbExecution {
   commission: number | null
 }
 
+export interface Bracket {
+  symbol: string
+  shares: number
+  limit: number
+  stop: number
+  target: number
+  swing: boolean
+  ref: string
+  /** Trail the stop by this many dollars instead of a fixed stop (it starts at `stop`) */
+  trail?: number
+}
+/** The three orders of a bracket: limit buy, take-profit limit, and a stop (fixed, or trailing when `trail` is set). */
+export function bracketOrders(b: Bracket, id: number, account: string): [Order, Order, Order] {
+  const base: Partial<Order> = { account, totalQuantity: b.shares, orderRef: b.ref, outsideRth: false }
+  const parent: Order = { ...base, action: OrderAction.BUY, orderType: OrderType.LMT, lmtPrice: b.limit, tif: TimeInForce.DAY, transmit: false }
+  const exitTif = b.swing ? TimeInForce.GTC : TimeInForce.DAY
+  const take: Order = { ...base, action: OrderAction.SELL, orderType: OrderType.LMT, lmtPrice: b.target, tif: exitTif, parentId: id, transmit: false }
+  const stop: Order = b.trail
+    ? { ...base, action: OrderAction.SELL, orderType: OrderType.TRAIL, auxPrice: b.trail, trailStopPrice: b.stop, tif: exitTif, parentId: id, transmit: true }
+    : { ...base, action: OrderAction.SELL, orderType: OrderType.STP, auxPrice: b.stop, tif: exitTif, parentId: id, transmit: true }
+  return [parent, take, stop]
+}
+
 type Quote = Pick<IbPosition, 'marketPrice' | 'marketValue' | 'unrealized'>
 /** Positions with the prices from the portfolio updates; TWS's positions list carries none of its own. */
 export function pricePositions(positions: IbPosition[], quotes: Map<string, Quote>): IbPosition[] {
@@ -240,15 +263,11 @@ export function createIb() {
    * A bracket: a limit buy, then a take-profit limit and a protective stop that only work once the buy fills and
    * cancel each other. The last order transmits all three together.
    */
-  async function placeBracket(b: { symbol: string; shares: number; limit: number; stop: number; target: number; swing: boolean; ref: string }): Promise<number[]> {
+  async function placeBracket(b: Bracket): Promise<number[]> {
     const a = need()
     if (!state.account) throw new Error('No account')
     const id = await a.getNextValidOrderId()
-    const base: Partial<Order> = { account: state.account, totalQuantity: b.shares, orderRef: b.ref, outsideRth: false }
-    const parent: Order = { ...base, action: OrderAction.BUY, orderType: OrderType.LMT, lmtPrice: b.limit, tif: TimeInForce.DAY, transmit: false }
-    const exitTif = b.swing ? TimeInForce.GTC : TimeInForce.DAY
-    const take: Order = { ...base, action: OrderAction.SELL, orderType: OrderType.LMT, lmtPrice: b.target, tif: exitTif, parentId: id, transmit: false }
-    const stopO: Order = { ...base, action: OrderAction.SELL, orderType: OrderType.STP, auxPrice: b.stop, tif: exitTif, parentId: id, transmit: true }
+    const [parent, take, stopO] = bracketOrders(b, id, state.account)
     a.placeOrder(id, stock(b.symbol), parent)
     a.placeOrder(id + 1, stock(b.symbol), take)
     a.placeOrder(id + 2, stock(b.symbol), stopO)

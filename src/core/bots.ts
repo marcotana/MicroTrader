@@ -77,6 +77,13 @@ export const openingRangeBreakout: Strategy = {
       ...(mkt ? [mkt] : []),
     ])
   },
+  reversalAt(bars, i, p) {
+    const s = dayStart(bars, i)
+    const k = Math.round(p.orMinutes / 5)
+    if (i < s + k) return null
+    const hi = Math.max(...bars.slice(s, s + k).map((b) => b.h))
+    return bars[i].c < hi ? 'Back inside the opening range' : null
+  },
 }
 
 export const vwapReclaim: Strategy = {
@@ -122,6 +129,9 @@ export const vwapReclaim: Strategy = {
     const depth = (vw[dip] - bars[dip].l) / a[dip]
     return plan(b.c, low - 0.1 * a[i], p.rr, [`Fell ${depth.toFixed(1)} ATR below VWAP earlier today`, `Closed back above VWAP (${money(vw[i])}) at ${money(b.c)}`, ...(mkt ? [mkt] : [])])
   },
+  reversalAt(bars, i) {
+    return bars[i].c < vwapOf(bars)[i] ? 'Closed back below VWAP' : null
+  },
 }
 
 export const trendPullback: Strategy = {
@@ -165,6 +175,10 @@ export const trendPullback: Strategy = {
       `Dipped to the ${p.fast} EMA and closed green at ${money(b.c)}`,
       ...(mkt ? [mkt] : []),
     ])
+  },
+  reversalAt(bars, i, p) {
+    const sl = cached(bars, `ema${p.slow}`, () => ema(closes(bars), p.slow))
+    return bars[i].c < sl[i] ? 'Closed below the slow EMA' : null
   },
 }
 

@@ -69,6 +69,9 @@ export const momentum: Strategy = {
       ...(mkt ? [mkt] : []),
     ])
   },
+  reversalAt(bars, i) {
+    return bars[i].c < vwapOf(bars)[i] ? 'Closed back below VWAP' : null
+  },
 }
 
 export const gapAndGo: Strategy = {
@@ -120,6 +123,9 @@ export const gapAndGo: Strategy = {
       `Closed at ${money(b.c)}, above the opening bar’s high of ${money(first.h)}`,
       ...(mkt ? [mkt] : []),
     ])
+  },
+  reversalAt(bars, i) {
+    return bars[i].c < vwapOf(bars)[i] ? 'Closed back below VWAP' : null
   },
 }
 const smaOf = (bars: Bar[], n: number) => cached(bars, `sma${n}`, () => sma(closes(bars), n))

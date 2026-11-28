@@ -5,7 +5,7 @@ import type { BotSettings, LossRule } from '../src/core/settings.ts'
 import type { DailyScan, Group } from '../src/core/groups.ts'
 import type { Bar, Timeframe } from '../src/core/types.ts'
 import { openDb, type TradeRow } from './db.ts'
-import { createEngine as realEngine, marketClock } from './engine.ts'
+import { bracketRequest, createEngine as realEngine, marketClock } from './engine.ts'
 import type { Ib, IbExecution } from './ib.ts'
 
 /** The engine with the original 30 and 40 symbol limits, which most tests here were written against. */
@@ -889,5 +889,48 @@ describe('engine: most-traded groups', () => {
     e.createGroup({ kind: 'top', index: 'sp500', n: 50 })
     expect(db.getGroup('t-sp500-50')?.top).toEqual({ index: 'sp500', n: 50 })
     expect(db.getGroup('mine')?.top ?? null).toBeNull()
+  })
+})
+
+
+describe('engine: reversal exits', () => {
+  const T = (h: number, m = 0) => Date.parse(`2026-12-01T${String(h + 5).padStart(2, '0')}:${String(m).padStart(2, '0')}:00Z`)
+  const ID = 'feed0001-0000-4000-8000-000000000000'
+  // 9:30 to 10:20: flat at 10, a pop to 10.4 at 10:00, then a close below VWAP in the 10:20 bar.
+  const fiveMin: Bar[] = Array.from({ length: 11 }, (_, i) => {
+    const c = i === 6 ? 10.4 : i === 10 ? 9.6 : 10
+    return { t: T(9, 30) + i * 300e3, o: c, h: c + 0.05, l: c - 0.05, c, v: 1000 }
+  })
+  function setup(exitOnReversal: boolean) {
+    const db = openDb(':memory:')
+    db.addTrade({ id: ID, symbol: 'AAA', bot: 'vwap', strategy: 'vwap', style: 'intraday', shares: 10, limit: 10.4, stop: 9.9, target: 11.4, orderIds: [5, 6, 7], openedAt: T(10, 2), day: '2026-12-01', status: 'open', exitNote: null, closedAt: null, timeExitSent: false, account: '' })
+    const sold: [string, number, string][] = []
+    const cancelled: number[] = []
+    const ib = { ...fakeIb({ connected: true, bars: async () => fiveMin }), state: { status: 'connected', account: 'DU1', positions: [{ symbol: 'AAA', shares: 10, avgCost: 10.4, marketPrice: 9.6, marketValue: 96, unrealized: -8 }], orders: [], paper: true, dayPnl: 0, netLiq: 50_000 }, cancel: (id: number) => cancelled.push(id), sellMarket: async (s: string, n: number, ref: string) => (sold.push([s, n, ref]), 1) } as unknown as Ib
+    const e = realEngine(db, ib)
+    const s = e.getSettings()
+    e.saveSettings({ ...s, bots: { ...s.bots, vwap: { ...s.bots.vwap, exitOnReversal } } })
+    return { db, e, sold, cancelled }
+  }
+
+  it('sells an intraday trade once when its setup fails, with its exit reference', async () => {
+    const { db, e, sold, cancelled } = setup(true)
+    await e.reversalExits(T(10, 26))
+    await e.reversalExits(T(10, 31))
+    expect(sold).toEqual([['AAA', 10, 'mt:feed0001:exit']])
+    expect(cancelled).toEqual([5, 6, 7])
+    expect(db.activeTrades()[0]).toMatchObject({ timeExitSent: true, exitNote: 'Closed back below VWAP' })
+  })
+
+  it('leaves trades alone when the bot has the exit off', async () => {
+    const { e, sold } = setup(false)
+    await e.reversalExits(T(10, 26))
+    expect(sold).toEqual([])
+  })
+
+  it('a trailing bot sends its stop as a trailing stop of the starting risk', () => {
+    const p = { id: 'feed0002-0000-4000-8000-000000000000', symbol: 'AAA', shares: 5, entry: 20, stop: 19.25, target: 22, style: 'swing' }
+    expect(bracketRequest(p, { trailing: true }, 0.2)).toEqual({ symbol: 'AAA', shares: 5, limit: 20.04, stop: 19.25, target: 22, swing: true, ref: 'mt:feed0002', trail: 0.75 })
+    expect(bracketRequest(p, { trailing: false }, 0.2).trail).toBeUndefined()
   })
 })

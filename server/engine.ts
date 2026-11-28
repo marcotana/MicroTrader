@@ -22,10 +22,19 @@ export interface RuleView {
   /** It already sold this window */
   sold: boolean
 }
+/**
+ * The bracket an approved proposal sends: the entry limit a little above the proposal's price so it fills in a moving
+ * market, and a trailing stop of the starting risk when the bot trails.
+ */
+export function bracketRequest(p: { id: string; symbol: string; shares: number; entry: number; stop: number; target: number; style: string }, bs: Pick<BotSettings, 'trailing'> | undefined, entryBufferPct: number): Bracket {
+  const limit = Math.round(p.entry * (1 + entryBufferPct / 100) * 100) / 100
+  const trail = bs?.trailing ? Math.round((p.entry - p.stop) * 100) / 100 : undefined
+  return { symbol: p.symbol, shares: p.shares, limit, stop: p.stop, target: p.target, swing: p.style === 'swing', ref: `mt:${p.id.slice(0, 8)}`, ...(trail ? { trail } : {}) }
+}
 type RuleState = Record<string, { key: string; sold: boolean; logged: boolean; cancelled: boolean }>
 import type { Bar, Strategy, Timeframe } from '../src/core/types.ts'
 import type { Db } from './db.ts'
-import type { Ib } from './ib.ts'
+import type { Bracket, Ib } from './ib.ts'
 import { downloadIndexGroups } from './indexes.ts'
 import { completed, mergeBars, withDividends, yahooBars, yahooDividends, type Dividend } from './yahoo.ts'
 
@@ -786,9 +795,10 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
       log('warn', `Blocked ${p.symbol} (${p.bot}): ${g.blocks.join(' ')}`)
       return { ok: false, blocks: g.blocks, warnings: g.warnings }
     }
-    const limit = Math.round(p.entry * (1 + settings.entryBufferPct / 100) * 100) / 100
+    const req = bracketRequest(p, settings.bots[p.bot], settings.entryBufferPct)
+    const limit = req.limit
     try {
-      const orderIds = await ib.placeBracket({ symbol: p.symbol, shares: p.shares, limit, stop: p.stop, target: p.target, swing: p.style === 'swing', ref: `mt:${p.id.slice(0, 8)}` })
+      const orderIds = await ib.placeBracket(req)
       db.addTrade({ id: p.id, symbol: p.symbol, bot: p.bot, strategy: p.strategy, style: p.style, shares: p.shares, limit, stop: p.stop, target: p.target, orderIds, openedAt: now, day: clock.day, status: 'working', exitNote: null, closedAt: null, timeExitSent: false, account: ib.state.account ?? '' })
       db.decideProposal(id, 'approved', `Bracket sent: buy ${p.shares} at ≤ $${limit.toFixed(2)}`)
       log('order', `${ib.state.paper ? 'PAPER' : 'LIVE'} buy ${p.shares} ${p.symbol} limit $${limit.toFixed(2)}, stop $${p.stop.toFixed(2)}, target $${p.target.toFixed(2)} (orders ${orderIds.join(', ')})`)
@@ -1063,6 +1073,44 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     }
   }
 
+  const reversed = new Set<string>()
+  /**
+   * After each intraday scan: an open intraday trade whose bot has "Sell when the setup fails" on is sold at market,
+   * under its exit reference, when its strategy says the setup failed on the bar that just closed. Once per trade.
+   */
+  async function reversalExits(now = Date.now()) {
+    if (ib.state.status !== 'connected' || !marketClock(now).open) return
+    for (const t of db.activeTrades()) {
+      if (t.style !== 'intraday' || t.status !== 'open' || t.timeExitSent || reversed.has(t.id)) continue
+      const bs = settings.bots[t.bot]
+      const strat = strategyById(t.strategy)
+      if (!bs?.exitOnReversal || !strat?.reversalAt) continue
+      try {
+        const list = completed((await bars(t.symbol, '5m')).bars, '5m', now)
+        const i = list.length - 1
+        // Only a bar that started after the entry, today.
+        if (i < 1 || list[i].t < t.openedAt || et(list[i].t).day !== et(now).day) continue
+        const why = strat.reversalAt(list, i, strategyParams(strat, bs.params), t.limit)
+        if (!why) continue
+        reversed.add(t.id)
+        for (const id of t.orderIds) {
+          try {
+            ib.cancel(id)
+          } catch {
+            /* already done */
+          }
+        }
+        const held = ib.state.positions.find((p) => p.symbol === t.symbol && p.shares > 0)
+        const n = held ? Math.min(held.shares, t.shares) : 0
+        if (n) await ib.sellMarket(t.symbol, n, `mt:${t.id.slice(0, 8)}:exit`)
+        db.updateTrade(t.id, { timeExitSent: true, exitNote: why })
+        log('order', `${bs.name}: ${t.symbol} ${why.toLowerCase()}; ${n ? `sold ${n} at market` : 'nothing held'}`)
+      } catch (e) {
+        log('error', `Setup check for ${t.symbol} failed: ${(e as Error).message}`)
+      }
+    }
+  }
+
   let lastSlot = -1
   let dailyDone = ''
   let indexTried = ''
@@ -1099,6 +1147,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     if (settings.scanner && !settings.halted && clock.open && slot !== lastSlot && secs >= 15) {
       lastSlot = slot
       await scan().catch((e) => log('error', `Scan failed: ${(e as Error).message}`))
+      await reversalExits().catch((e) => log('error', `Setup checks failed: ${(e as Error).message}`))
     }
   }
   let timer: ReturnType<typeof setInterval> | null = null
@@ -1108,6 +1157,6 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     timer = null
   }
 
-  return { rebuildTop, checkRules, updateSettings, limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
+  return { reversalExits, rebuildTop, checkRules, updateSettings, limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
 }
 export type Engine = ReturnType<typeof createEngine>

@@ -61,6 +61,11 @@ export interface Strategy {
   evaluate(bars: Bar[], i: number, p: Record<string, number>, ctx?: BotContext): Signal | null
   /** Optional exit before stop/target, checked at each bar's close while in a trade (e.g. close above the 5-day average). */
   exitAt?(bars: Bar[], i: number, p: Record<string, number>, entry: number): string | null
+  /**
+   * Intraday: why the setup has failed at bar i's close (e.g. back below VWAP), or null. Used when the bot's "Sell when
+   * the setup fails" is on, live and in the backtest.
+   */
+  reversalAt?(bars: Bar[], i: number, p: Record<string, number>, entry: number): string | null
   /** Most bars to hold (swing) before exiting at the close */
   maxHold?(p: Record<string, number>): number
   /**
