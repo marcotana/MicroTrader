@@ -18,7 +18,42 @@ export interface BotSettings extends Universe {
   params: Record<string, number>
   /** Share of the per-trade risk limit this bot uses, 0.25 to 1 */
   riskMult: number
+  /** This bot's own spending caps; null = no cap of its own */
+  caps: BotCaps
+  /** The stop trails the price by the trade's starting risk */
+  trailing: boolean
+  /** Intraday: sell when the strategy says its setup failed */
+  exitOnReversal: boolean
 }
+
+export interface BotCaps {
+  /** Most this bot has in the market at once, at cost, dollars */
+  budget: number | null
+  /** Most new money a calendar day / week / month (ET), dollars */
+  perDay: number | null
+  perWeek: number | null
+  perMonth: number | null
+  maxOpen: number | null
+  maxTradesDay: number | null
+}
+export const NO_CAPS: BotCaps = { budget: null, perDay: null, perWeek: null, perMonth: null, maxOpen: null, maxTradesDay: null }
+
+export type LossWindow = 'day' | 'week' | 'month'
+/** A loss limit, as in CryptoTrade: who it covers, over which calendar window, how much may be lost, and what it does. */
+export interface LossRule {
+  id: string
+  on: boolean
+  scope: 'all' | 'bot' | 'symbol'
+  /** Bot id, symbol, or '' for all */
+  target: string
+  window: LossWindow
+  maxLoss: number
+  /** Also sell the trades it covers when reached */
+  sell: boolean
+  /** 'window': only the gain or loss since the window started; 'whole': the whole trade's P&L */
+  count: 'window' | 'whole'
+}
+export const MAX_RULES = 30
 
 export interface Settings {
   /** 2 = bots are instances of strategies */
@@ -38,6 +73,9 @@ export interface Settings {
   entryBufferPct: number
   /** Most symbols all intraday bots together read every 5 minutes, and all swing bots together near the close */
   scanLimits: { intraday: number; swing: number }
+  lossRules: LossRule[]
+  /** No bot buys a stock for 31 days after an app trade in it closed at a loss */
+  avoidWashSales: boolean
 }
 
 /**
@@ -63,12 +101,12 @@ const BOT_ID = /^[a-z0-9-]{1,40}$/
 /** One of the first five bots as it starts: on, watching My watchlist, at the strategy's defaults and full risk. */
 const firstBot = (id: string): BotSettings => {
   const s = strategyById(id)!
-  return { name: s.name, strategy: id, profile: s.suggests, enabled: true, groups: [MY_WATCHLIST], extra: [], exclude: [], params: { ...s.defaults }, riskMult: 1 }
+  return { name: s.name, strategy: id, profile: s.suggests, enabled: true, groups: [MY_WATCHLIST], extra: [], exclude: [], params: { ...s.defaults }, riskMult: 1, caps: { ...NO_CAPS }, trailing: false, exitOnReversal: false }
 }
 /** A starter bot for a newer strategy: off, with its style's numbers and risk. */
 const starterBot = (id: string): BotSettings => {
   const s = strategyById(id)!
-  return { name: s.name, strategy: id, profile: s.suggests, enabled: false, groups: [...STARTER_BOTS[id].groups], extra: [], exclude: [], ...startingBot(s, s.suggests) }
+  return { name: s.name, strategy: id, profile: s.suggests, enabled: false, groups: [...STARTER_BOTS[id].groups], extra: [], exclude: [], ...startingBot(s, s.suggests), caps: { ...NO_CAPS }, trailing: false, exitOnReversal: false }
 }
 
 export function defaultSettings(): Settings {
@@ -83,10 +121,57 @@ export function defaultSettings(): Settings {
     scanner: false,
     entryBufferPct: 0.2,
     scanLimits: { ...DEFAULT_SCAN_LIMITS },
+    lossRules: [],
+    avoidWashSales: false,
   }
 }
 
 const clamp = (v: unknown, lo: number, hi: number, d: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d)
+/** An optional cap: a positive number kept in range, anything else no cap. */
+const cap = (v: unknown, lo: number, hi: number, round = false): number | null => {
+  if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) return null
+  const n = Math.min(hi, Math.max(lo, v))
+  return round ? Math.round(n) : n
+}
+function cleanCaps(v: unknown): BotCaps {
+  const c = (v && typeof v === 'object' ? v : {}) as Partial<Record<keyof BotCaps, unknown>>
+  return {
+    budget: cap(c.budget, 1, 1_000_000),
+    perDay: cap(c.perDay, 1, 1_000_000),
+    perWeek: cap(c.perWeek, 1, 1_000_000),
+    perMonth: cap(c.perMonth, 1, 1_000_000),
+    maxOpen: cap(c.maxOpen, 1, 50, true),
+    maxTradesDay: cap(c.maxTradesDay, 1, 50, true),
+  }
+}
+const WINDOWS: LossWindow[] = ['day', 'week', 'month']
+function cleanRules(v: unknown, bots: Record<string, BotSettings>): LossRule[] {
+  const out: LossRule[] = []
+  for (const r of Array.isArray(v) ? v : []) {
+    if (out.length >= MAX_RULES || !r || typeof r !== 'object') break
+    const x = r as Partial<Record<keyof LossRule, unknown>>
+    if (typeof x.id !== 'string' || !/^[a-z0-9-]{1,40}$/i.test(x.id) || out.some((o) => o.id === x.id)) continue
+    let target = ''
+    if (x.scope === 'bot') {
+      if (typeof x.target !== 'string' || !bots[x.target]) continue
+      target = x.target
+    } else if (x.scope === 'symbol') {
+      target = cleanSymbols([x.target])[0] ?? ''
+      if (!target) continue
+    } else if (x.scope !== 'all') continue
+    out.push({
+      id: x.id,
+      on: x.on !== false,
+      scope: x.scope,
+      target,
+      window: WINDOWS.includes(x.window as LossWindow) ? (x.window as LossWindow) : 'day',
+      maxLoss: clamp(x.maxLoss, 1, 100_000, 100),
+      sell: x.sell === true,
+      count: x.count === 'whole' ? 'whole' : 'window',
+    })
+  }
+  return out
+}
 
 /** A bot's name: from settings, else its strategy's, else the id (a deleted bot's old trades). */
 export function botName(s: Pick<Settings, 'bots'>, id: string, strategy?: string): string {
@@ -124,6 +209,7 @@ export function cleanSettings(raw: unknown, knownGroups?: ReadonlySet<string>): 
   const d = defaultSettings()
   const r = (raw && typeof raw === 'object' ? raw : {}) as Partial<Settings>
   const l = (r.limits ?? {}) as Partial<Limits>
+  const bots = cleanBots(r, knownGroups)
   return {
     version: 2,
     limits: {
@@ -134,8 +220,11 @@ export function cleanSettings(raw: unknown, knownGroups?: ReadonlySet<string>): 
       maxTradesPerDay: Math.round(clamp(l.maxTradesPerDay, 1, 50, d.limits.maxTradesPerDay)),
       proposalTtlMin: clamp(l.proposalTtlMin, 1, 120, d.limits.proposalTtlMin),
       maxDriftPct: clamp(l.maxDriftPct, 0.1, 5, d.limits.maxDriftPct),
+      newPerDay: cap(l.newPerDay, 1, 1_000_000),
+      newPerWeek: cap(l.newPerWeek, 1, 1_000_000),
+      newPerMonth: cap(l.newPerMonth, 1, 1_000_000),
     },
-    bots: cleanBots(r, knownGroups),
+    bots,
     port: r.port === 7496 || r.port === 7497 || r.port === 4001 || r.port === 4002 ? r.port : d.port,
     clientId: Math.round(clamp(r.clientId, 0, 999, d.clientId)),
     liveUnlocked: r.liveUnlocked === true,
@@ -146,6 +235,8 @@ export function cleanSettings(raw: unknown, knownGroups?: ReadonlySet<string>): 
       intraday: Math.round(clamp(r.scanLimits?.intraday, INTRADAY_BUDGET, MAX_SCAN_LIMIT, d.scanLimits.intraday)),
       swing: Math.round(clamp(r.scanLimits?.swing, SWING_CAP, MAX_SCAN_LIMIT, d.scanLimits.swing)),
     },
+    lossRules: cleanRules(r.lossRules, bots),
+    avoidWashSales: r.avoidWashSales === true,
   }
 }
 
@@ -191,6 +282,9 @@ function cleanBot(s: Partial<BotSettings>, knownGroups?: ReadonlySet<string>): B
     exclude: cleanSymbols(s.exclude, 100),
     params: strategyParams(strat, s.params),
     riskMult: Math.round(clamp(s.riskMult, 0.25, 1, 1) * 20) / 20,
+    caps: cleanCaps(s.caps),
+    trailing: s.trailing === true,
+    exitOnReversal: s.exitOnReversal === true,
   }
 }
 

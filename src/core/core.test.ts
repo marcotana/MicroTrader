@@ -200,3 +200,35 @@ describe('the bots and the backtester', () => {
     expect(s.bots.orb).toMatchObject({ groups: ['mine'], extra: ['SOUN'] })
   })
 })
+
+describe('settings: limits and rules', () => {
+  it('cleans caps, toggles and rules', () => {
+    const s = cleanSettings({
+      version: 2,
+      limits: { newPerDay: 1000, newPerWeek: -5 },
+      avoidWashSales: true,
+      bots: { orb: { strategy: 'orb', caps: { budget: 3000, perDay: 'x', maxOpen: 2.6 }, trailing: true } },
+      lossRules: [
+        { id: 'r1', on: true, scope: 'bot', target: 'orb', window: 'week', maxLoss: 200, sell: true, count: 'whole' },
+        { id: 'r2', scope: 'planet', window: 'day', maxLoss: 50 },
+        { id: 'r3', scope: 'symbol', target: 'soun', window: 'year', maxLoss: 0 },
+        { id: 'r4', scope: 'bot', target: 'gone', window: 'day', maxLoss: 50 },
+      ],
+    })
+    expect(s.limits).toMatchObject({ newPerDay: 1000, newPerWeek: null, newPerMonth: null })
+    expect(s.avoidWashSales).toBe(true)
+    expect(s.bots.orb).toMatchObject({ caps: { budget: 3000, perDay: null, maxOpen: 3, perWeek: null }, trailing: true, exitOnReversal: false })
+    expect(s.lossRules).toEqual([
+      { id: 'r1', on: true, scope: 'bot', target: 'orb', window: 'week', maxLoss: 200, sell: true, count: 'whole' },
+      { id: 'r3', on: true, scope: 'symbol', target: 'SOUN', window: 'day', maxLoss: 1, sell: false, count: 'window' },
+    ])
+  })
+
+  it('defaults: no caps, no rules, wash sales allowed', () => {
+    const s = cleanSettings({})
+    expect(s.limits.newPerDay).toBeNull()
+    expect(s.lossRules).toEqual([])
+    expect(s.avoidWashSales).toBe(false)
+    expect(Object.values(s.bots).every((b) => b.caps.budget === null && !b.trailing && !b.exitOnReversal)).toBe(true)
+  })
+})

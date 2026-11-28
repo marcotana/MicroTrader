@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { app, call, loadGroups, type AppState, type Group } from '../api'
 import { checkBudget, cleanSymbols, intradayLoad, resolveUniverse } from '../core/groups'
-import { MAX_BOTS, MY_WATCHLIST, STARTER_BOTS, type BotSettings } from '../core/settings'
+import { MAX_BOTS, MY_WATCHLIST, NO_CAPS, STARTER_BOTS, type BotSettings } from '../core/settings'
 import { PROFILES, PROFILE_LABEL, STRATEGIES, startingBot, strategyById, type Profile } from '../core/strategies'
 import type { Strategy } from '../core/types'
 
@@ -101,7 +101,7 @@ function addBot() {
   const st = picked.value
   const known = (g: string[]) => g.filter((x) => byId.value.has(x))
   const name = newName.value.trim().slice(0, 40) || st.name
-  place(newId(), { name, strategy: st.id, profile: newProfile.value, enabled: false, groups: known(STARTER_BOTS[st.id]?.groups ?? [MY_WATCHLIST]), extra: [], exclude: [], ...startingBot(st, newProfile.value) })
+  place(newId(), { name, strategy: st.id, profile: newProfile.value, enabled: false, groups: known(STARTER_BOTS[st.id]?.groups ?? [MY_WATCHLIST]), extra: [], exclude: [], ...startingBot(st, newProfile.value), caps: { ...NO_CAPS }, trailing: false, exitOnReversal: false })
   newName.value = ''
   msg.value = `Added ${name}, turned off. Pick its groups, turn it on and save.`
 }

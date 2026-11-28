@@ -85,6 +85,10 @@ export interface Limits {
   proposalTtlMin: number
   /** Price may have moved this far from the proposal's entry and still be approved, percent */
   maxDriftPct: number
+  /** Most new money all bots together put into entries per calendar day / week / month (ET), dollars; null = no cap */
+  newPerDay: number | null
+  newPerWeek: number | null
+  newPerMonth: number | null
 }
 
 export const DEFAULT_LIMITS: Limits = {
@@ -95,4 +99,7 @@ export const DEFAULT_LIMITS: Limits = {
   maxTradesPerDay: 6,
   proposalTtlMin: 10,
   maxDriftPct: 0.5,
+  newPerDay: null,
+  newPerWeek: null,
+  newPerMonth: null,
 }
