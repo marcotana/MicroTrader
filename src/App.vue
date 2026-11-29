@@ -5,6 +5,8 @@ import Dashboard from './views/Dashboard.vue'
 import BotsView from './views/BotsView.vue'
 import GroupsView from './views/GroupsView.vue'
 import BacktestView from './views/BacktestView.vue'
+import NewsView from './views/NewsView.vue'
+import AdvisorView from './views/AdvisorView.vue'
 import TradesView from './views/TradesView.vue'
 import SettingsView from './views/SettingsView.vue'
 
@@ -13,6 +15,8 @@ const tabs = [
   { id: 'bots', label: 'Bots' },
   { id: 'groups', label: 'Groups' },
   { id: 'backtest', label: 'Backtest' },
+  { id: 'news', label: 'News' },
+  { id: 'advisor', label: 'Advisor' },
   { id: 'trades', label: 'Trades & log' },
   { id: 'settings', label: 'Settings' },
 ] as const
@@ -83,6 +87,8 @@ async function act(path: string, body: unknown = {}) {
       <BotsView v-else-if="tab === 'bots'" />
       <GroupsView v-else-if="tab === 'groups'" />
       <BacktestView v-else-if="tab === 'backtest'" />
+      <NewsView v-else-if="tab === 'news'" />
+      <AdvisorView v-else-if="tab === 'advisor'" />
       <TradesView v-else-if="tab === 'trades'" />
       <SettingsView v-else :act="act" />
     </template>

@@ -2,6 +2,7 @@ import { BOTS } from './bots'
 import { DEFAULT_SCAN_LIMITS, INTRADAY_BUDGET, MAX_SCAN_LIMIT, SWING_CAP, cleanSymbols, type Universe } from './groups'
 import { PROFILES, STRATEGIES, startingBot, strategyById, strategyParams, type Profile } from './strategies'
 import { DEFAULT_LIMITS, type Limits } from './types'
+import { cleanNews, type NewsSettings } from './news'
 
 export { MARKET_SYMBOL } from './groups'
 
@@ -76,6 +77,8 @@ export interface Settings {
   lossRules: LossRule[]
   /** No bot buys a stock for 31 days after an app trade in it closed at a loss */
   avoidWashSales: boolean
+  /** News rules and how the outlook dial behaves (the dial itself is kept apart, like the kill switch) */
+  news: NewsSettings
 }
 
 /**
@@ -123,6 +126,7 @@ export function defaultSettings(): Settings {
     scanLimits: { ...DEFAULT_SCAN_LIMITS },
     lossRules: [],
     avoidWashSales: false,
+    news: cleanNews(undefined),
   }
 }
 
@@ -237,6 +241,7 @@ export function cleanSettings(raw: unknown, knownGroups?: ReadonlySet<string>): 
     },
     lossRules: cleanRules(r.lossRules, bots),
     avoidWashSales: r.avoidWashSales === true,
+    news: cleanNews(r.news),
   }
 }
 

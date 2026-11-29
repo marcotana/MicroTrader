@@ -3,6 +3,8 @@ import type { BtPeriod, BtStats, BtTrade } from './core/backtest'
 import type { Group } from './core/groups'
 import type { LossRule, Settings } from './core/settings'
 import type { BotPnl, TradeResult } from './core/pnl'
+import type { CryptoMood, Headline, Outlook } from './core/news'
+import type { Suggestion } from './core/advice'
 
 export type { Group }
 
@@ -99,6 +101,57 @@ export interface AppState {
   log: { at: number; level: string; msg: string }[]
   pnl: PnlView
   limits: LimitsView
+  /** The dial, what the news suggests and the market score (details: GET /news) */
+  news: { outlook: OutlookState; suggested: Outlook; score: number }
+}
+export interface OutlookState {
+  level: Outlook
+  at: number
+  by: 'owner' | 'app'
+}
+export interface NewsView {
+  outlook: OutlookState
+  suggested: Outlook
+  score: { score: number; news: number; crypto: number }
+  crypto: CryptoMood
+  cryptoAt: number | null
+  headlines: Headline[]
+  bad: { symbol: string; headline: Headline }[]
+  history: { at: number; level: Outlook; by: 'owner' | 'app'; score: number | null; note: string | null }[]
+  status: { refreshing: boolean; lastRefresh: number; error: string | null; read: number; added: number }
+}
+export type Provider = 'claude' | 'github'
+export interface AdviceSuggestion extends Suggestion {
+  change: { who: string; what: string; from: string; to: string }
+  status: 'open' | 'applied' | 'dismissed' | 'invalid'
+  note: string | null
+  test: { from: number; to: number; symbols: number; before: BtStats; after: BtStats } | null
+  testNote: string | null
+  decidedAt: number | null
+}
+export interface AdviceRecord {
+  id: string
+  at: number
+  provider: Provider
+  model: string
+  summary: string
+  enoughData: boolean
+  unknowns: string
+  dropped: number
+  evidence: number
+  inputTokens: number
+  outputTokens: number
+  suggestions: AdviceSuggestion[]
+}
+export interface AdvisorStatus {
+  provider: Provider
+  model: Record<Provider, string>
+  /** Whether a key is saved; the keys themselves never come back */
+  keys: Record<Provider, boolean>
+  running: boolean
+  startedAt: number | null
+  error: string | null
+  history: AdviceRecord[]
 }
 export interface BacktestResult {
   bot: string

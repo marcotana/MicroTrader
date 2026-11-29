@@ -134,3 +134,30 @@ describe('db', () => {
     expect(db.lastAccount()).toBe('U2')
   })
 })
+
+describe('db: news, outlook, backtests and advice', () => {
+  it('stores a headline once and drops old ones', () => {
+    const db = openDb(':memory:')
+    const n = { id: 'h1', at: 1000, symbol: 'AAA', title: 'AAA upgraded', link: 'https://x/1', source: 'x', fetchedAt: 2000 }
+    expect(db.addNews(n)).toBe(true)
+    expect(db.addNews({ ...n, title: 'changed' })).toBe(false)
+    db.addNews({ ...n, id: 'h2', at: 5000, symbol: null })
+    expect(db.newsSince(0).map((x) => x.id)).toEqual(['h2', 'h1'])
+    db.pruneNews(3000)
+    expect(db.newsSince(0)).toEqual([{ ...n, id: 'h2', at: 5000, symbol: null }])
+  })
+
+  it('keeps the outlook history newest first, and backtests and advice', () => {
+    const db = openDb(':memory:')
+    db.addOutlook({ at: 1, level: 'neutral', by: 'owner', score: null, note: null })
+    db.addOutlook({ at: 2, level: 'cautious', by: 'app', score: -5, note: 'news' })
+    expect(db.outlookLog().map((e) => e.level)).toEqual(['cautious', 'neutral'])
+    const overall = { trades: 3, winRate: 0.5, avgR: 0.1, expectancy: 2, total: 6, profitFactor: 1.2, maxDrawdown: 4, avgHoldBars: 3, from: 1, to: 2 }
+    db.addBacktest({ id: 'b1', at: 10, bot: 'orb', strategy: 'orb', period: '10d', from: 1, to: 2, params: { a: 1 }, overall, symbols: 7 })
+    expect(db.listBacktests()).toEqual([{ id: 'b1', at: 10, bot: 'orb', strategy: 'orb', period: '10d', from: 1, to: 2, params: { a: 1 }, overall, symbols: 7 }])
+    db.putAdvice('a1', 5, { id: 'a1', text: 'x' })
+    db.putAdvice('a2', 6, { id: 'a2', text: 'y' })
+    expect(db.listAdvice<{ id: string }>().map((a) => a.id)).toEqual(['a2', 'a1'])
+    expect(db.getAdvice<{ text: string }>('a1')?.text).toBe('x')
+  })
+})

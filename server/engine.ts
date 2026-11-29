@@ -8,6 +8,7 @@ import { emptyPnl, summarize, tradeResult, type BotPnl, type TradeResult } from 
 import { WINDOW_LABEL, capUses, inMarket, spentSince, washBlocks, windowEnd, windowKey, windowLoss, windowStart, type CapUse, type LimitTrade } from '../src/core/limits.ts'
 import type { LossRule, LossWindow } from '../src/core/settings.ts'
 import type { TradeRow } from './db.ts'
+import { OUTLOOK_LABEL, outlookLimits, type NewsGate } from '../src/core/news.ts'
 
 /** A loss rule as it stands now. */
 export interface RuleView {
@@ -110,7 +111,17 @@ function seedGroups(db: Db): unknown {
 }
 
 /** `pace`: milliseconds between Yahoo requests while building shortlists (tests pass 0). */
-export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: (symbol: string, tf: Timeframe, f?: typeof fetch, range?: string) => Promise<Bar[]>; fetchDividends?: typeof yahooDividends; pace?: number } = {}) {
+export function createEngine(
+  db: Db,
+  ib: Ib,
+  opts: {
+    fetchBars?: (symbol: string, tf: Timeframe, f?: typeof fetch, range?: string) => Promise<Bar[]>
+    fetchDividends?: typeof yahooDividends
+    pace?: number
+    /** The outlook dial and bad news (server/news.ts); without it they have no effect */
+    gate?: () => NewsGate
+  } = {},
+) {
   const knownGroups = () => new Set(db.listGroups().map((g) => g.id))
   const stored = seedGroups(db)
   let settings: Settings = cleanSettings(stored, knownGroups())
@@ -763,8 +774,24 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: (symbol: string
       const intraday = intradayAllowed(clock.day, blocked)
       const swing = swingCandidates(clock.day, blocked)
       const reached = (await ruleViews(now, settings.lossRules, trades)).filter((v) => v.reached)
+      const g = opts.gate?.()
+      const level = g?.outlook ?? 'neutral'
+      const once = (key: string, msg: string) => {
+        if (allBlockedLogged.has(`${clock.day}:${key}`)) return
+        allBlockedLogged.add(`${clock.day}:${key}`)
+        log('warn', msg)
+      }
+      if (level === 'riskoff') {
+        once('riskoff', 'The outlook is Risk-off: no new proposals. Open trades keep their stops and targets.')
+        status.lastScan = now
+        return 0
+      }
       for (const { id, bs, bot } of instances(settings)) {
         if (!bs?.enabled) continue
+        if (level === 'cautious' && bs.profile === 'aggressive') {
+          once(`cautious:${id}`, `${bs.name} is paused: it is styled Aggressive and the outlook is Cautious.`)
+          continue
+        }
         if (reached.some((v) => v.rule.scope === 'all' || (v.rule.scope === 'bot' && v.rule.target === id))) continue
         if (bot.style === 'intraday' && !clock.open && !force) continue
         if (bot.style === 'swing' && !force && !(clock.open && clock.min >= SWING_FROM_MIN)) continue
@@ -790,6 +817,11 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: (symbol: string
         const symbols = bot.style === 'swing' ? (swing.get(id) ?? []) : watched.filter((x) => intraday.has(x))
         for (const symbol of symbols) {
           if (busy.has(symbol) || reached.some((v) => v.rule.scope === 'symbol' && v.rule.target === symbol)) continue
+          const bad = g?.bad.get(symbol)
+          if (bad) {
+            once(`bad:${symbol}`, `${symbol} is skipped today: bad news, "${bad.title}" (score ${bad.score}).`)
+            continue
+          }
           seen.add(symbol)
           try {
             const got = await bars(symbol, bot.timeframe, undefined, { dividends: bot.needsDividends })
@@ -800,7 +832,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: (symbol: string
             if (bot.style === 'intraday' && (et(list[i].t).day !== clock.day || now - list[i].t > 12 * 60_000)) continue
             const sig = bot.evaluate(list, i, p, { marketOk: gauge.get(list[i].t) })
             if (!sig || db.hasProposal(id, symbol, list[i].t)) continue
-            const sized = sizeShares(sig.entry, sig.stop, { ...settings.limits, riskPerTrade: settings.limits.riskPerTrade * bs.riskMult })
+            const sized = sizeShares(sig.entry, sig.stop, outlookLimits(level, { ...settings.limits, riskPerTrade: settings.limits.riskPerTrade * bs.riskMult }, settings.news))
             // Made smaller to fit the room left under the spending caps, at the price the entry would be sent at.
             const shares = Math.min(sized, Math.floor(caps.room / (sig.entry * (1 + settings.entryBufferPct / 100))))
             if (shares < 1) {
@@ -889,6 +921,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: (symbol: string
     const wash = blockedSymbols(now, trades).get(p.symbol)
     if (wash) g.blocks.push(washReason(p.symbol, wash))
     for (const v of await ruleViews(now, settings.lossRules, trades)) if (v.reached && inScope(v.rule, p)) g.blocks.push(ruleReason(v))
+    g.blocks.push(...newsBlocks(p))
     if (g.blocks.length) {
       log('warn', `Blocked ${p.symbol} (${p.bot}): ${g.blocks.join(' ')}`)
       return { ok: false, blocks: g.blocks, warnings: g.warnings }
@@ -906,6 +939,31 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: (symbol: string
       log('error', `Order for ${p.symbol} failed: ${(e as Error).message}`)
       return { ok: false, blocks: [(e as Error).message], warnings: g.warnings }
     }
+  }
+
+  /** What the outlook dial and bad news say about approving a proposal. */
+  function newsBlocks(p: { bot: string; symbol: string; entry: number; stop: number; shares: number }): string[] {
+    const n = opts.gate?.()
+    if (!n) return []
+    const out: string[] = []
+    const bs = settings.bots[p.bot]
+    if (n.outlook === 'riskoff') out.push('The outlook is Risk-off: no new trades. Change it on the News tab to approve.')
+    if (n.outlook === 'cautious') {
+      if (bs?.profile === 'aggressive') out.push(`The outlook is Cautious and ${bs.name} is styled Aggressive.`)
+      const allowed = sizeShares(p.entry, p.stop, outlookLimits('cautious', { ...settings.limits, riskPerTrade: settings.limits.riskPerTrade * (bs?.riskMult ?? 1) }, settings.news))
+      if (p.shares > allowed) out.push(`The outlook is ${OUTLOOK_LABEL.cautious}: ${p.shares} shares is over the ${allowed} allowed now. Reject this one and wait for a new proposal.`)
+    }
+    const bad = n.bad.get(p.symbol)
+    if (bad) out.push(`Bad news for ${p.symbol}: "${bad.title}" (${bad.source}, score ${bad.score}).`)
+    return out
+  }
+
+  /** The stocks the news should cover: held and working ones first, then what the enabled bots scan. */
+  function watchedSymbols(): { held: string[]; scanned: string[] } {
+    const day = marketClock().day
+    const held = [...new Set([...db.activeTrades().map((t) => t.symbol), ...ib.state.positions.map((x) => x.symbol)])]
+    const scanned = [...new Set([...intradayAllowed(day), ...[...swingCandidates(day).values()].flat()])]
+    return { held, scanned }
   }
 
   function reject(id: string) {
@@ -1260,6 +1318,6 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: (symbol: string
     timer = null
   }
 
-  return { historyBars, reversalExits, rebuildTop, checkRules, updateSettings, limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
+  return { watchedSymbols, historyBars, reversalExits, rebuildTop, checkRules, updateSettings, limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
 }
 export type Engine = ReturnType<typeof createEngine>

@@ -281,7 +281,7 @@ input[type='range'] {
 /* ---- tiles */
 .tiles {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
   gap: 16px;
 }
 /* Two tiles a row on a phone, so the proposals stay near the top */
