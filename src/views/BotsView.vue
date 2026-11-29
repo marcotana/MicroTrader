@@ -15,10 +15,11 @@ const byId = computed(() => new Map(groups.value.map((g) => [g.id, g])))
 const kinds = computed(() => [
   { label: 'Yours', list: groups.value.filter((g) => g.kind === 'custom') },
   { label: 'Daily lists · change every morning', list: groups.value.filter((g) => g.kind === 'daily') },
+  { label: 'Most traded · rebuilt every morning', list: groups.value.filter((g) => g.kind === 'top') },
   { label: 'Index lists', list: groups.value.filter((g) => g.kind === 'index' && !g.id.startsWith('sp500-')) },
   { label: 'S&P 500 sectors', list: groups.value.filter((g) => g.id.startsWith('sp500-')), short: true },
 ])
-const count = (g: Group) => (g.kind === 'daily' ? `${g.scan?.rows ?? 0} max` : g.symbols.length || 'empty')
+const count = (g: Group) => (g.kind === 'daily' ? `${g.scan?.rows ?? 0} max` : g.kind === 'top' ? `${g.top?.n ?? 0} max` : g.symbols.length || 'empty')
 const draft = ref<Record<string, BotSettings>>({})
 const reset = () => {
   draft.value = JSON.parse(JSON.stringify(s.value.settings.bots))
@@ -72,6 +73,21 @@ const todayShortlist = (id: string) => {
   return e && saved && e.key === resolveUniverse(saved, byId.value).join(',') ? e : undefined
 }
 const usd = (v: number) => `$${Math.round(v).toLocaleString('en-US')}`
+const CAP_FIELDS: { key: keyof BotSettings['caps']; label: string; hint?: string; step: number }[] = [
+  { key: 'budget', label: 'Budget, $', hint: 'Most it has in the market at once, at cost', step: 100 },
+  { key: 'perDay', label: 'New money a day, $', step: 100 },
+  { key: 'perWeek', label: 'New money a week, $', step: 100 },
+  { key: 'perMonth', label: 'New money a month, $', step: 100 },
+  { key: 'maxOpen', label: 'Most open trades', step: 1 },
+  { key: 'maxTradesDay', label: 'Most trades a day', step: 1 },
+]
+const capCount = (bs: BotSettings) => Object.values(bs.caps).filter((v) => typeof v === 'number' && v > 0).length + (bs.trailing ? 1 : 0) + (bs.exitOnReversal ? 1 : 0)
+/** How many of the stocks a bot watches are on a wash-sale block now (shown only when the setting is on). */
+const washBlocked = (id: string) => {
+  const blocked = new Set(s.value.limits.wash.map((w) => w.symbol))
+  const list = resolveUniverse(draft.value[id], byId.value)
+  return { n: list.filter((x) => blocked.has(x)).length, total: list.length }
+}
 const riskLine = (bs: BotSettings) => `Risks ${usd(s.value.settings.limits.riskPerTrade * bs.riskMult)} a trade (${bs.riskMult} × your ${usd(s.value.settings.limits.riskPerTrade)} limit)`
 const defaults = (r: Row) => (draft.value[r.id].params = { ...r.strat.defaults })
 const applyStyle = (r: Row) => Object.assign(draft.value[r.id], startingBot(r.strat, draft.value[r.id].profile))
@@ -253,6 +269,21 @@ function undoDelete() {
           <button class="btn btn--sm" @click="defaults(r)">Back to the strategy's defaults</button>
         </div>
       </details>
+      <details>
+        <summary class="small">Limits{{ capCount(r.bs) ? ` (${capCount(r.bs)} set)` : '' }}</summary>
+        <p class="small muted">On top of the limits in Settings. Leave a box empty for no cap. A proposal that would go over a money cap is made smaller, or not made.</p>
+        <div class="caps">
+          <label v-for="c in CAP_FIELDS" :key="c.key" class="field">
+            <span class="small"><strong>{{ c.label }}</strong></span>
+            <input v-model.number="r.bs.caps[c.key]" type="number" min="0" :step="c.step" placeholder="No cap" class="numin" />
+            <span v-if="c.hint" class="small muted">{{ c.hint }}</span>
+          </label>
+        </div>
+        <label class="check small"><input v-model="r.bs.trailing" type="checkbox" /> Trailing stop (trails by the trade's starting risk)</label>
+        <label v-if="r.strat.style === 'intraday' && r.strat.reversalAt" class="check small"><input v-model="r.bs.exitOnReversal" type="checkbox" /> Sell when the setup fails (intraday)</label>
+        <p v-if="r.bs.exitOnReversal && r.strat.style === 'intraday'" class="small muted">Sold at market, without asking, when a 5-minute bar closes that way after the entry. The backtest uses it too.</p>
+        <p v-if="s.settings.avoidWashSales && washBlocked(r.id).n" class="small">{{ washBlocked(r.id).n }} of {{ washBlocked(r.id).total }} stocks it watches are blocked by the wash-sale rule</p>
+      </details>
     </article>
   </div>
 </template>
@@ -312,6 +343,18 @@ function undoDelete() {
 }
 .newbot > .btn {
   justify-self: start;
+}
+.caps {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 12px;
+  margin: 8px 0;
+}
+.check {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-height: 32px;
 }
 .actions {
   display: flex;

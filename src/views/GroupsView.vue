@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { call, loadGroups, time, type Group } from '../api'
-import { cleanSymbols, type DailyScan } from '../core/groups'
+import { app, call, loadGroups, time, type Group } from '../api'
+import { TOP_SIZES, cleanSymbols, type DailyScan, type TopSpec } from '../core/groups'
 
 /**
- * Groups of stocks the bots scan: yours (edit freely), index lists (downloaded from Wikipedia, refreshed monthly) and
- * daily lists (the TWS scanner's movers, rebuilt after the open). Which groups each bot watches is set on the Bots tab.
+ * Groups of stocks the bots scan: yours (edit freely), index lists (downloaded from Wikipedia, refreshed monthly),
+ * daily lists (the TWS scanner's movers, rebuilt after the open) and most-traded lists (an index's top stocks by
+ * yesterday's dollar volume, rebuilt each morning). Which groups each bot watches is set on the Bots tab.
  */
 const groups = ref<Group[] | null>(null)
 const loadError = ref<string | null>(null)
@@ -27,6 +28,13 @@ onMounted(load)
 const mine = computed(() => (groups.value ?? []).filter((g) => g.kind === 'custom'))
 const indexes = computed(() => (groups.value ?? []).filter((g) => g.kind === 'index').sort((a, b) => order(a) - order(b) || a.name.localeCompare(b.name)))
 const dailies = computed(() => (groups.value ?? []).filter((g) => g.kind === 'daily'))
+const tops = computed(() => (groups.value ?? []).filter((g) => g.kind === 'top'))
+/** Stocks on a wash-sale block now (only while the setting is on), with when each block ends. */
+const wash = computed(() => (app.state?.settings.avoidWashSales ? app.state.limits.wash : []))
+const blockedIn = (g: Group) => {
+  const set = new Set(g.symbols)
+  return wash.value.filter((w) => set.has(w.symbol))
+}
 // S&P 500 first, its sectors under it, then the 400 and the 600.
 const order = (g: Group) => (g.id === 'sp500' ? 0 : g.id.startsWith('sp500-') ? 1 : 2)
 const parse = (text: string) => cleanSymbols(text.split(/[\s,;]+/))
@@ -79,6 +87,15 @@ const refreshIndexes = () => run('indexes', () => call('POST', '/groups/sp500/re
 const rebuildDaily = () => run('daily', () => call('POST', `/groups/${dailies.value[0].id}/refresh`, {}), 'Daily lists rebuilt from the TWS scanner.')
 const filters = ref<Record<string, DailyScan>>({})
 const filterOf = (g: Group) => (filters.value[g.id] ??= { ...g.scan! })
+const INDEXES: { id: TopSpec['index']; name: string }[] = [
+  { id: 'sp500', name: 'S&P 500' },
+  { id: 'sp400', name: 'S&P 400' },
+  { id: 'sp600', name: 'S&P 600' },
+]
+const topIndex = ref<TopSpec['index']>('sp500')
+const topN = ref<TopSpec['n']>(50)
+const addTop = () => run('top', () => call('POST', '/groups', { kind: 'top', index: topIndex.value, n: topN.value }), 'Added the group. It is built each weekday from 6 am ET, or now with Rebuild now.')
+const rebuildTop = (g: Group) => run(`r:${g.id}`, () => call('POST', `/groups/${g.id}/refresh`, {}), `Started rebuilding ${g.name}.`)
 const saveFilters = (g: Group) => run(`f:${g.id}`, () => call('PUT', `/groups/${g.id}`, { scan: filters.value[g.id] }), `Saved the filters for ${g.name}. They apply from the next rebuild.`).then(() => delete filters.value[g.id])
 </script>
 
@@ -143,6 +160,9 @@ const saveFilters = (g: Group) => run(`f:${g.id}`, () => call('PUT', `/groups/${
             </div>
           </div>
           <p class="syms">{{ g.symbols.join(' ') || 'No symbols yet' }}</p>
+          <p v-if="blockedIn(g).length" class="blocks">
+            <span v-for="w in blockedIn(g)" :key="w.symbol" class="pill pill--warn">{{ w.symbol }}: Wash-sale block until {{ day(w.until) }}</span>
+          </p>
         </article>
       </section>
 
@@ -179,6 +199,48 @@ const saveFilters = (g: Group) => run(`f:${g.id}`, () => call('PUT', `/groups/${
         </article>
       </section>
 
+      <!-- ============================================================ most traded -->
+      <section class="stack" aria-labelledby="top-h">
+        <div class="sec">
+          <h2 id="top-h">Most traded</h2>
+        </div>
+        <p class="small muted">
+          An index's stocks with the most dollars traded on the last full day, rebuilt each weekday morning from Yahoo.
+          They count toward the intraday scan limit at their size.<template v-if="app.state?.settings.avoidWashSales"> Stocks on a wash-sale block are skipped and the next ones take their place.</template>
+        </p>
+        <form class="card addtop" @submit.prevent="addTop">
+          <label class="field">
+            <span class="small"><strong>Index</strong></span>
+            <select v-model="topIndex">
+              <option v-for="x in INDEXES" :key="x.id" :value="x.id">{{ x.name }}</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="small"><strong>How many</strong></span>
+            <select v-model.number="topN">
+              <option v-for="n in TOP_SIZES" :key="n" :value="n">{{ n }}</option>
+            </select>
+          </label>
+          <button class="btn btn--primary" type="submit" :disabled="busy === 'top'">{{ busy === 'top' ? 'Adding…' : 'Add a most-traded group' }}</button>
+        </form>
+        <p v-if="!tops.length" class="small muted">None yet. Add one above, then tick it for a bot on the Bots tab.</p>
+        <article v-for="g in tops" :key="g.id" class="card stack tight">
+          <div class="sec">
+            <h3>{{ g.name }} <span class="muted small num">· {{ g.symbols.length }} of {{ g.top?.n }}</span></h3>
+            <div class="row">
+              <span class="small muted">{{ g.refreshedAt ? `Built ${time(g.refreshedAt)}` : 'Not built yet' }}</span>
+              <button class="btn btn--sm" :disabled="busy === `r:${g.id}`" @click="rebuildTop(g)">{{ busy === `r:${g.id}` ? 'Starting…' : 'Rebuild now' }}</button>
+              <button class="btn btn--sm" :disabled="busy === `del:${g.id}`" @click="remove(g)">Delete</button>
+            </div>
+          </div>
+          <p v-if="g.note" class="note small" :class="{ 'note--warn': !g.note.startsWith('Rebuilding') }">{{ g.note }}</p>
+          <ol v-if="g.symbols.length" class="ranked">
+            <li v-for="s in g.symbols" :key="s">{{ s }}</li>
+          </ol>
+          <p v-else-if="!g.note" class="small muted">No list yet. It's built each weekday from 6 am ET, or now with Rebuild now.</p>
+        </article>
+      </section>
+
       <!-- ============================================================ index -->
       <section class="stack" aria-labelledby="index-h">
         <div class="sec">
@@ -197,6 +259,9 @@ const saveFilters = (g: Group) => run(`f:${g.id}`, () => call('PUT', `/groups/${
               <span class="small" :class="g.note ? 'warn' : 'muted'">{{ g.note ?? `Updated ${day(g.refreshedAt)}` }}</span>
             </summary>
             <p class="syms">{{ g.symbols.join(' ') || 'Not downloaded yet' }}</p>
+            <p v-if="blockedIn(g).length" class="blocks">
+              <span v-for="w in blockedIn(g)" :key="w.symbol" class="pill pill--warn">{{ w.symbol }}: Wash-sale block until {{ day(w.until) }}</span>
+            </p>
           </details>
         </div>
       </section>
@@ -221,7 +286,19 @@ h3 {
 .row {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
+}
+.addtop {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: end;
+}
+.blocks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 .tight {
   gap: 8px;

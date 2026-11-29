@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { app, call, type AppState } from '../api'
+import { MAX_RULES, type LossRule } from '../core/settings'
 import type { Limits } from '../core/types'
 
 const props = defineProps<{ act: (path: string, body?: unknown) => Promise<void> }>()
@@ -10,8 +11,36 @@ const port = ref(s.value.settings.port)
 const clientId = ref(s.value.settings.clientId)
 const buffer = ref(s.value.settings.entryBufferPct)
 const scanLimits = ref({ ...s.value.settings.scanLimits })
+const rules = ref<LossRule[]>(s.value.settings.lossRules.map((r) => ({ ...r })))
+const avoidWash = ref(s.value.settings.avoidWashSales)
 const msg = ref<string | null>(null)
 const err = ref<string | null>(null)
+/** Set when the server says a rule is already reached and would sell now: its message, until confirmed or cancelled. */
+const confirmMsg = ref<string | null>(null)
+const saving = ref(false)
+const BOT_LIST = computed(() => Object.entries(s.value.settings.bots).map(([id, b]) => ({ id, name: b.name })))
+const WINDOW_WORD = { day: 'day', week: 'week', month: 'month' } as const
+
+const caps: { key: 'newPerDay' | 'newPerWeek' | 'newPerMonth'; label: string }[] = [
+  { key: 'newPerDay', label: 'New money a day, $' },
+  { key: 'newPerWeek', label: 'New money a week, $' },
+  { key: 'newPerMonth', label: 'New money a month, $' },
+]
+function addRule() {
+  rules.value.push({ id: crypto.randomUUID(), on: true, scope: 'all', target: '', window: 'day', maxLoss: 100, sell: false, count: 'window' })
+}
+function setScope(r: LossRule, scope: LossRule['scope']) {
+  r.scope = scope
+  r.target = scope === 'bot' ? (BOT_LIST.value[0]?.id ?? '') : ''
+}
+/** A rule the server would drop (no stock, no bot) is refused here, so nothing disappears on save. */
+function ruleProblem(): string | null {
+  const i = rules.value.findIndex((r) => (r.scope === 'symbol' && !/^[A-Za-z][A-Za-z0-9.]{0,9}$/.test(r.target.trim())) || (r.scope === 'bot' && !r.target))
+  if (i < 0) return null
+  return rules.value[i].scope === 'symbol' ? `Loss rule ${i + 1}: enter the stock's symbol.` : `Loss rule ${i + 1}: pick a bot.`
+}
+/** Empty number boxes mean "no cap". */
+const orNull = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null)
 
 const fields: { key: keyof Limits; label: string; hint: string }[] = [
   { key: 'maxPosition', label: 'Largest position, $', hint: 'Shares × price for one trade' },
@@ -23,16 +52,33 @@ const fields: { key: keyof Limits; label: string; hint: string }[] = [
   { key: 'maxDriftPct', label: 'Price may move from the entry, %', hint: 'Before approval is refused as stale' },
 ]
 
-async function save() {
+async function save(confirmSell = false) {
   err.value = msg.value = null
+  const problem = ruleProblem()
+  if (problem) {
+    err.value = problem
+    return
+  }
+  saving.value = true
   try {
-    const r = await call<Pick<AppState, 'settings'>>('PUT', '/settings', { settings: { ...s.value.settings, limits: limits.value, port: port.value, clientId: clientId.value, entryBufferPct: buffer.value, scanLimits: scanLimits.value } })
+    const l = { ...limits.value, newPerDay: orNull(limits.value.newPerDay), newPerWeek: orNull(limits.value.newPerWeek), newPerMonth: orNull(limits.value.newPerMonth) }
+    const lossRules = rules.value.map((r) => ({ ...r, target: r.scope === 'symbol' ? r.target.trim().toUpperCase() : r.target }))
+    const r = await call<Pick<AppState, 'settings'>>('PUT', '/settings', {
+      settings: { ...s.value.settings, limits: l, port: port.value, clientId: clientId.value, entryBufferPct: buffer.value, scanLimits: scanLimits.value, lossRules, avoidWashSales: avoidWash.value },
+      confirmSell,
+    })
     app.state = { ...s.value, ...r }
     limits.value = { ...r.settings.limits }
     scanLimits.value = { ...r.settings.scanLimits }
-    msg.value = 'Saved.'
+    rules.value = r.settings.lossRules.map((x) => ({ ...x }))
+    avoidWash.value = r.settings.avoidWashSales
+    confirmMsg.value = null
+    msg.value = confirmSell ? 'Saved. The rule is selling its trades now.' : 'Saved.'
   } catch (e) {
-    err.value = (e as Error).message
+    if ((e as { status?: number }).status === 409 && !confirmSell) confirmMsg.value = (e as Error).message
+    else err.value = (e as Error).message
+  } finally {
+    saving.value = false
   }
 }
 const phrase = ref('')
@@ -56,6 +102,79 @@ const lock = () => props.act('/live-lock', { unlock: false })
           <input v-model.number="buffer" type="number" min="0" max="2" step="0.05" />
           <span class="small muted">Room for the buy to fill in a fast market</span>
         </label>
+      </div>
+    </section>
+    <section class="card stack">
+      <h2>Spending caps, all bots</h2>
+      <p class="small muted">New money all bots together may put in over a calendar day, week (from Monday) or month, Eastern time. Money from a sale doesn’t refill it. Leave a box empty for no cap. Each bot can have its own caps on the Bots tab.</p>
+      <div class="fields">
+        <label v-for="c in caps" :key="c.key" class="field">
+          <span class="small"><strong>{{ c.label }}</strong></span>
+          <input v-model.number="limits[c.key]" type="number" min="0" step="100" placeholder="No cap" />
+        </label>
+      </div>
+      <label class="check">
+        <input v-model="avoidWash" type="checkbox" />
+        <span>
+          <strong class="small">Avoid wash sales</strong><br />
+          <span class="small muted">After an app trade closes at a loss, no bot buys that stock for 31 days, and other stocks take its place in daily, most-traded and shortlisted lists. Only this account’s app trades are seen: buys by hand or in another account (an IRA) still count for the IRS. Not tax advice.</span>
+        </span>
+      </label>
+    </section>
+    <section class="card stack">
+      <div class="head">
+        <h2>Loss rules</h2>
+        <button class="btn btn--sm" :disabled="rules.length >= MAX_RULES" @click="addRule">Add a rule</button>
+      </div>
+      <p class="small muted">Stop new trades for a bot, a stock or every bot once it has lost a set amount today, this week or this month. Trades it stops resume when the window ends.</p>
+      <p v-if="!rules.length" class="small">No loss rules yet. The daily loss stop above still applies to every bot.</p>
+      <div v-for="(r, i) in rules" :key="r.id" class="rule stack">
+        <div class="rule-top">
+          <label class="check small"><input v-model="r.on" type="checkbox" /> <strong>Rule {{ i + 1 }}</strong>{{ r.on ? '' : ' (off)' }}</label>
+          <button class="btn btn--sm" @click="rules.splice(i, 1)">Delete</button>
+        </div>
+        <div class="fields">
+          <label class="field">
+            <span class="small"><strong>Applies to</strong></span>
+            <select :value="r.scope" @change="setScope(r, ($event.target as HTMLSelectElement).value as LossRule['scope'])">
+              <option value="all">All bots</option>
+              <option value="bot">One bot</option>
+              <option value="symbol">One stock</option>
+            </select>
+          </label>
+          <label v-if="r.scope === 'bot'" class="field">
+            <span class="small"><strong>Bot</strong></span>
+            <select v-model="r.target">
+              <option v-for="b in BOT_LIST" :key="b.id" :value="b.id">{{ b.name }}</option>
+            </select>
+          </label>
+          <label v-if="r.scope === 'symbol'" class="field">
+            <span class="small"><strong>Stock</strong></span>
+            <input v-model="r.target" type="text" placeholder="AAPL" autocapitalize="characters" spellcheck="false" />
+          </label>
+          <label class="field">
+            <span class="small"><strong>Within</strong></span>
+            <select v-model="r.window">
+              <option value="day">Today</option>
+              <option value="week">This week</option>
+              <option value="month">This month</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="small"><strong>Lose at most $</strong></span>
+            <input v-model.number="r.maxLoss" type="number" min="1" step="10" />
+          </label>
+          <label class="field">
+            <span class="small"><strong>Count</strong></span>
+            <select v-model="r.count">
+              <option value="window">Only the loss inside the window</option>
+              <option value="whole">Whole trade</option>
+            </select>
+          </label>
+        </div>
+        <label class="check small"><input v-model="r.sell" type="checkbox" /> Also sell the trades it covers when reached</label>
+        <p v-if="r.sell" class="note note--warn small">The app will sell these trades at market without asking you, during market hours, at most once per {{ WINDOW_WORD[r.window] }}. Setting this is your standing instruction, like the 3:55 pm intraday exit.</p>
+        <p v-if="r.count === 'whole' && r.window === 'day'" class="small muted">A daily rule can then sell a swing trade at the start of a day for a loss made on earlier days.</p>
       </div>
     </section>
     <section class="card stack">
@@ -93,8 +212,15 @@ const lock = () => props.act('/live-lock', { unlock: false })
         </label>
       </div>
     </section>
+    <div v-if="confirmMsg" class="note note--warn stack" role="alert">
+      <p class="small">{{ confirmMsg }}</p>
+      <div class="bar">
+        <button class="btn btn--danger" :disabled="saving" @click="save(true)">Save and sell now</button>
+        <button class="btn" :disabled="saving" @click="confirmMsg = null">Cancel</button>
+      </div>
+    </div>
     <div class="bar">
-      <button class="btn btn--primary" @click="save">Save settings</button>
+      <button class="btn btn--primary" :disabled="saving" @click="save()">{{ saving ? 'Saving…' : 'Save settings' }}</button>
       <span v-if="msg" class="small" role="status">{{ msg }}</span>
       <span v-if="err" class="small loss" role="alert">{{ err }}</span>
     </div>
@@ -132,6 +258,30 @@ h2 {
   display: grid;
   gap: 4px;
   align-content: start;
+}
+.head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.check {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+}
+.check input {
+  margin-top: 3px;
+}
+.rule {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.rule-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
 }
 .bar {
   display: flex;

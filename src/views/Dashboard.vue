@@ -6,6 +6,8 @@ import { botColor, seriesFrom } from '../core/chart'
 import { RANGES, emptyPnl, type Range } from '../core/pnl'
 import { strategyById } from '../core/strategies'
 import BotCard from '../components/BotCard.vue'
+import CapBar from '../components/CapBar.vue'
+import { WINDOW_LABEL } from '../core/limits'
 import LineChart from '../components/LineChart.vue'
 
 const props = defineProps<{ act: (path: string, body?: unknown) => Promise<void>; busy: boolean }>()
@@ -101,8 +103,23 @@ const cards = computed(() =>
   botIds.value.map((id) => {
     const bs = s.value.settings.bots[id]
     const res = pnl.value.byBot[id]
-    return { id, name: bs?.name ?? res?.name ?? 'Deleted bot', on: bs ? bs.enabled : null, strategy: bs && strategyById(bs.strategy)?.name !== bs.name ? (strategyById(bs.strategy)?.name ?? '') : '', pnl: res ?? emptyPnl(), color: colorOf(id) }
+    return { id, name: bs?.name ?? res?.name ?? 'Deleted bot', on: bs ? bs.enabled : null, strategy: bs && strategyById(bs.strategy)?.name !== bs.name ? (strategyById(bs.strategy)?.name ?? '') : '', pnl: res ?? emptyPnl(), color: colorOf(id), caps: s.value.limits.bots[id] ?? [] }
   }),
+)
+/** Loss rules that are on, as bars: who, how much lost of the limit, and what's left out of the count. */
+const ruleBars = computed(() =>
+  s.value.limits.rules
+    .filter((v) => v.rule.on)
+    .map((v) => {
+      const r = v.rule
+      const who = r.scope === 'all' ? 'All bots' : r.scope === 'bot' ? (s.value.settings.bots[r.target]?.name ?? 'A deleted bot') : r.target
+      const notes = [
+        ...(v.leftOut ? [`${v.leftOut} trades left out`] : []),
+        ...(v.unpriced ? ['open trades not priced yet'] : []),
+        ...(v.sold ? ['its trades were sold'] : []),
+      ]
+      return { id: r.id, label: `${who}, loss`, used: Math.max(0, -v.loss), cap: r.maxLoss, period: WINDOW_LABEL[r.window], lifts: v.lifts, notes }
+    }),
 )
 const openCount = computed(() => s.value.ib.positions.filter((p) => p.shares !== 0).length)
 </script>
@@ -236,6 +253,11 @@ const openCount = computed(() => s.value.ib.positions.filter((p) => p.shares !==
         <dt>Daily loss stop</dt><dd>{{ usd(s.settings.limits.dailyLoss, 0) }}</dd>
       </dl>
       <div class="meter" :aria-label="`Used ${Math.round((exposure / s.settings.limits.maxTotal) * 100)}% of the total`"><span :style="{ width: `${Math.min(100, (exposure / s.settings.limits.maxTotal) * 100)}%` }" /></div>
+      <CapBar v-for="c in s.limits.all" :key="c.label" label="New money" :used="c.used" :cap="c.cap" :period="c.label" :lifts="c.lifts" />
+      <CapBar v-for="b in ruleBars" :key="b.id" :label="b.label" :used="b.used" :cap="b.cap" :period="b.period" :lifts="b.lifts" :notes="b.notes" />
+      <p v-if="s.settings.avoidWashSales" class="small muted">
+        Wash-sale blocks: {{ s.limits.wash.length ? s.limits.wash.map((w) => w.symbol).join(', ') : 'none' }}
+      </p>
     </div>
 
     <div class="card stack">

@@ -607,7 +607,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
       const id = `t-${src.id}-${b.n}`
       if (db.getGroup(id)) throw fail(409, 'That group already exists.')
       const top = { index: src.id as TopSpec['index'], n: b.n as TopSpec['n'] }
-      const g: Group = { id, name: `${b.n} most traded of ${src.name}`, kind: 'top', symbols: [], refreshedAt: null, note: 'Not built yet: it is built each weekday from 6:00 am ET, or press Refresh.', scan: null, top }
+      const g: Group = { id, name: `${b.n} most traded of ${src.name}`, kind: 'top', symbols: [], refreshedAt: null, note: 'Not built yet: it is built each weekday from 6:00 am ET, or press Rebuild now on the Groups tab.', scan: null, top }
       db.putGroup(g)
       return g
     }
@@ -661,8 +661,15 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     if (!g) throw fail(404, 'No such group')
     if (g.kind === 'index') await refreshIndexes()
     else if (g.kind === 'daily') await rebuildDaily()
-    else if (g.kind === 'top') await rebuildTop()
-    else throw fail(400, 'Your own groups change only when you edit them.')
+    else if (g.kind === 'top') {
+      // Hundreds of paced Yahoo reads take many minutes: answer now and build in the background.
+      if (!topBuilding) {
+        const members = (g.top && db.getGroup(g.top.index)?.symbols.length) || 0
+        const min = Math.max(1, Math.round((members * ((opts.pace ?? 1500) + 300)) / 60_000))
+        db.putGroup({ ...g, note: `Rebuilding now: reading ${members} stocks from Yahoo takes about ${min} minute${min === 1 ? '' : 's'}. Reload this tab to see it.` })
+        void rebuildTop().catch((e) => log('error', `Most-traded rebuild failed: ${(e as Error).message}`))
+      }
+    } else throw fail(400, 'Your own groups change only when you edit them.')
     return db.getGroup(id)
   }
 

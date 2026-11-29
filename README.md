@@ -53,7 +53,11 @@ them at a time. The site refuses requests that don't come from this PC (IIS rule
   trade closes. Trades and proposals keep the strategy they came from.
 - `src/core/groups.ts`: ticker groups (Groups tab). Each bot watches groups plus "Also watch" and minus "Never
   watch" symbols. Three kinds: your own lists, daily lists (today's movers from the TWS market scanner, rebuilt at
-  9:35 and 10:30 am ET, 5–50 rows each), and index lists (S&P 500 with its 11 sectors, S&P 400, S&P 600).
+  9:35 and 10:30 am ET, 5–50 rows each), index lists (S&P 500 with its 11 sectors, S&P 400, S&P 600), and
+  most-traded lists: the 25, 50 or 100 members of an S&P index with the most dollars traded on the last full day,
+  rebuilt from Yahoo daily bars each weekday from 6 am ET (retried every 15 minutes if it fails). Reading 500 stocks
+  at Yahoo's pace takes about 15 minutes, so Rebuild now runs in the background; if more than a fifth of the reads
+  fail, the group keeps its last list and says so.
   Settings → Scan limits caps the symbols scanned (100 intraday and 100 swing by default, at most 200): the
   intraday limit is shared by every intraday bot that's on, a daily list counts at its size, and Save is refused
   over it. Swing bots keep a morning shortlist that ranks the whole universe on Yahoo daily bars by how close each
@@ -62,7 +66,32 @@ them at a time. The site refuses requests that don't come from this PC (IIS rule
 - `server/indexes.ts`: downloads index members from Wikipedia, at most once a day and only when a list is over 30
   days old. A failed or short download keeps the previous list and says so.
 - `src/core/backtest.ts`: replays a bot on past bars (entry at the next bar's open, stop before target inside a bar,
-  slippage and IBKR fixed commissions). Backtest tab.
+  slippage and IBKR fixed commissions). Backtest tab: pick a period (intraday bots 5, 10, 30 or 60 days; swing bots
+  6 months, 1, 2 or 5 years). Up to 10 days of 5-minute bars and 2 years of daily bars come from what the scanner
+  reads (TWS, else Yahoo); longer periods read Yahoo (60 days of 5-minute bars at most, 5 years of daily bars). Bars
+  before the period warm up the averages; only trades entered in it count. When the source has less history than
+  asked, the result says "Asked 60 days, got 41". A summary table on top lists every bot run so far. The backtest
+  uses each bot's trailing stop and "Sell when the setup fails" settings, and the wash-sale wait when that's on.
+- Spending caps (`src/core/limits.ts`): Settings caps the new money all bots together put in per calendar day, week
+  (from Monday) and month, Eastern time; each bot (Bots tab → Limits) can add a budget (most it has in the market at
+  once, at cost), its own day, week and month caps, most open trades and most trades a day. Working entries count at
+  their limit price, filled ones at what they cost; a sale doesn't refill a cap. A proposal that would go over a money
+  cap is made smaller, or not made, and approval re-checks with the reason. The Dashboard shows a bar per cap.
+- Loss rules (Settings → Loss rules, up to 30, like CryptoTrade's): each covers all bots, one bot or one stock, over
+  today, this week or this month, with a most it may lose. Count "Only the loss inside the window" (default) counts
+  what trades gained or lost since the window started (a trade from before it is measured from the close before the
+  window, plus commissions in it); "Whole trade" counts each trade's whole P&L, so a daily rule can sell a swing trade
+  at the start of a day for a loss made on earlier days. A reached rule stops new trades it covers until the window
+  ends and cancels their unfilled entries. With "Also sell" ticked, it also sells the trades it covers at market,
+  without asking, during market hours, at most once per window: saving that rule is your standing instruction, and a
+  save that would sell at once asks you to confirm.
+- Avoid wash sales (Settings): after an app trade closes at a loss, no bot buys that stock for 31 days, and the next
+  stocks take its place in daily, most-traded and shortlisted lists. It sees only this account's app trades: buys by
+  hand or in another account (an IRA) still count for the IRS. Not tax advice.
+- Exits per bot (Bots tab → Limits): "Trailing stop" sends the protective stop as a TWS trailing stop that trails by
+  the trade's starting risk (entry minus stop). "Sell when the setup fails" (intraday bots) sells at market when a
+  5-minute bar closes against the setup after the entry: back inside the opening range (opening-range breakout),
+  back below VWAP (VWAP reclaim, momentum, gap and go), or below the slow average (intraday trend pullback).
 - `src/core/risk.ts`: position size and the hard limits, enforced on the server before every order: per position,
   total, risk per trade, daily loss, trades per day, proposal age (swing proposals expire at 3:58 pm ET) and
   price drift, one trade per symbol, the
@@ -89,4 +118,6 @@ them at a time. The site refuses requests that don't come from this PC (IIS rule
 - `data/microtrader.db`: settings, proposals, trades and their fills, P&L points, log (not in git). Before a database upgrade the old file is
   copied to `data/backup-<day>-v<version>.db`.
 
-Not investment advice. Backtests over a short, unusual stretch don't predict results.
+Not investment advice. Backtests over a short, unusual stretch don't predict results. Orders go out only when you
+approve a proposal, except the exits you set up in advance: stops and targets, the 3:55 pm intraday exit, swing exits,
+"Sell when the setup fails", and loss rules with "Also sell".

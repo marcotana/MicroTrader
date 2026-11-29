@@ -1,11 +1,14 @@
 <script setup lang="ts">
 // One bot's results on the Dashboard: total P&L, its trend over the week, and the facts behind it.
 import { computed } from 'vue'
-import { signed } from '../api'
+import { signed, type CapUse } from '../api'
 import type { BotPnl } from '../core/pnl'
+import CapBar from './CapBar.vue'
 import Sparkline from './Sparkline.vue'
 
-const props = defineProps<{ id: string; name: string; color: string; pnl: BotPnl; spark: number[]; on: boolean | null; strategy: string }>()
+const props = defineProps<{ id: string; name: string; color: string; pnl: BotPnl; spark: number[]; on: boolean | null; strategy: string; caps?: CapUse[] }>()
+/** The bot's caps, the reached ones first. */
+const capList = computed(() => [...(props.caps ?? [])].sort((a, b) => Number(b.used >= b.cap) - Number(a.used >= a.cap)))
 const sign = (v: number) => (v > 0 ? 'up' : v < 0 ? 'down' : '')
 const winRate = computed(() => (props.pnl.closed ? `${Math.round((props.pnl.wins / props.pnl.closed) * 100)}%` : '–'))
 const trades = computed(() => props.pnl.closed + props.pnl.openTrades)
@@ -38,6 +41,9 @@ const trend = computed(() => {
       <div><dt>Win rate</dt><dd>{{ winRate }}</dd></div>
       <div><dt>Trades</dt><dd>{{ trades }}<span v-if="pnl.openTrades" class="muted small"> ({{ pnl.openTrades }} open)</span></dd></div>
     </dl>
+    <div v-if="capList.length" class="caps">
+      <CapBar v-for="c in capList" :key="c.label" :used="c.used" :cap="c.cap" :period="c.label" :lifts="c.lifts" />
+    </div>
     <p v-if="pnl.unknown" class="note small">{{ pnl.unknown }} trade{{ pnl.unknown === 1 ? '' : 's' }} without complete fills {{ pnl.unknown === 1 ? "isn't" : "aren't" }} counted.</p>
   </article>
 </template>
@@ -47,6 +53,10 @@ const trend = computed(() => {
   display: grid;
   gap: 12px;
   align-content: start;
+}
+.caps {
+  display: grid;
+  gap: 8px;
 }
 .head {
   display: flex;

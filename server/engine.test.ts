@@ -883,6 +883,20 @@ describe('engine: most-traded groups', () => {
     expect(db.getGroup('t-sp600-25')).toMatchObject({ symbols: ['OLD'], note: 'Rebuild failed 2026-12-01: 3 of 3 stocks could not be read from Yahoo; showing the list from 2026-11-30' })
   })
 
+  it('Rebuild now answers at once with a note, and the build finishes in the background', async () => {
+    const db = openDb(':memory:')
+    let release = () => {}
+    const gate = new Promise<void>((r) => (release = r))
+    const e = createEngine(db, fakeIb(), { fetchBars: async () => (await gate, daily(10, 1e5)), pace: 0 })
+    db.putGroup({ ...db.getGroup('sp600')!, symbols: ['AAA', 'BBB'] })
+    e.createGroup({ kind: 'top', index: 'sp600', n: 25 })
+    const g = await e.refreshGroup('t-sp600-25')
+    expect(g?.note).toBe('Rebuilding now: reading 2 stocks from Yahoo takes about 1 minute. Reload this tab to see it.')
+    release()
+    await new Promise((r) => setTimeout(r, 20))
+    expect(db.getGroup('t-sp600-25')).toMatchObject({ symbols: ['AAA', 'BBB'], note: null })
+  })
+
   it('a most-traded group survives a reload from the database', () => {
     const db = openDb(':memory:')
     const e = createEngine(db, fakeIb())
