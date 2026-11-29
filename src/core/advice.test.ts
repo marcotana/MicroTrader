@@ -69,6 +69,33 @@ describe('loosens', () => {
     expect(c(sg({ kind: 'style', value: 'balanced' }))).toBe('Opening-range breakout would keep trading when the outlook is Cautious, instead of pausing.')
     expect(c(sg({ kind: 'botCap', key: 'budget', value: '500' }))).toBeNull()
   })
+  it('stocks let back in or added, more groups, and a protective exit turned off', () => {
+    const w = S()
+    w.bots.orb.groups = ['mine']
+    w.bots.orb.extra = ['AAPL']
+    w.bots.orb.exclude = ['TSLA', 'GME']
+    w.bots.orb.trailing = true
+    const c = (x: Suggestion) => loosens(w, ok(applySuggestion(w, x, GROUPS)), x)
+    expect(c(sg({ kind: 'groups', key: 'exclude', value: 'none' }))).toBe('This lets Opening-range breakout trade GME, TSLA again; you had excluded them. Excluded now: GME, TSLA.')
+    expect(c(sg({ kind: 'groups', key: 'exclude', value: 'TSLA, GME, AMC' }))).toBeNull()
+    expect(c(sg({ kind: 'groups', key: 'extra', value: 'AAPL, MSFT' }))).toBe('This adds MSFT to what Opening-range breakout watches. Also watched now: AAPL.')
+    expect(c(sg({ kind: 'groups', key: 'extra', value: 'none' }))).toBeNull()
+    expect(c(sg({ kind: 'groups', key: 'groups', value: 'mine, sp500' }))).toBe('This adds the group sp500 to what Opening-range breakout watches. Groups now: mine.')
+    expect(c(sg({ kind: 'exit', key: 'trailing', value: 'false' }))).toBe('This turns off Opening-range breakout’s trailing stop.')
+    expect(c(sg({ kind: 'exit', key: 'exitOnReversal', value: 'true' }))).toBeNull()
+  })
+})
+
+describe('model output with odd keys', () => {
+  it('a key that is only an inherited name is refused, not a crash', () => {
+    const s = S()
+    for (const key of ['constructor', 'toString', '__proto__', 'hasOwnProperty']) {
+      expect(applySuggestion(s, sg({ kind: 'limit', bot: '', key, value: 'none' }), GROUPS)).toBe(`"${key}" is not a limit the advisor may change.`)
+      expect(applySuggestion(s, sg({ kind: 'limit', bot: '', key, value: '5' }), GROUPS)).toBe(`"${key}" is not a limit the advisor may change.`)
+      expect(applySuggestion(s, sg({ kind: 'botCap', key, value: '5' }), GROUPS)).toBe(`"${key}" is not a bot cap.`)
+      expect(applySuggestion(s, sg({ kind: 'param', bot: key, key: 'x', value: '5' }), GROUPS)).toBe(`There is no bot "${key}".`)
+    }
+  })
 })
 
 describe('parseAdvice', () => {

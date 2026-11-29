@@ -93,6 +93,16 @@ describe('bad news', () => {
     expect([...m.keys()]).toEqual(['AAA'])
     expect(m.get('AAA')?.title).toBe('AAA files for bankruptcy')
   })
+  it('on a Monday the last day reaches back over the weekend to Friday', () => {
+    const MON = Date.UTC(2026, 10, 30, 14, 35) // Monday 9:35 am ET
+    const list = [
+      h({ symbol: 'FRI', score: -4, at: Date.UTC(2026, 10, 27, 22), link: 'f' }), // Friday 5 pm ET
+      h({ symbol: 'THU', score: -4, at: Date.UTC(2026, 10, 26, 13), link: 't' }), // Thursday 8 am ET
+      h({ symbol: null, score: -3, market: true, at: Date.UTC(2026, 10, 28, 16), link: 's' }), // Saturday
+    ]
+    expect([...badNews(list, DEFAULT_NEWS, MON).keys()]).toEqual(['FRI'])
+    expect(marketScore(list, { fng: null, btc24h: null, eth24h: null, trending: [] }, DEFAULT_NEWS, MON).news).toBe(-3)
+  })
 })
 
 describe('cleanNews', () => {

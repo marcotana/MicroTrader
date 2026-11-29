@@ -45,6 +45,8 @@ export interface AskRequest {
   key: string
   system: string
   prompt: string
+  /** Aborted when the run takes too long */
+  signal?: AbortSignal
 }
 export interface AskReply {
   /** The answer as JSON text */
@@ -92,6 +94,8 @@ export interface AdviceRecord {
 
 const DAY = 864e5
 const ASK_TIMEOUT_MS = 10 * 60_000
+/** The intraday tune stretch of adviceWindows, in days: the live results an intraday bot's advice may read. */
+const INTRADAY_DAYS = Math.round((Date.now() - adviceWindows('intraday', Date.now()).tune.from) / DAY)
 
 /** Asks Claude with the owner's key: structured output in the answer's schema, high effort. */
 export async function askClaude(r: AskRequest): Promise<AskReply> {
@@ -105,7 +109,7 @@ export async function askClaude(r: AskRequest): Promise<AskReply> {
       messages: [{ role: 'user', content: r.prompt }],
       output_config: { effort: 'high', format: { type: 'json_schema', schema: ADVICE_SCHEMA as unknown as Record<string, unknown> } },
       ...(fallback ? { betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' as const } : {}),
-    })
+    }, { signal: r.signal })
     if (msg.stop_reason === 'refusal') throw userError('The AI declined to answer this request.', 502)
     if (msg.stop_reason === 'max_tokens') throw userError('The answer was cut off at the length limit. Ask again.', 502)
     const text = msg.content.flatMap((b) => (b.type === 'text' ? [b.text] : [])).join('').trim()
@@ -122,7 +126,8 @@ export async function askClaude(r: AskRequest): Promise<AskReply> {
     if (e instanceof Anthropic.APIConnectionTimeoutError) throw userError('Anthropic took too long to answer. Try again.', 504)
     if (e instanceof Anthropic.APIConnectionError) throw userError("Couldn't reach Anthropic. Check the internet connection.", 502)
     if (e instanceof Anthropic.APIError) throw userError(`Anthropic answered with an error: ${e.message}`, 502)
-    throw e
+    // Anything else (a bad header, a library error) can quote the request, key included: name it only.
+    throw userError(`Couldn't ask Anthropic: an unexpected ${(e as Error)?.name ?? 'error'}. Check the key in Settings → AI advisor.`, 502)
   }
 }
 
@@ -134,7 +139,7 @@ export async function askGithub(r: AskRequest, f: typeof fetch = fetch): Promise
     f('https://models.github.ai/inference/chat/completions', {
       method: 'POST',
       headers: GH_HEADERS(r.key),
-      signal: AbortSignal.timeout(8 * 60_000),
+      signal: r.signal ? AbortSignal.any([r.signal, AbortSignal.timeout(8 * 60_000)]) : AbortSignal.timeout(8 * 60_000),
       body: JSON.stringify({
         model: r.model,
         messages: [
@@ -149,7 +154,8 @@ export async function askGithub(r: AskRequest, f: typeof fetch = fetch): Promise
     res = await post(true)
     if (res.status === 400 || res.status === 422) res = await post(false)
   } catch (e) {
-    throw userError(`Couldn't reach GitHub Models: ${(e as Error).name === 'TimeoutError' ? 'it took too long' : (e as Error).message}`, 502)
+    // Not the error's own message: it can quote the request headers, token included.
+    throw userError(`Couldn't reach GitHub Models: ${(e as Error).name === 'TimeoutError' ? 'it took too long' : `an unexpected ${(e as Error)?.name ?? 'error'}; check the connection and the token`}.`, 502)
   }
   if (res.status === 401 || res.status === 403) throw userError('GitHub refused the token. It needs the "Models" read permission; check it in Settings → AI advisor.')
   if (res.status === 404) throw userError(`GitHub Models doesn't know the model ${r.model}. Pick another in Settings.`)
@@ -204,7 +210,7 @@ export function createAdvisor(
   db: Db,
   engine: Engine,
   news: News,
-  opts: { ask?: (r: AskRequest) => Promise<AskReply>; models?: (p: Provider, key: string) => Promise<ModelOption[] | null> } = {},
+  opts: { ask?: (r: AskRequest) => Promise<AskReply>; models?: (p: Provider, key: string) => Promise<ModelOption[] | null>; timeoutMs?: number } = {},
 ) {
   const keys = (): Partial<Record<Provider, string>> => db.getSetting<Partial<Record<Provider, string>>>('advisorKeys') ?? {}
   const prefs = (): { provider: Provider; model: Record<Provider, string> } => {
@@ -237,7 +243,8 @@ export function createAdvisor(
     if (key == null || key === '') delete k[which]
     else {
       const v = String(key).trim()
-      if (v.length < 10 || v.length > 500 || /\s/.test(v)) throw userError('That does not look like a key.')
+      // Printable ASCII only: a control character would make the request fail with the key in the error.
+      if (!/^[!-~]{10,500}$/.test(v)) throw userError('That does not look like a key.')
       k[which] = v
     }
     db.putSetting('advisorKeys', k)
@@ -285,6 +292,9 @@ export function createAdvisor(
     return { trades: list.length, wins: list.filter((t) => t.pnl > 0).length, pnl: Math.round(list.reduce((a, t) => a + t.pnl, 0) * 100) / 100, reasons }
   }
 
+  /** Days of live results the model may see for a bot: intraday bots are tested on the stretch before their last 10 days. */
+  const shownDays = (s: Settings, id: string) => (strategyById(s.bots[id].strategy)?.style === 'swing' ? 90 : INTRADAY_DAYS)
+
   /** The saved backtests the model may see: from the recent stretch only (2 days' grace for runs from earlier). */
   function recentBacktests(s: Settings, now: number) {
     return db.listBacktests(300).filter((b) => {
@@ -298,13 +308,16 @@ export function createAdvisor(
     const results: AdviceContext['results'] = {}
     for (const id of Object.keys(s.bots)) {
       const mine = closed.filter((t) => t.bot === id)
-      results[id] = { d7: summarize(mine.filter((t) => t.at >= now - 7 * DAY)), d30: summarize(mine.filter((t) => t.at >= now - 30 * DAY)), d90: summarize(mine), open: open.filter((t) => t.bot === id).length }
+      const span = shownDays(s, id)
+      const periods = (span === INTRADAY_DAYS ? [7, INTRADAY_DAYS] : [7, 30, 90]).map((days) => ({ days, r: summarize(mine.filter((t) => t.at >= now - days * DAY)) }))
+      results[id] = { periods, open: open.filter((t) => t.bot === id).length }
     }
     const proposals: AdviceContext['proposals'] = {}
     for (const p of db.listProposals(2000)) {
-      if (p.createdAt < now - 90 * DAY) continue
-      const c = (proposals[p.bot] ??= {})
-      c[p.status] = (c[p.status] ?? 0) + 1
+      const days = Object.hasOwn(s.bots, p.bot) ? shownDays(s, p.bot) : INTRADAY_DAYS
+      if (p.createdAt < now - days * DAY) continue
+      const c = (proposals[p.bot] ??= { days, byStatus: {} })
+      c.byStatus[p.status] = (c.byStatus[p.status] ?? 0) + 1
     }
     const tests = recentBacktests(s, now)
     // The held-out stretch ends where the oldest backtest shown starts, so a test never reuses what the model saw.
@@ -314,7 +327,8 @@ export function createAdvisor(
       shownFrom[st.style] = Math.min(shownFrom[st.style], b.from)
     }
     const nv = news.view(now)
-    const earlier = db.listAdvice<AdviceRecord>(3).map((a) => ({
+    // Earlier answers read live results from their own day: only those inside the intraday tune stretch are shown.
+    const earlier = db.listAdvice<AdviceRecord>(3).filter((a) => a.at >= adviceWindows('intraday', now).tune.from).map((a) => ({
       at: a.at,
       summary: a.summary,
       suggestions: a.suggestions
@@ -342,7 +356,7 @@ export function createAdvisor(
 
   // ---- Testing suggestions on the held-out stretch
 
-  async function testAll(record: AdviceRecord, s: Settings, now: number, shownFrom: Record<'intraday' | 'swing', number>) {
+  async function testAll(record: AdviceRecord, s: Settings, now: number, shownFrom: Record<'intraday' | 'swing', number>, signal: AbortSignal) {
     const cache = new Map<string, Promise<BotData>>()
     const data = (key: string, load: () => Promise<BotData>) => {
       let p = cache.get(key)
@@ -351,6 +365,7 @@ export function createAdvisor(
     }
     const groups = new Set(engine.groupMap().keys())
     for (const sg of record.suggestions) {
+      signal.throwIfAborted()
       if (sg.status !== 'open') continue
       if (!testable(sg)) {
         sg.testNote = 'Not tested: this change does not alter how a bot trades on past prices.'
@@ -376,11 +391,12 @@ export function createAdvisor(
     }
   }
 
-  async function run(p: Provider, model: string, key: string) {
+  async function run(p: Provider, model: string, key: string, signal: AbortSignal) {
     const now = Date.now()
     const s = engine.getSettings()
     const { ctx, evidence, shownFrom } = context(s, now)
-    const reply = await (opts.ask ?? ((r: AskRequest) => (r.provider === 'claude' ? askClaude(r) : askGithub(r))))({ provider: p, model, key, system: INSTRUCTIONS, prompt: buildPrompt(ctx) })
+    const reply = await (opts.ask ?? ((r: AskRequest) => (r.provider === 'claude' ? askClaude(r) : askGithub(r))))({ provider: p, model, key, system: INSTRUCTIONS, prompt: buildPrompt(ctx), signal })
+    signal.throwIfAborted()
     const answer = parseAdvice(extractJson(reply.text))
     const groups = new Set(engine.groupMap().keys())
     const record: AdviceRecord = {
@@ -396,11 +412,17 @@ export function createAdvisor(
       inputTokens: reply.inputTokens,
       outputTokens: reply.outputTokens,
       suggestions: answer.suggestions.map((sg) => {
-        const next = applySuggestion(s, sg, groups)
+        let next: ReturnType<typeof applySuggestion>
+        try {
+          next = applySuggestion(s, sg, groups)
+        } catch {
+          next = 'This change could not be read.'
+        }
         return { ...sg, change: describeChange(s, sg), status: typeof next === 'string' ? 'invalid' : 'open', note: typeof next === 'string' ? next : null, test: null, testNote: null, decidedAt: null }
       }),
     }
-    await testAll(record, s, now, shownFrom)
+    await testAll(record, s, now, shownFrom, signal)
+    signal.throwIfAborted()
     db.putAdvice(record.id, record.at, record)
     db.log('info', `AI advisor answered (${record.model}): ${record.suggestions.filter((x) => x.status === 'open').length} suggestions`)
   }
@@ -414,13 +436,17 @@ export function createAdvisor(
     job.running = true
     job.error = null
     job.startedAt = Date.now()
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const timeout = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(userError('The advisor took too long. Try again.', 504)), ASK_TIMEOUT_MS)))
-    job.last = Promise.race([run(p.provider, p.model[p.provider], key), timeout])
-      .catch((e) => {
+    // Too long: the run is aborted, saves nothing, and the tab stays "working" until it has really stopped.
+    const ac = new AbortController()
+    const timer = setTimeout(() => ac.abort(), opts.timeoutMs ?? ASK_TIMEOUT_MS)
+    job.last = run(p.provider, p.model[p.provider], key, ac.signal)
+      .catch((err) => {
+        const e = ac.signal.aborted ? userError('The advisor took too long. Try again.', 504) : err
         const st = (e as { status?: number }).status
-        job.error = st ? (e as Error).message : `The advisor failed: ${(e as Error).message}`
-        // The message is ours or the provider's, never the key.
+        let msg = st ? String((e as Error)?.message) : `The advisor failed: ${String((e as Error)?.message)}`
+        // A last guard: whatever the error says, no saved key reaches the tab or the log.
+        for (const k of Object.values(keys())) if (k) msg = msg.split(k).join('[key]')
+        job.error = msg
         db.log(st ? 'warn' : 'error', `AI advisor: ${job.error}`)
       })
       .finally(() => {

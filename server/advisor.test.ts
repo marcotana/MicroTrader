@@ -5,7 +5,7 @@ import { openDb } from './db.ts'
 import { createEngine } from './engine.ts'
 import { createNews } from './news.ts'
 import type { Ib } from './ib.ts'
-import { createAdvisor, extractJson, type AdviceRecord, type AskReply, type AskRequest } from './advisor.ts'
+import { askClaude, askGithub, createAdvisor, extractJson, type AdviceRecord, type AskReply, type AskRequest } from './advisor.ts'
 
 const KEY = 'sk-ant-test-0123456789abcdef'
 const fakeIb = () => ({ state: { status: 'off', positions: [], orders: [], paper: true }, scan: async () => [], bars: async () => { throw new Error('no TWS') }, price: async () => null }) as unknown as Ib
@@ -47,6 +47,8 @@ describe('advisor: keys and models', () => {
     expect(db.listLog().map((l) => l.msg).join(' ')).not.toContain(KEY)
     expect(a.setKey('claude', '').keys.claude).toBe(false)
     expect(() => a.setKey('claude', 'short')).toThrow('That does not look like a key.')
+    expect(() => a.setKey('claude', 'sk-ant-SECRET\u0000xyz-0123456789')).toThrow('That does not look like a key.')
+    expect(() => a.setKey('claude', 'sk-ant-café-0123456789')).toThrow('That does not look like a key.')
     expect(() => a.setKey('openai', KEY)).toThrow('Unknown provider')
   })
 
@@ -103,6 +105,22 @@ describe('advisor: asking', () => {
     expect(asked[0].prompt).not.toContain('period 5y')
   })
 
+  it('shows intraday bots only the last 10 days of live results and advice, so their test stretch stays unseen', async () => {
+    const { a, db, asked } = setup()
+    const old = { id: 'old-advice', at: Date.now() - 20 * 864e5, provider: 'claude', model: 'm', summary: 'OLD-SUMMARY', enoughData: false, unknowns: '', dropped: 0, evidence: 0, inputTokens: 1, outputTokens: 1, suggestions: [] }
+    db.putAdvice(old.id, old.at, old)
+    db.putAdvice('new-advice', Date.now() - 3 * 864e5, { ...old, id: 'new-advice', at: Date.now() - 3 * 864e5, summary: 'NEW-SUMMARY' })
+    a.setKey('claude', KEY)
+    await ask(a)
+    const p = asked[0].prompt
+    const line = (id: string) => p.split(/\r?\n/).find((l) => l.startsWith(`- ${id}: `)) ?? ''
+    expect(line('orb')).toContain('Last 10 days')
+    expect(line('orb')).not.toMatch(/Last (30|90) days/)
+    expect(line('rsi2')).toContain('Last 90 days')
+    expect(p).toContain('NEW-SUMMARY')
+    expect(p).not.toContain('OLD-SUMMARY')
+  })
+
   it('a provider error shows on the tab and in the log without the key', async () => {
     const { a, db } = setup(() => {
       throw Object.assign(new Error('Anthropic refused the key. Check it in Settings → AI advisor.'), { status: 400 })
@@ -114,11 +132,74 @@ describe('advisor: asking', () => {
     expect(db.listLog().map((l) => l.msg).join(' ')).not.toContain(KEY)
   })
 
+  it('an unexpected error that quotes the key never shows it', async () => {
+    const { a, db } = setup(() => {
+      throw new TypeError(`Headers.append: "Bearer ${KEY}" is an invalid header value.`)
+    })
+    a.setKey('claude', KEY)
+    const st = await ask(a)
+    expect(st.error).toMatch(/^The advisor failed/)
+    expect(st.error).not.toContain(KEY)
+    expect(JSON.stringify(a.status())).not.toContain(KEY)
+    expect(db.listLog().map((l) => l.msg).join(' ')).not.toContain(KEY)
+  })
+
+  it('the providers never put the key in their messages', async () => {
+    const bad = 'sk-ant-SECRET\u0000xyz-0123456789'
+    const req: AskRequest = { provider: 'claude', key: bad, model: 'claude-opus-5-5', system: 's', prompt: 'p' }
+    const claude = await askClaude(req).catch((e: Error) => e)
+    expect(claude).toBeInstanceOf(Error)
+    expect((claude as Error).message).not.toContain('SECRET')
+    const leaky = (async (_u: unknown, init?: RequestInit) => {
+      throw new TypeError(`Headers.append: "${(init?.headers as Record<string, string>).Authorization}" is an invalid header value.`)
+    }) as unknown as typeof fetch
+    const gh = await askGithub({ ...req, provider: 'github', key: bad, model: 'openai/gpt-4.1' }, leaky).catch((e: Error) => e)
+    expect((gh as Error).message).toMatch(/^Couldn't reach GitHub Models/)
+    expect((gh as Error).message).not.toContain('SECRET')
+  })
+
+  it('a suggestion with an odd key is set aside, the answer is kept', async () => {
+    const { a } = setup(() => ({ text: answer([sg({ kind: 'limit', bot: '', key: 'constructor', value: 'none' })]), model: 'm', inputTokens: 1, outputTokens: 1 }))
+    a.setKey('claude', KEY)
+    const st = await ask(a)
+    expect(st.error).toBeNull()
+    expect((st.history as AdviceRecord[])[0].suggestions[0]).toMatchObject({
+      status: 'invalid',
+      note: '"constructor" is not a limit the advisor may change.',
+      change: { who: 'All bots', what: 'constructor', from: 'no cap', to: 'no cap' },
+    })
+  })
+
   it('an answer that is not JSON is an error, not advice', async () => {
     const { a } = setup(() => ({ text: 'I think you should buy more.', model: 'm', inputTokens: 1, outputTokens: 1 }))
     a.setKey('claude', KEY)
     const st = await ask(a)
     expect(st.error).toBe('The AI did not answer in the expected format. Ask again.')
+    expect(st.history).toEqual([])
+  })
+
+  it('a run that takes too long is stopped: no answer is saved later, and no second run starts meanwhile', async () => {
+    const db = openDb(':memory:')
+    const e = createEngine(db, fakeIb(), { fetchBars: async () => daily(1900) })
+    const news = createNews(db, { settings: e.getSettings, watched: () => ({ held: [], scanned: [] }) }, { fetch: (async () => new Response('')) as unknown as typeof fetch, pace: 0 })
+    let signal: AbortSignal | undefined
+    // A provider that ignores the abort and answers late anyway.
+    const slow = async (r: AskRequest): Promise<AskReply> => {
+      signal = r.signal
+      await new Promise((res) => setTimeout(res, 60))
+      return { text: answer([]), model: 'm', inputTokens: 1, outputTokens: 1 }
+    }
+    const a = createAdvisor(db, e, news, { ask: slow, models: async () => null, timeoutMs: 10 })
+    a.setKey('claude', KEY)
+    a.start()
+    await new Promise((res) => setTimeout(res, 30))
+    expect(signal?.aborted).toBe(true)
+    expect(() => a.start()).toThrow('The advisor is already working on an answer.')
+    await a.job.last
+    await new Promise((res) => setTimeout(res, 80))
+    const st = a.status()
+    expect(st.running).toBe(false)
+    expect(st.error).toBe('The advisor took too long. Try again.')
     expect(st.history).toEqual([])
   })
 

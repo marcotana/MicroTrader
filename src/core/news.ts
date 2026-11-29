@@ -198,13 +198,24 @@ export function cryptoScore(m: CryptoMood, weight: number): number {
 }
 
 const DAY = 864e5
+const ET_WEEKDAY = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', weekday: 'short' })
+/**
+ * Where "the last day" of news starts: 24 hours back, moved further back past a weekend so Friday's news still counts
+ * at Monday's open. Holidays are not skipped.
+ */
+export function newsDayStart(now: number): number {
+  let t = now - DAY
+  for (let i = 0; i < 3 && /^(Sat|Sun)/.test(ET_WEEKDAY.format(t)); i++) t -= DAY
+  return t
+}
 
 /** The last day's market-wide headline scores plus the crypto part. A story in several feeds counts once. */
 export function marketScore(headlines: Headline[], crypto: CryptoMood, s: NewsSettings, now: number): { score: number; news: number; crypto: number } {
   const seen = new Set<string>()
+  const since = newsDayStart(now)
   let news = 0
   for (const x of headlines) {
-    if (!x.market || x.at < now - DAY || x.at > now + 60e3 || seen.has(x.link)) continue
+    if (!x.market || x.at < since || x.at > now + 60e3 || seen.has(x.link)) continue
     seen.add(x.link)
     news += x.score
   }
@@ -225,8 +236,9 @@ export const moreCareful = (a: Outlook, b: Outlook) => OUTLOOKS.indexOf(a) > OUT
 /** Stocks with a headline at or under the bad score in the last day, each with its worst headline. */
 export function badNews(headlines: Headline[], s: NewsSettings, now: number): Map<string, Headline> {
   const out = new Map<string, Headline>()
+  const since = newsDayStart(now)
   for (const x of headlines) {
-    if (!x.symbol || x.score > s.badScore || x.at < now - DAY) continue
+    if (!x.symbol || x.score > s.badScore || x.at < since) continue
     const was = out.get(x.symbol)
     if (!was || x.score < was.score) out.set(x.symbol, x)
   }

@@ -98,7 +98,7 @@ export function applySuggestion(s: Settings, sg: Suggestion, knownGroups: Readon
   const v = sg.value.trim()
   if (sg.kind === 'limit') {
     const key = sg.key as keyof Limits
-    if (!(key in LIMIT_LABEL)) return `"${sg.key}" is not a limit the advisor may change.`
+    if (!Object.hasOwn(LIMIT_LABEL, key)) return `"${sg.key}" is not a limit the advisor may change.`
     if (v.toLowerCase() === 'none') {
       if (!NULLABLE_LIMITS.includes(key)) return `The ${LIMIT_LABEL[key].toLowerCase()} can’t be removed.`
       ;(next.limits as unknown as Record<string, number | null>)[key] = null
@@ -111,7 +111,7 @@ export function applySuggestion(s: Settings, sg: Suggestion, knownGroups: Readon
     if (!near(clean.limits[key], next.limits[key])) return `That is outside the allowed range for ${LIMIT_LABEL[key].toLowerCase()}.`
     return clean
   }
-  const bs = next.bots[sg.bot]
+  const bs = Object.hasOwn(next.bots, sg.bot) ? next.bots[sg.bot] : undefined
   if (!bs) return `There is no bot "${sg.bot}".`
   const strat = strategyById(bs.strategy)
   if (!strat) return `There is no bot "${sg.bot}".`
@@ -169,7 +169,7 @@ export function applySuggestion(s: Settings, sg: Suggestion, knownGroups: Readon
     }
     case 'botCap': {
       const key = sg.key as keyof BotCaps
-      if (!(key in NO_CAPS)) return `"${sg.key}" is not a bot cap.`
+      if (!Object.hasOwn(NO_CAPS, key)) return `"${sg.key}" is not a bot cap.`
       const n = v.toLowerCase() === 'none' ? null : num(v)
       if (n == null && v.toLowerCase() !== 'none') return `"${v}" is not a number.`
       bs.caps = { ...bs.caps, [key]: n }
@@ -212,15 +212,34 @@ export function loosens(before: Settings, after: Settings, sg: Suggestion): stri
     }
     return null
   }
+  if (!Object.hasOwn(before.bots, sg.bot) || !Object.hasOwn(after.bots, sg.bot)) return null
   const was = before.bots[sg.bot]
   const now = after.bots[sg.bot]
-  if (!was || !now) return null
   if (sg.kind === 'risk' && now.riskMult > was.riskMult) {
     const r = before.limits.riskPerTrade
     return `This raises ${was.name}’s share of the per-trade risk from ${pct(was.riskMult)} to ${pct(now.riskMult)}: one trade could lose up to ${usd(r * now.riskMult)} instead of ${usd(r * was.riskMult)}.`
   }
   if (sg.kind === 'enabled' && now.enabled && !was.enabled) return `This turns ${was.name} on: it will start making proposals (each still needs your approval).`
   if (sg.kind === 'style' && was.profile === 'aggressive' && now.profile !== 'aggressive') return `${was.name} would keep trading when the outlook is Cautious, instead of pausing.`
+  if (sg.kind === 'groups') {
+    // Each list is replaced whole, so the message names what the bot has now: a stale answer can't hide a change.
+    const list = (x: string[]) => (x.length ? [...x].sort().join(', ') : 'none')
+    if (sg.key === 'exclude') {
+      const back = was.exclude.filter((x) => !now.exclude.includes(x))
+      if (back.length) return `This lets ${was.name} trade ${list(back)} again; you had excluded them. Excluded now: ${list(was.exclude)}.`
+    }
+    if (sg.key === 'extra') {
+      const added = now.extra.filter((x) => !was.extra.includes(x))
+      if (added.length) return `This adds ${list(added)} to what ${was.name} watches. Also watched now: ${list(was.extra)}.`
+    }
+    if (sg.key === 'groups') {
+      const added = now.groups.filter((x) => !was.groups.includes(x))
+      if (added.length) return `This adds the group${added.length === 1 ? '' : 's'} ${list(added)} to what ${was.name} watches. Groups now: ${list(was.groups)}.`
+    }
+    return null
+  }
+  if (sg.kind === 'exit' && (sg.key === 'trailing' || sg.key === 'exitOnReversal') && was[sg.key] && !now[sg.key])
+    return `This turns off ${was.name}’s ${sg.key === 'trailing' ? 'trailing stop' : '“sell when the setup fails” exit'}.`
   if (sg.kind === 'botCap') {
     const key = sg.key as keyof BotCaps
     const a = was.caps[key]
@@ -240,11 +259,12 @@ export function describeChange(s: Settings, sg: Suggestion): { who: string; what
   const v = sg.value.trim()
   if (sg.kind === 'limit') {
     const key = sg.key as keyof Limits
-    const cur = s.limits[key]
+    const known = Object.hasOwn(LIMIT_LABEL, key)
+    const cur = known ? s.limits[key] : null
     const f = (x: number | null | string) => (x == null || x === 'none' ? 'no cap' : MONEY_LIMITS.has(key) ? usd(Number(x)) : String(x))
-    return { who: 'All bots', what: LIMIT_LABEL[key] ?? sg.key, from: f(cur ?? null), to: f(v.toLowerCase() === 'none' ? null : v) }
+    return { who: 'All bots', what: known ? LIMIT_LABEL[key] : sg.key, from: f(cur ?? null), to: f(v.toLowerCase() === 'none' ? null : v) }
   }
-  const bs = s.bots[sg.bot]
+  const bs = Object.hasOwn(s.bots, sg.bot) ? s.bots[sg.bot] : undefined
   const who = bs?.name ?? sg.bot
   const strat = bs ? strategyById(bs.strategy) : undefined
   const tf = (x: boolean) => (x ? 'on' : 'off')
@@ -313,10 +333,10 @@ export interface AdviceContext {
   paper: boolean | null
   settings: Settings
   groups: { id: string; name: string; kind: string; size: number }[]
-  /** Closed trades by bot over the last 7, 30 and 90 days, and how many are open */
-  results: Record<string, { d7: LiveResult; d30: LiveResult; d90: LiveResult; open: number }>
-  /** Proposals of the last 90 days by bot and status */
-  proposals: Record<string, Record<string, number>>
+  /** Closed trades by bot over the stretches it may see (intraday bots: 7 and 10 days; swing: 7, 30, 90), and how many are open */
+  results: Record<string, { periods: { days: number; r: LiveResult }[]; open: number }>
+  /** Proposals by bot and status, over the same longest stretch */
+  proposals: Record<string, { days: number; byStatus: Record<string, number> }>
   /** Backtests from the recent stretch only */
   backtests: { at: number; bot: string; period: string; params: Record<string, number>; overall: BtStats; symbols: number }[]
   outlook: { level: Outlook; score: number; history: { at: number; level: Outlook; by: string }[] }
@@ -345,7 +365,8 @@ How the app trades:
 - Backtests replay a bot over past bars with slippage and commissions; they are an approximation.
 
 How to judge the evidence:
-- You are shown only the newest stretch of history (the last 10 days for intraday bots, the last 2 years for swing
+- You are shown only the newest stretch of history (the last 10 days for intraday bots, live results and earlier advice
+  included; the last 2 years for swing
   bots). The app will test each of your suggestions on the stretch before that, which you have not seen, and show the
   owner the result next to the bot as it is. Do not tune numbers to the exact results you see: suggest changes you
   expect to hold up on other data.
@@ -420,9 +441,10 @@ export function buildPrompt(c: AdviceContext): string {
   add('LIVE RESULTS (closed app trades in this account)')
   for (const id of Object.keys(s.bots)) {
     const r = c.results[id]
-    add(`- ${id}: last 7 days ${res(r?.d7)}. Last 30 days ${res(r?.d30)}. Last 90 days ${res(r?.d90)}. Open now: ${r?.open ?? 0}.`)
+    const parts = (r?.periods ?? []).map((x, i) => `${i ? 'Last' : 'last'} ${x.days} days ${res(x.r)}`)
+    add(`- ${id}: ${parts.length ? parts.join('. ') : 'no results'}. Open now: ${r?.open ?? 0}.`)
     const p = c.proposals[id]
-    if (p) add(`    proposals in 90 days: ${Object.entries(p).map(([k, n]) => `${k} ${n}`).join(', ')}`)
+    if (p) add(`    proposals in ${p.days} days: ${Object.entries(p.byStatus).map(([k, n]) => `${k} ${n}`).join(', ')}`)
   }
   add('')
 

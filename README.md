@@ -119,7 +119,7 @@ them at a time. The site refuses requests that don't come from this PC (IIS rule
   every held stock and the stocks the bots watch (40 a round, in turn), plus the crypto mood (alternative.me Fear &
   Greed, CoinGecko prices). Headlines are kept 14 days. Each headline scores the sum of the news rules it matches
   (Settings → News rules: words or phrases with a weight from −5 to +5, whole words, any case). A stock with a
-  headline at or below the bad-news score (−3 to start) in the last day is skipped by every bot, and approving one
+  headline at or below the bad-news score (−3 to start) in the last day (on Mondays, since Friday) is skipped by every bot, and approving one
   of its proposals is blocked, naming the headline.
 - The outlook dial (News tab, Dashboard tile): Bullish, Neutral, Cautious or Risk-off. Bullish and Neutral trade as
   usual. Cautious scales risk per trade and the largest position (50% to start) and pauses bots styled Aggressive.
@@ -129,11 +129,12 @@ them at a time. The site refuses requests that don't come from this PC (IIS rule
   never raises the dial by itself. Backtests ignore news.
 - AI advisor (`src/core/advice.ts`, `server/advisor.ts`, Advisor tab): with your own Anthropic API key or GitHub
   token (Settings → AI advisor; kept in the database on this PC, never sent back to the page or logged), it reads
-  each bot's settings, its last 90 days of trades and proposals as totals, your recent backtests, the limits, the
+  each bot's settings, its trades and proposals as totals (swing bots: the last 90 days; intraday bots: the last 10, so the stretch they are tested on stays unseen), your recent backtests, the limits, the
   outlook and headlines, and its own earlier advice, then suggests changes: a bot's numbers, risk share, style,
   groups, exits, budget or on/off, or a limit. Each change to how a bot trades is backtested next to the bot as it is
   on an older stretch the AI wasn't shown (intraday: 60 to 10 days ago; swing: 5 to 2 years ago). Nothing changes
-  until you press Apply; a change that loosens risk asks once more and says by how much.
+  until you press Apply; a change that loosens risk (a bigger limit or cap, a larger risk share, a bot turned on,
+  stocks let back in or added, a protective exit turned off) asks once more and says by how much.
 - `server/ib.ts`: TWS socket API via `@stoqey/ib`. `server/yahoo.ts`: Yahoo Finance bars (unofficial) for backtests
   and as the fallback when TWS isn't connected, and dividends: income bots read each symbol's last two years of
   dividends from Yahoo once a day, and skip a symbol whose dividends can't be read.
