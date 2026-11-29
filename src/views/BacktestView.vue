@@ -58,6 +58,7 @@ const days = (from: number | null, to: number | null) => (from && to ? `${new Da
       Signals at a bar’s close, entry at the next bar’s open, the stop checked before the target inside a bar, and costs on
       both sides (0.05% slippage, IBKR fixed commission $0.005 a share, $1 minimum). Sized by your limits:
       {{ usd(s.settings.limits.riskPerTrade, 0) }} risk and {{ usd(s.settings.limits.maxPosition, 0) }} at most per trade.
+      Backtests ignore news and the outlook dial, because there are no past headlines to replay. Each run is saved for the AI advisor to read.
       Past results don’t promise future ones; a longer period gives a fairer sample.
     </p>
     <div class="periods">

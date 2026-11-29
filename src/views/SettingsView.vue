@@ -2,6 +2,8 @@
 import { computed, ref } from 'vue'
 import { app, call, type AppState } from '../api'
 import { MAX_RULES, type LossRule } from '../core/settings'
+import { MAX_NEWS_RULES, type NewsSettings } from '../core/news'
+import AdvisorSettings from '../components/AdvisorSettings.vue'
 import type { Limits } from '../core/types'
 
 const props = defineProps<{ act: (path: string, body?: unknown) => Promise<void> }>()
@@ -13,6 +15,14 @@ const buffer = ref(s.value.settings.entryBufferPct)
 const scanLimits = ref({ ...s.value.settings.scanLimits })
 const rules = ref<LossRule[]>(s.value.settings.lossRules.map((r) => ({ ...r })))
 const avoidWash = ref(s.value.settings.avoidWashSales)
+// A plain copy: structuredClone can't copy the reactive state
+const copyNews = (n: NewsSettings): NewsSettings => JSON.parse(JSON.stringify(n))
+const news = ref<NewsSettings>(copyNews(s.value.settings.news))
+const movers = ref(s.value.settings.news.movers.join(', '))
+const cautiousPct = ref(Math.round(s.value.settings.news.cautiousScale * 100))
+function addNewsRule() {
+  news.value.rules.push({ id: `r-${crypto.randomUUID().slice(0, 8)}`, words: '', weight: -1, market: false })
+}
 const msg = ref<string | null>(null)
 const err = ref<string | null>(null)
 /** Set when the server says a rule is already reached and would sell now: its message, until confirmed or cancelled. */
@@ -36,6 +46,8 @@ function setScope(r: LossRule, scope: LossRule['scope']) {
 /** A rule the server would drop (no stock, no bot) is refused here, so nothing disappears on save. */
 function ruleProblem(): string | null {
   const i = rules.value.findIndex((r) => (r.scope === 'symbol' && !/^[A-Za-z][A-Za-z0-9.]{0,9}$/.test(r.target.trim())) || (r.scope === 'bot' && !r.target))
+  const n = news.value.rules.findIndex((r) => !r.words.replace(/\|/g, '').trim())
+  if (n >= 0) return `News rule ${n + 1}: enter a word or phrase, or delete the rule.`
   if (i < 0) return null
   return rules.value[i].scope === 'symbol' ? `Loss rule ${i + 1}: enter the stock's symbol.` : `Loss rule ${i + 1}: pick a bot.`
 }
@@ -64,7 +76,10 @@ async function save(confirmSell = false) {
     const l = { ...limits.value, newPerDay: orNull(limits.value.newPerDay), newPerWeek: orNull(limits.value.newPerWeek), newPerMonth: orNull(limits.value.newPerMonth) }
     const lossRules = rules.value.map((r) => ({ ...r, target: r.scope === 'symbol' ? r.target.trim().toUpperCase() : r.target }))
     const r = await call<Pick<AppState, 'settings'>>('PUT', '/settings', {
-      settings: { ...s.value.settings, limits: l, port: port.value, clientId: clientId.value, entryBufferPct: buffer.value, scanLimits: scanLimits.value, lossRules, avoidWashSales: avoidWash.value },
+      settings: { ...s.value.settings, limits: l, port: port.value, clientId: clientId.value, entryBufferPct: buffer.value, scanLimits: scanLimits.value, lossRules,
+        avoidWashSales: avoidWash.value,
+        news: { ...news.value, cautiousScale: cautiousPct.value / 100, movers: movers.value.split(/[\s,]+/).filter(Boolean) },
+      },
       confirmSell,
     })
     app.state = { ...s.value, ...r }
@@ -72,6 +87,9 @@ async function save(confirmSell = false) {
     scanLimits.value = { ...r.settings.scanLimits }
     rules.value = r.settings.lossRules.map((x) => ({ ...x }))
     avoidWash.value = r.settings.avoidWashSales
+    news.value = copyNews(r.settings.news)
+    movers.value = r.settings.news.movers.join(', ')
+    cautiousPct.value = Math.round(r.settings.news.cautiousScale * 100)
     confirmMsg.value = null
     msg.value = confirmSell ? 'Saved. The rule is selling its trades now.' : 'Saved.'
   } catch (e) {
@@ -178,6 +196,66 @@ const lock = () => props.act('/live-lock', { unlock: false })
       </div>
     </section>
     <section class="card stack">
+      <div class="head">
+        <h2>News rules and the outlook</h2>
+        <button class="btn btn--sm" :disabled="news.rules.length >= MAX_NEWS_RULES" @click="addNewsRule">Add a rule</button>
+      </div>
+      <p class="small muted">
+        Each headline scores the sum of the rules it matches (whole words, any case; split alternatives with “|”). A rule marked market-wide makes a headline count toward the market score, as do headlines from the market feed and the market movers.
+        The market score of the last day, plus the crypto mood, suggests the outlook on the News tab.
+      </p>
+      <div class="news-rules">
+        <div class="nr nr--head small muted"><span>Words or phrases</span><span>Weight</span><span>Market-wide</span><span /></div>
+        <div v-for="(r, i) in news.rules" :key="r.id" class="nr">
+          <input v-model="r.words" type="text" :aria-label="`News rule ${i + 1}, words`" spellcheck="false" />
+          <input v-model.number="r.weight" type="number" min="-5" max="5" step="1" :aria-label="`News rule ${i + 1}, weight`" />
+          <label class="check small"><input v-model="r.market" type="checkbox" :aria-label="`News rule ${i + 1}, market-wide`" /></label>
+          <button class="btn btn--sm" @click="news.rules.splice(i, 1)">Delete</button>
+        </div>
+      </div>
+      <div class="fields">
+        <label class="field">
+          <span class="small"><strong>Market movers</strong></span>
+          <input v-model="movers" type="text" spellcheck="false" />
+          <span class="small muted">Their headlines count as market-wide</span>
+        </label>
+        <label class="field">
+          <span class="small"><strong>Bad news at a score of</strong></span>
+          <input v-model.number="news.badScore" type="number" min="-20" max="-1" step="1" />
+          <span class="small muted">A stock with a headline this low in the last day is skipped</span>
+        </label>
+        <label class="field">
+          <span class="small"><strong>Cautious: sizes at, %</strong></span>
+          <input v-model.number="cautiousPct" type="number" min="10" max="90" step="5" />
+          <span class="small muted">Per-trade risk and the largest position</span>
+        </label>
+        <label class="field">
+          <span class="small"><strong>Crypto mood weight</strong></span>
+          <input v-model.number="news.cryptoWeight" type="number" min="0" max="3" step="0.5" />
+          <span class="small muted">0 leaves crypto out of the market score</span>
+        </label>
+        <label class="field">
+          <span class="small"><strong>Bullish at a score of</strong></span>
+          <input v-model.number="news.thresholds.bullish" type="number" min="1" max="50" step="1" />
+        </label>
+        <label class="field">
+          <span class="small"><strong>Cautious at</strong></span>
+          <input v-model.number="news.thresholds.cautious" type="number" min="-50" max="-1" step="1" />
+        </label>
+        <label class="field">
+          <span class="small"><strong>Risk-off at</strong></span>
+          <input v-model.number="news.thresholds.riskoff" type="number" min="-100" max="-2" step="1" />
+        </label>
+      </div>
+      <label class="check">
+        <input v-model="news.autoCaution" type="checkbox" />
+        <span>
+          <strong class="small">Move toward caution on its own</strong><br />
+          <span class="small muted">When the news suggests a more careful level than the dial, the app sets it and logs why. It never moves the dial toward risk by itself.</span>
+        </span>
+      </label>
+    </section>
+    <section class="card stack">
       <h2>Scan limits</h2>
       <p class="small muted">How many symbols the bots read from TWS. Bots pick their groups on the Bots tab; your old watchlist is the "My watchlist" group on the Groups tab.</p>
       <div class="fields">
@@ -242,6 +320,7 @@ const lock = () => props.act('/live-lock', { unlock: false })
         <div><button class="btn" @click="lock">Lock again</button></div>
       </template>
     </section>
+    <AdvisorSettings />
   </div>
 </template>
 
@@ -282,6 +361,31 @@ h2 {
   justify-content: space-between;
   align-items: center;
   gap: 8px;
+}
+.news-rules {
+  display: grid;
+  gap: 6px;
+}
+.nr {
+  display: grid;
+  grid-template-columns: minmax(160px, 1fr) 80px 90px auto;
+  gap: 8px;
+  align-items: center;
+}
+.nr--head {
+  font-weight: 600;
+}
+@media (max-width: 640px) {
+  .nr {
+    grid-template-columns: 1fr 70px 50px;
+  }
+  .nr .btn {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
+  .nr--head span:last-child {
+    display: none;
+  }
 }
 .bar {
   display: flex;

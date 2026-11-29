@@ -8,6 +8,7 @@ import { strategyById } from '../core/strategies'
 import BotCard from '../components/BotCard.vue'
 import CapBar from '../components/CapBar.vue'
 import { WINDOW_LABEL } from '../core/limits'
+import { OUTLOOK_LABEL } from '../core/news'
 import LineChart from '../components/LineChart.vue'
 
 const props = defineProps<{ act: (path: string, body?: unknown) => Promise<void>; busy: boolean }>()
@@ -148,6 +149,13 @@ const openCount = computed(() => s.value.ib.positions.filter((p) => p.shares !==
         <template v-if="s.ib.status === 'connected'">{{ s.ib.paper ? 'Paper account' : 'Live account' }}</template>
         <template v-else-if="pnl.account">History of {{ pnl.account }}; TWS is off</template>
         <template v-else>Connect to TWS to start recording results</template>
+      </div>
+    </div>
+    <div class="tile">
+      <div class="label">Outlook</div>
+      <div class="value acct" :class="{ down: s.news.outlook.level === 'riskoff' || s.news.outlook.level === 'cautious' }">{{ OUTLOOK_LABEL[s.news.outlook.level] }}</div>
+      <div class="sub num">
+        Market score {{ s.news.score > 0 ? `+${s.news.score}` : s.news.score < 0 ? `−${-s.news.score}` : '0' }}<template v-if="s.news.suggested !== s.news.outlook.level"> · news suggests {{ OUTLOOK_LABEL[s.news.suggested] }}</template>
       </div>
     </div>
   </section>
