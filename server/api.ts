@@ -1,14 +1,14 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
-import { BACKTEST_DEFAULTS, INTRADAY_PERIODS, PERIOD_DAYS, SWING_PERIODS, backtest, periodStart, stats, type BtPeriod, type BtTrade } from '../src/core/backtest.ts'
-import { STRATEGIES, strategyById, strategyParams } from '../src/core/strategies.ts'
-import { sessionVwap } from '../src/core/indicators.ts'
+import { randomUUID } from 'node:crypto'
+import { BACKTEST_DEFAULTS, INTRADAY_PERIODS, PERIOD_DAYS, SWING_PERIODS, periodStart, type BtPeriod } from '../src/core/backtest.ts'
+import { STRATEGIES, strategyById } from '../src/core/strategies.ts'
 import { RANGES, rangeStart, type Range } from '../src/core/pnl.ts'
-import { MARKET_SYMBOL, cleanSymbols, resolveUniverse } from '../src/core/groups.ts'
 import { openDb } from './db.ts'
 import { createEngine, marketClock } from './engine.ts'
 import { createIb } from './ib.ts'
 import { createNews, type News } from './news.ts'
+import { loadBotData, runOn } from './backtests.ts'
 
 /**
  * The local API, mounted at /api by Vite. It only answers this PC: the server listens on 127.0.0.1 and every request
@@ -99,49 +99,18 @@ export function createApi(root: string) {
     const bs = s.bots[id]
     const bot = bs && strategyById(bs.strategy)
     if (!bs || !bot) throw Object.assign(new Error('Unknown bot'), { status: 400 })
-    const p = strategyParams(bot, (b.params as Record<string, number>) ?? bs.params)
-    const limits = { ...s.limits, riskPerTrade: s.limits.riskPerTrade * bs.riskMult }
-    // Each symbol is one read, so a big group is cut to the first swing-limit symbols by name.
-    const cap = s.scanLimits.swing
-    const universe = resolveUniverse(bs, engine.groupMap())
-    const symbols = Array.isArray(b.symbols) ? cleanSymbols(b.symbols, cap) : universe.slice(0, cap)
-    const note = !Array.isArray(b.symbols) && universe.length > cap ? `Tested the first ${cap} of ${universe.length} symbols this bot watches.` : null
     const periods = bot.style === 'intraday' ? INTRADAY_PERIODS : SWING_PERIODS
     const period: BtPeriod = periods.includes(b.period as BtPeriod) ? (b.period as BtPeriod) : bot.style === 'intraday' ? '10d' : '2y'
     const now = Date.now()
     const from = periodStart(period, now)
     const days = PERIOD_DAYS[period]
-    let marketOk: ((t: number) => boolean | undefined) | undefined
-    if (bot.style === 'intraday') {
-      try {
-        const { bars: q } = await engine.historyBars(MARKET_SYMBOL, '5m', days)
-        const vw = sessionVwap(q)
-        const m = new Map(q.map((x, i) => [x.t, x.c > vw[i]]))
-        marketOk = (t) => m.get(t)
-      } catch {
-        /* no gauge: the filter lets everything through */
-      }
-    }
-    const rows: { symbol: string; source: string; stats: ReturnType<typeof stats>; trades: BtTrade[]; error?: string }[] = []
-    const all: BtTrade[] = []
-    let firstBar = Infinity
-    const opts = { ...BACKTEST_DEFAULTS, marketOk, from, trailing: bs.trailing, reversal: bs.exitOnReversal && !!bot.reversalAt, washDays: s.avoidWashSales ? 31 : undefined }
-    for (const symbol of symbols) {
-      try {
-        const got = await engine.historyBars(symbol, bot.timeframe, days, { dividends: bot.needsDividends })
-        const covered = got.bars.find((x) => x.t >= from)
-        if (covered) firstBar = Math.min(firstBar, covered.t)
-        const r = backtest(bot, got.bars, p, limits, opts)
-        all.push(...r.trades)
-        rows.push({ symbol, source: got.source, stats: r.stats, trades: r.trades.slice(-40) })
-      } catch (e) {
-        rows.push({ symbol, source: '', stats: stats([]), trades: [], error: (e as Error).message })
-      }
-    }
-    all.sort((a, c) => a.exitT - c.exitT)
+    const data = await loadBotData(engine, s, bs, days, b.symbols)
+    const run = runOn(data, s, bs, { from }, b.params)
     // How many calendar days the data actually covered, for "asked 60 days, got 41".
-    const gotDays = Number.isFinite(firstBar) ? Math.ceil((now - firstBar) / 864e5) : 0
-    return { bot: id, params: p, rows, overall: stats(all), costs: BACKTEST_DEFAULTS, note, period, from, askedDays: days, gotDays }
+    const gotDays = run.firstBar != null ? Math.ceil((now - run.firstBar) / 864e5) : 0
+    // Kept for the advisor, which reads what the owner has tested.
+    db.addBacktest({ id: randomUUID(), at: now, bot: id, strategy: bot.id, period, from, to: now, params: run.params, overall: run.overall, symbols: data.sets.filter((x) => !x.error).length })
+    return { bot: id, params: run.params, rows: run.rows, overall: run.overall, costs: BACKTEST_DEFAULTS, note: data.note, period, from, askedDays: days, gotDays }
   }
 
   async function route(req: IncomingMessage, res: ServerResponse, path: string) {

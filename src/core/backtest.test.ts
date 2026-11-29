@@ -71,3 +71,15 @@ describe('backtest exits', () => {
     expect(r.trades[0].pnl).toBeLessThan(0)
   })
 })
+
+describe('backtest end date', () => {
+  it('takes no entry at or after `to`', () => {
+    // Each trade hits its target (13) two bars after entry.
+    const b = bars(40, (i) => (i === 8 || i === 22 || i === 28 ? { h: 14 } : {}))
+    const sig = stub((i) => i === 5 || i === 19 || i === 25)
+    expect(backtest(sig, b, {}, LIMITS, NO_COSTS).trades.map((t) => t.entryT)).toEqual([b[6].t, b[20].t, b[26].t])
+    const r = backtest(sig, b, {}, LIMITS, { ...NO_COSTS, to: b[20].t })
+    expect(r.trades.map((t) => t.entryT)).toEqual([b[6].t])
+    expect(r.stats.to).toBe(b[19].t)
+  })
+})

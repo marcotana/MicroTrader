@@ -18,6 +18,8 @@ export interface BacktestOptions {
   marketOk?: (t: number) => boolean | undefined
   /** Trades entered before this aren't counted; the bars before it warm up the averages */
   from?: number
+  /** No entry at or after this (a held-out stretch that ends before the newest data) */
+  to?: number
   /** The stop rises with each bar's high, by the trade's starting risk */
   trailing?: boolean
   /** Apply the strategy's reversal exit ("Sell when the setup fails") */
@@ -73,6 +75,7 @@ export function backtest(bot: Strategy, bars: Bar[], p: Record<string, number>, 
   const maxHold = bot.maxHold?.(p) ?? Infinity
   const lastOfDay = (j: number) => j === bars.length - 1 || et(bars[j + 1].t).day !== et(bars[j].t).day || et(bars[j].t).min >= 15 * 60 + 50
   const from = o.from ?? -Infinity
+  const to = o.to ?? Infinity
   let washUntil = -Infinity
   let i = 0
   while (i < bars.length - 1) {
@@ -82,6 +85,7 @@ export function backtest(bot: Strategy, bars: Bar[], p: Record<string, number>, 
       continue
     }
     // Entered before the period, or inside the wash-sale wait after a loss: not taken.
+    if (bars[i + 1].t >= to) break
     if (bars[i + 1].t < from || bars[i + 1].t < washUntil) {
       i++
       continue
@@ -129,7 +133,7 @@ export function backtest(bot: Strategy, bars: Bar[], p: Record<string, number>, 
     if (o.washDays && pnl < 0) washUntil = bars[j].t + o.washDays * 864e5
     i = j + 1
   }
-  return { trades, stats: stats(trades, o.from == null ? bars : bars.filter((b) => b.t >= from)) }
+  return { trades, stats: stats(trades, o.from == null && o.to == null ? bars : bars.filter((b) => b.t >= from && b.t < to)) }
 }
 
 export function stats(trades: BtTrade[], bars: Bar[] = []): BtStats {
@@ -157,4 +161,15 @@ export function stats(trades: BtTrade[], bars: Bar[] = []): BtStats {
     from: bars[0]?.t ?? null,
     to: bars[bars.length - 1]?.t ?? null,
   }
+}
+
+/**
+ * The advisor's two stretches: it sees backtests and trades from the newest (`tune`), and its suggestions are tested on
+ * the one before (`test`), which it was not shown. `days` is the history to read for both.
+ */
+export function adviceWindows(style: 'intraday' | 'swing', now: number) {
+  const d = (n: number) => now - n * 864e5
+  return style === 'intraday'
+    ? { days: 60, tune: { from: d(10), to: now }, test: { from: d(60), to: d(10) } }
+    : { days: 1825, tune: { from: d(730), to: now }, test: { from: d(1825), to: d(730) } }
 }
