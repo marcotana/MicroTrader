@@ -1,0 +1,453 @@
+import { PROFILES, PROFILE_LABEL, strategyById } from './strategies'
+import { cleanSettings, NO_CAPS, type BotCaps, type Settings } from './settings'
+import { cleanSymbols } from './groups'
+import { OUTLOOK_LABEL, type Outlook } from './news'
+import type { BtStats } from './backtest'
+import type { Limits, Profile } from './types'
+
+/**
+ * The AI advisor's side that needs no network: the answer format, what each suggestion changes, whether a change
+ * loosens risk, and the text sent to the model. Applying a suggestion always goes through cleanSettings, like a manual
+ * save, so an answer can't set anything a person couldn't.
+ */
+
+export const SUGGESTION_KINDS = ['param', 'risk', 'style', 'enabled', 'groups', 'exit', 'botCap', 'limit'] as const
+export type SuggestionKind = (typeof SUGGESTION_KINDS)[number]
+export interface Suggestion {
+  kind: SuggestionKind
+  /** Bot id; '' for a limit */
+  bot: string
+  /** Which number, list, exit, cap or limit; '' when the kind has only one */
+  key: string
+  /** The new value as text: a number, true/false, a style, a comma-separated list, or "none" to remove a cap */
+  value: string
+  reason: string
+  confidence: 'low' | 'medium' | 'high'
+}
+export interface AdviceAnswer {
+  summary: string
+  enoughData: boolean
+  unknowns: string
+  suggestions: Suggestion[]
+  /** Suggestions left out because they weren't in the expected shape */
+  dropped: number
+}
+export const MAX_SUGGESTIONS = 8
+
+/** JSON schema for the answer (Claude structured outputs; GitHub Models json_schema). */
+export const ADVICE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['summary', 'enoughData', 'unknowns', 'suggestions'],
+  properties: {
+    summary: { type: 'string', description: 'Two to four sentences on where things stand, in plain words.' },
+    enoughData: { type: 'boolean', description: 'false when there are too few trades or tests to judge.' },
+    unknowns: { type: 'string', description: 'What cannot be told yet, and what would tell it.' },
+    suggestions: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['kind', 'bot', 'key', 'value', 'reason', 'confidence'],
+        properties: {
+          kind: { type: 'string', enum: [...SUGGESTION_KINDS] },
+          bot: { type: 'string' },
+          key: { type: 'string' },
+          value: { type: 'string' },
+          reason: { type: 'string' },
+          confidence: { type: 'string', enum: ['low', 'medium', 'high'] },
+        },
+      },
+    },
+  },
+} as const
+
+const LIMIT_LABEL: Record<keyof Limits, string> = {
+  maxPosition: 'Largest position',
+  maxTotal: 'Most in the market at once',
+  dailyLoss: 'Daily loss limit',
+  riskPerTrade: 'Most a trade may lose',
+  maxTradesPerDay: 'Most new trades a day',
+  proposalTtlMin: 'Proposals expire after, minutes',
+  maxDriftPct: 'Price may have moved since the proposal, %',
+  newPerDay: 'New money per day',
+  newPerWeek: 'New money per week',
+  newPerMonth: 'New money per month',
+}
+const NULLABLE_LIMITS: (keyof Limits)[] = ['newPerDay', 'newPerWeek', 'newPerMonth']
+const CAP_LABEL: Record<keyof BotCaps, string> = {
+  budget: 'budget',
+  perDay: 'new money per day',
+  perWeek: 'new money per week',
+  perMonth: 'new money per month',
+  maxOpen: 'most open trades',
+  maxTradesDay: 'most trades a day',
+}
+const MONEY_LIMITS = new Set<string>(['maxPosition', 'maxTotal', 'dailyLoss', 'riskPerTrade', 'newPerDay', 'newPerWeek', 'newPerMonth'])
+const MONEY_CAPS = new Set<string>(['budget', 'perDay', 'perWeek', 'perMonth'])
+const LIST_KEYS = ['groups', 'extra', 'exclude'] as const
+
+const usd = (v: number) => `$${v.toLocaleString('en-US', { maximumFractionDigits: 2 })}`
+const pct = (v: number) => `${Math.round(v * 100)}%`
+const num = (v: string): number | null => (/^\s*-?\d+(\.\d+)?\s*$/.test(v) ? Number(v) : null)
+const near = (a: number | null, b: number | null) => (a == null || b == null ? a === b : Math.abs(a - b) < 1e-9)
+
+/** The settings with one suggestion applied, or why it can't be. */
+export function applySuggestion(s: Settings, sg: Suggestion, knownGroups: ReadonlySet<string>): Settings | string {
+  const next: Settings = structuredClone(s)
+  const v = sg.value.trim()
+  if (sg.kind === 'limit') {
+    const key = sg.key as keyof Limits
+    if (!(key in LIMIT_LABEL)) return `"${sg.key}" is not a limit the advisor may change.`
+    if (v.toLowerCase() === 'none') {
+      if (!NULLABLE_LIMITS.includes(key)) return `The ${LIMIT_LABEL[key].toLowerCase()} can’t be removed.`
+      ;(next.limits as unknown as Record<string, number | null>)[key] = null
+    } else {
+      const n = num(v)
+      if (n == null) return `"${v}" is not a number.`
+      ;(next.limits as unknown as Record<string, number | null>)[key] = n
+    }
+    const clean = cleanSettings(next, knownGroups)
+    if (!near(clean.limits[key], next.limits[key])) return `That is outside the allowed range for ${LIMIT_LABEL[key].toLowerCase()}.`
+    return clean
+  }
+  const bs = next.bots[sg.bot]
+  if (!bs) return `There is no bot "${sg.bot}".`
+  const strat = strategyById(bs.strategy)
+  if (!strat) return `There is no bot "${sg.bot}".`
+  const check = (pick: (c: Settings) => unknown, want: unknown, why: string): Settings | string => {
+    const clean = cleanSettings(next, knownGroups)
+    const got = pick(clean)
+    const same = typeof want === 'number' || want === null ? near(got as number | null, want as number | null) : JSON.stringify(got) === JSON.stringify(want)
+    return same ? clean : why
+  }
+  switch (sg.kind) {
+    case 'param': {
+      const q = strat.params.find((x) => x.key === sg.key)
+      if (!q) return `${bs.name} has no number called "${sg.key}".`
+      const n = num(v)
+      if (n == null) return `"${v}" is not a number.`
+      bs.params = { ...bs.params, [q.key]: n }
+      return check((c) => c.bots[sg.bot].params[q.key], n, `That is outside the range of ${q.label.toLowerCase()} (${q.min} to ${q.max}).`)
+    }
+    case 'risk': {
+      const n = num(v)
+      if (n == null) return `"${v}" is not a number.`
+      bs.riskMult = n
+      return check((c) => c.bots[sg.bot].riskMult, n, 'The risk share must be from 0.25 to 1, in steps of 0.05.')
+    }
+    case 'style':
+      if (!PROFILES.includes(v.toLowerCase() as Profile)) return `"${v}" is not a style.`
+      bs.profile = v.toLowerCase() as Profile
+      return cleanSettings(next, knownGroups)
+    case 'enabled':
+      if (!/^(true|false)$/i.test(v)) return `"${v}" is not true or false.`
+      bs.enabled = v.toLowerCase() === 'true'
+      return cleanSettings(next, knownGroups)
+    case 'groups': {
+      const key = sg.key as (typeof LIST_KEYS)[number]
+      if (!LIST_KEYS.includes(key)) return `"${sg.key}" is not groups, extra or exclude.`
+      const items = v.toLowerCase() === 'none' || !v ? [] : v.split(',').map((x) => x.trim()).filter(Boolean)
+      if (key === 'groups') {
+        const unknown = items.find((g) => !knownGroups.has(g))
+        if (unknown) return `There is no group "${unknown}".`
+        bs.groups = [...new Set(items)]
+        return check((c) => c.bots[sg.bot].groups, bs.groups, 'Those groups can’t be used.')
+      }
+      const syms = cleanSymbols(items, 100)
+      if (syms.length !== new Set(items.map((x) => x.toUpperCase())).size) return `Some of "${v}" are not stock symbols.`
+      bs[key] = syms
+      return cleanSettings(next, knownGroups)
+    }
+    case 'exit': {
+      if (sg.key !== 'trailing' && sg.key !== 'exitOnReversal') return `"${sg.key}" is not trailing or exitOnReversal.`
+      if (!/^(true|false)$/i.test(v)) return `"${v}" is not true or false.`
+      const on = v.toLowerCase() === 'true'
+      if (sg.key === 'exitOnReversal' && on && !strat.reversalAt) return `${bs.name} has no "sell when the setup fails" exit.`
+      bs[sg.key] = on
+      return cleanSettings(next, knownGroups)
+    }
+    case 'botCap': {
+      const key = sg.key as keyof BotCaps
+      if (!(key in NO_CAPS)) return `"${sg.key}" is not a bot cap.`
+      const n = v.toLowerCase() === 'none' ? null : num(v)
+      if (n == null && v.toLowerCase() !== 'none') return `"${v}" is not a number.`
+      bs.caps = { ...bs.caps, [key]: n }
+      return check((c) => c.bots[sg.bot].caps[key], n, `That is outside the allowed range for ${CAP_LABEL[key]}.`)
+    }
+  }
+  return 'Unknown kind of change.'
+}
+
+/** What a change loosens, in words with the larger possible loss, or null when it doesn't loosen risk. */
+export function loosens(before: Settings, after: Settings, sg: Suggestion): string | null {
+  if (sg.kind === 'limit') {
+    const key = sg.key as keyof Limits
+    const a = before.limits[key]
+    const b = after.limits[key]
+    const money = MONEY_LIMITS.has(key)
+    const f = (x: number) => (money ? usd(x) : String(x))
+    if (NULLABLE_LIMITS.includes(key)) {
+      const per = key === 'newPerDay' ? 'day' : key === 'newPerWeek' ? 'week' : 'month'
+      if (a != null && b == null) return `This removes the cap on new money per ${per} (${usd(a)}).`
+      if (a != null && b != null && b > a) return `This raises the new money all bots may put in per ${per} from ${usd(a)} to ${usd(b)}.`
+      return null
+    }
+    if (a == null || b == null || b <= a) return null
+    switch (key) {
+      case 'riskPerTrade':
+        return `This raises the most a trade may lose from ${f(a)} to ${f(b)}.`
+      case 'maxPosition':
+        return `This raises the largest position from ${f(a)} to ${f(b)}; a stock that gaps through its stop could lose more than the per-trade limit.`
+      case 'maxTotal':
+        return `This raises the most all trades may have in the market at once from ${f(a)} to ${f(b)}.`
+      case 'dailyLoss':
+        return `This lets a day lose up to ${f(b)} before trading stops, instead of ${f(a)}.`
+      case 'maxTradesPerDay':
+        return `This allows ${b} new trades a day instead of ${a}.`
+      case 'proposalTtlMin':
+        return `Proposals could be approved up to ${b} minutes old instead of ${a}.`
+      case 'maxDriftPct':
+        return `This allows approving when the price has moved up to ${b}% from the proposal, instead of ${a}%.`
+    }
+    return null
+  }
+  const was = before.bots[sg.bot]
+  const now = after.bots[sg.bot]
+  if (!was || !now) return null
+  if (sg.kind === 'risk' && now.riskMult > was.riskMult) {
+    const r = before.limits.riskPerTrade
+    return `This raises ${was.name}’s share of the per-trade risk from ${pct(was.riskMult)} to ${pct(now.riskMult)}: one trade could lose up to ${usd(r * now.riskMult)} instead of ${usd(r * was.riskMult)}.`
+  }
+  if (sg.kind === 'enabled' && now.enabled && !was.enabled) return `This turns ${was.name} on: it will start making proposals (each still needs your approval).`
+  if (sg.kind === 'style' && was.profile === 'aggressive' && now.profile !== 'aggressive') return `${was.name} would keep trading when the outlook is Cautious, instead of pausing.`
+  if (sg.kind === 'botCap') {
+    const key = sg.key as keyof BotCaps
+    const a = was.caps[key]
+    const b = now.caps[key]
+    const f = (x: number) => (MONEY_CAPS.has(key) ? usd(x) : String(x))
+    if (a != null && b == null) return `This removes ${was.name}’s ${CAP_LABEL[key]} of ${f(a)}.`
+    if (a != null && b != null && b > a) return `This raises ${was.name}’s ${CAP_LABEL[key]} from ${f(a)} to ${f(b)}.`
+  }
+  return null
+}
+
+/** Whether the change alters how a bot trades on past prices, so it can be backtested. */
+export const testable = (sg: Pick<Suggestion, 'kind'>) => sg.kind === 'param' || sg.kind === 'risk' || sg.kind === 'groups' || sg.kind === 'exit'
+
+/** Who a change is for, what it changes, and from what to what, for the page. */
+export function describeChange(s: Settings, sg: Suggestion): { who: string; what: string; from: string; to: string } {
+  const v = sg.value.trim()
+  if (sg.kind === 'limit') {
+    const key = sg.key as keyof Limits
+    const cur = s.limits[key]
+    const f = (x: number | null | string) => (x == null || x === 'none' ? 'no cap' : MONEY_LIMITS.has(key) ? usd(Number(x)) : String(x))
+    return { who: 'All bots', what: LIMIT_LABEL[key] ?? sg.key, from: f(cur ?? null), to: f(v.toLowerCase() === 'none' ? null : v) }
+  }
+  const bs = s.bots[sg.bot]
+  const who = bs?.name ?? sg.bot
+  const strat = bs ? strategyById(bs.strategy) : undefined
+  const tf = (x: boolean) => (x ? 'on' : 'off')
+  switch (sg.kind) {
+    case 'param': {
+      const q = strat?.params.find((x) => x.key === sg.key)
+      return { who, what: q?.label ?? sg.key, from: String(bs?.params[sg.key] ?? '–'), to: v }
+    }
+    case 'risk':
+      return { who, what: 'Share of the per-trade risk', from: pct(bs?.riskMult ?? 1), to: num(v) != null ? pct(Number(v)) : v }
+    case 'style':
+      return { who, what: 'Style', from: bs ? PROFILE_LABEL[bs.profile] : '–', to: PROFILE_LABEL[v.toLowerCase() as Profile] ?? v }
+    case 'enabled':
+      return { who, what: 'On or off', from: tf(!!bs?.enabled), to: tf(v.toLowerCase() === 'true') }
+    case 'groups': {
+      const key = sg.key as (typeof LIST_KEYS)[number]
+      const label = key === 'groups' ? 'Groups watched' : key === 'extra' ? 'Extra symbols' : 'Excluded symbols'
+      const cur = bs?.[key] ?? []
+      return { who, what: label, from: cur.length ? cur.join(', ') : 'none', to: v || 'none' }
+    }
+    case 'exit':
+      return { who, what: sg.key === 'trailing' ? 'Trailing stop' : 'Sell when the setup fails', from: tf(!!bs?.[sg.key as 'trailing' | 'exitOnReversal']), to: tf(v.toLowerCase() === 'true') }
+    case 'botCap': {
+      const key = sg.key as keyof BotCaps
+      const cur = bs?.caps[key] ?? null
+      const f = (x: number | null) => (x == null ? 'no cap' : MONEY_CAPS.has(key) ? usd(x) : String(x))
+      return { who, what: `Cap: ${CAP_LABEL[key] ?? sg.key}`, from: f(cur), to: f(v.toLowerCase() === 'none' ? null : num(v)) }
+    }
+  }
+  return { who, what: sg.key, from: '–', to: v }
+}
+
+/** The model's answer made safe: well-formed suggestions only, at most 8; throws when it isn't an answer at all. */
+export function parseAdvice(raw: unknown): AdviceAnswer {
+  const r = (raw && typeof raw === 'object' ? raw : null) as Record<string, unknown> | null
+  if (!r || typeof r.summary !== 'string' || !Array.isArray(r.suggestions)) throw new Error('The AI did not answer in the expected format.')
+  const out: Suggestion[] = []
+  let dropped = 0
+  for (const x of r.suggestions) {
+    const o = (x && typeof x === 'object' ? x : {}) as Record<string, unknown>
+    const ok =
+      SUGGESTION_KINDS.includes(o.kind as SuggestionKind) &&
+      ['bot', 'key', 'value', 'reason'].every((k) => typeof o[k] === 'string') &&
+      ['low', 'medium', 'high'].includes(o.confidence as string)
+    if (!ok || out.length >= MAX_SUGGESTIONS) {
+      dropped++
+      continue
+    }
+    out.push({ kind: o.kind as SuggestionKind, bot: String(o.bot).trim(), key: String(o.key).trim(), value: String(o.value).slice(0, 400), reason: String(o.reason).slice(0, 2000), confidence: o.confidence as Suggestion['confidence'] })
+  }
+  return { summary: r.summary.trim().slice(0, 4000), enoughData: r.enoughData !== false, unknowns: typeof r.unknowns === 'string' ? r.unknowns.trim().slice(0, 3000) : '', suggestions: out, dropped }
+}
+
+// ---- What the model reads
+
+export interface LiveResult {
+  trades: number
+  wins: number
+  pnl: number
+  /** By exit note: how many and their P&L */
+  reasons: Record<string, { n: number; pnl: number }>
+}
+export interface AdviceContext {
+  now: number
+  /** null when TWS was never connected */
+  paper: boolean | null
+  settings: Settings
+  groups: { id: string; name: string; kind: string; size: number }[]
+  /** Closed trades by bot over the last 7, 30 and 90 days, and how many are open */
+  results: Record<string, { d7: LiveResult; d30: LiveResult; d90: LiveResult; open: number }>
+  /** Proposals of the last 90 days by bot and status */
+  proposals: Record<string, Record<string, number>>
+  /** Backtests from the recent stretch only */
+  backtests: { at: number; bot: string; period: string; params: Record<string, number>; overall: BtStats; symbols: number }[]
+  outlook: { level: Outlook; score: number; history: { at: number; level: Outlook; by: string }[] }
+  /** The last day's scored headlines */
+  headlines: { at: number; symbol: string | null; title: string; score: number }[]
+  earlier: { at: number; summary: string; suggestions: { text: string; status: string; since?: { trades: number; pnl: number } }[] }[]
+}
+
+export const INSTRUCTIONS = `You are advising the owner of a small, self-hosted stock trading app connected to Interactive Brokers. The owner is
+not a professional trader. Their bots propose trades; nothing is bought until the owner approves each proposal. Your
+advice is shown inside the app. You only suggest: the owner applies each change with a button, and the app checks it
+like a change made by hand.
+
+How the app trades:
+- Long only, US stocks. Every entry is a bracket: a limit buy, a stop below and a target above. A trade is sized so that
+  hitting the stop loses at most "most a trade may lose" times the bot's risk share, and costs at most the largest
+  position.
+- Intraday bots read 5-minute bars during market hours and are closed by 3:55 pm ET. Swing bots read daily bars near
+  the close and hold for days, until the stop, the target or their own exit.
+- Each bot is an instance of a strategy with its own numbers (each with a range), a style label, a risk share (0.25 to
+  1), the groups of stocks it watches plus extra and excluded symbols, optional caps, a trailing stop option and, for
+  intraday strategies that have one, "sell when the setup fails".
+- Hard limits apply to all bots; loss rules stop new trades when a loss is reached. An outlook dial set from the news
+  (Bullish, Neutral, Cautious, Risk-off) halves sizes and pauses Aggressive bots under Cautious, and stops new proposals
+  under Risk-off.
+- Backtests replay a bot over past bars with slippage and commissions; they are an approximation.
+
+How to judge the evidence:
+- You are shown only the newest stretch of history (the last 10 days for intraday bots, the last 2 years for swing
+  bots). The app will test each of your suggestions on the stretch before that, which you have not seen, and show the
+  owner the result next to the bot as it is. Do not tune numbers to the exact results you see: suggest changes you
+  expect to hold up on other data.
+- A handful of trades is noise. Say so, set enoughData to false when there are fewer than about 20 trades and tests
+  together for what you would change, and prefer fewer, safer suggestions.
+- Losing less by trading less is not an edge. Making a bot more careful is fine to suggest; loosening risk needs strong
+  evidence, and you must say what larger loss it allows.
+- When earlier advice is included, check what happened since: correct yourself where the data has moved.
+
+How to answer: JSON in the given schema. summary: two to four sentences on where things stand. unknowns: what you
+cannot tell yet and what would tell it. suggestions: at most 8 concrete changes, most useful first, none if nothing is
+supported. Each suggestion is one change:
+- kind "param": bot = the bot's id, key = the number's key, value = the new number.
+- kind "risk": bot, key = "", value = the risk share (0.25 to 1, steps of 0.05).
+- kind "style": bot, key = "", value = aggressive, balanced, conservative or income.
+- kind "enabled": bot, key = "", value = true or false.
+- kind "groups": bot, key = groups, extra or exclude, value = the whole new list, comma-separated (group ids for groups,
+  stock symbols for extra and exclude), or none.
+- kind "exit": bot, key = trailing or exitOnReversal, value = true or false.
+- kind "botCap": bot, key = budget, perDay, perWeek, perMonth, maxOpen or maxTradesDay, value = a number or none.
+- kind "limit": bot = "", key = maxPosition, maxTotal, dailyLoss, riskPerTrade, maxTradesPerDay, proposalTtlMin,
+  maxDriftPct, newPerDay, newPerWeek or newPerMonth, value = a number (or none for the newPer caps).
+reason: the evidence in one to three sentences, with the numbers. confidence: low, medium or high. Use plain words, no
+markdown. This is not a promise of profit; do not suggest trading real money unless the evidence clearly supports it.`
+
+const day = (t: number) => new Date(t).toISOString().slice(0, 16).replace('T', ' ')
+const money = (v: number) => `${v < 0 ? '-' : '+'}$${Math.abs(v).toFixed(2)}`
+const res = (r: LiveResult | undefined) =>
+  !r || !r.trades
+    ? 'no closed trades'
+    : `${r.trades} closed, ${r.wins} won, ${money(r.pnl)}; by exit: ${Object.entries(r.reasons)
+        .map(([k, x]) => `${k} ${x.n} (${money(x.pnl)})`)
+        .join('; ')}`
+
+export function buildPrompt(c: AdviceContext): string {
+  const s = c.settings
+  const out: string[] = []
+  const add = (...l: string[]) => out.push(...l)
+  add(`NOW: ${day(c.now)} UTC. Account: ${c.paper == null ? 'not connected yet' : c.paper ? 'PAPER (pretend money)' : 'LIVE (real money)'}.`, '')
+
+  const used = [...new Set(Object.values(s.bots).map((b) => b.strategy))].map((id) => strategyById(id)).filter((x) => !!x)
+  add('STRATEGIES THE BOTS USE')
+  for (const st of used) {
+    add(`- ${st.id} "${st.name}" (${st.style}, ${st.timeframe} bars${st.reversalAt ? ', has sell-when-the-setup-fails' : ''}): ${st.summary}`)
+    for (const rule of st.rules) add(`    rule: ${rule}`)
+    add(`    numbers: ${st.params.map((q) => `${q.key} "${q.label}" ${q.min} to ${q.max} step ${q.step}`).join('; ')}`)
+  }
+  add('')
+
+  add('BOTS NOW (id: settings)')
+  for (const [id, b] of Object.entries(s.bots)) {
+    const caps = Object.entries(b.caps).filter(([, v]) => v != null).map(([k, v]) => `${k} ${v}`).join(', ')
+    add(
+      `- ${id} "${b.name}" strategy ${b.strategy}, ${b.enabled ? 'ON' : 'off'}, style ${b.profile}, risk share ${b.riskMult}, trailing stop ${b.trailing ? 'on' : 'off'}, sell when the setup fails ${b.exitOnReversal ? 'on' : 'off'}`,
+      `    numbers: ${Object.entries(b.params).map(([k, v]) => `${k}=${v}`).join(', ')}`,
+      `    watches groups [${b.groups.join(', ')}], extra [${b.extra.join(', ')}], excluded [${b.exclude.join(', ')}]; caps: ${caps || 'none'}`,
+    )
+  }
+  add('')
+  add('GROUPS (id, name, kind, stocks)')
+  for (const g of c.groups) add(`- ${g.id} "${g.name}" ${g.kind}, ${g.size} stocks`)
+  add('')
+
+  const l = s.limits
+  add(
+    'LIMITS',
+    `maxPosition $${l.maxPosition}, maxTotal $${l.maxTotal}, dailyLoss $${l.dailyLoss}, riskPerTrade $${l.riskPerTrade}, maxTradesPerDay ${l.maxTradesPerDay}, proposalTtlMin ${l.proposalTtlMin}, maxDriftPct ${l.maxDriftPct}, newPerDay ${l.newPerDay ?? 'none'}, newPerWeek ${l.newPerWeek ?? 'none'}, newPerMonth ${l.newPerMonth ?? 'none'}; avoid wash sales ${s.avoidWashSales ? 'on' : 'off'}`,
+    `Loss rules: ${s.lossRules.length ? s.lossRules.map((r) => `${r.on ? '' : '(off) '}${r.scope}${r.target ? ' ' + r.target : ''} ${r.window} max $${r.maxLoss}${r.sell ? ', also sells' : ''}`).join('; ') : 'none'}`,
+    '',
+  )
+
+  add('LIVE RESULTS (closed app trades in this account)')
+  for (const id of Object.keys(s.bots)) {
+    const r = c.results[id]
+    add(`- ${id}: last 7 days ${res(r?.d7)}. Last 30 days ${res(r?.d30)}. Last 90 days ${res(r?.d90)}. Open now: ${r?.open ?? 0}.`)
+    const p = c.proposals[id]
+    if (p) add(`    proposals in 90 days: ${Object.entries(p).map(([k, n]) => `${k} ${n}`).join(', ')}`)
+  }
+  add('')
+
+  add('BACKTESTS FROM THE RECENT STRETCH (newest first)')
+  if (!c.backtests.length) add('No backtests from the recent stretch have been run.')
+  for (const t of c.backtests.slice(0, 80)) {
+    const o = t.overall
+    add(
+      `- ${day(t.at)} ${t.bot}, period ${t.period}, ${t.symbols} stocks: ${o.trades} trades, win rate ${Math.round(o.winRate * 100)}%, total ${money(o.total)}, per trade ${money(o.expectancy)}, profit factor ${o.profitFactor == null ? 'n/a' : o.profitFactor.toFixed(2)}, deepest fall $${o.maxDrawdown.toFixed(2)}; numbers ${Object.entries(t.params).map(([k, v]) => `${k}=${v}`).join(', ')}`,
+    )
+  }
+  add('')
+
+  add(`OUTLOOK: ${OUTLOOK_LABEL[c.outlook.level]} (market news score ${c.outlook.score}). Recent changes: ${c.outlook.history.length ? c.outlook.history.slice(0, 10).map((h) => `${day(h.at)} ${OUTLOOK_LABEL[h.level]} by ${h.by}`).join('; ') : 'none'}.`)
+  add('HEADLINES WITH A SCORE, LAST DAY')
+  if (!c.headlines.length) add('None.')
+  for (const h of c.headlines.slice(0, 40)) add(`- ${day(h.at)} ${h.symbol ?? 'market'} ${h.score > 0 ? '+' : ''}${h.score}: ${h.title}`)
+  add('')
+
+  add('YOUR EARLIER ADVICE (newest first)')
+  if (!c.earlier.length) add('This is the first time you are asked.')
+  for (const e of c.earlier) {
+    add(`--- ${day(e.at)} ---`, e.summary)
+    for (const x of e.suggestions) add(`- ${x.text}: ${x.status}${x.since ? `; that bot since: ${x.since.trades} closed trades, ${money(x.since.pnl)}` : ''}`)
+  }
+  add('', 'Please advise.')
+  return out.join('\n')
+}

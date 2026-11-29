@@ -109,7 +109,7 @@ the bots' record and suggest changes it has tested, all without the app ever tra
   fall). Other changes show "Not tested". Tests use at most 40 symbols per bot, like the Backtest page.
 - **Apply** rebuilds the change on the settings as they are then and saves through `updateSettings`, so every check a
   manual save has applies. A change that loosens risk (a higher limit or cap, a cap removed, a bigger risk share, a bot
-  turned on, the Aggressive style) first answers 409 with what it loosens and the larger possible loss, for example
+  turned on, a bot moved off the Aggressive style, which stops it pausing under Cautious) first answers 409 with what it loosens and the larger possible loss, for example
   "This raises the most a trade may lose from $150 to $300. Apply again to confirm." Dismiss marks it dismissed.
 - **History:** every answer is kept with its provider, model, tokens, suggestions, test results and what happened to
   each. The tab shows the newest answer and a list of earlier ones. Every answer shows "Not a promise of profit", and
