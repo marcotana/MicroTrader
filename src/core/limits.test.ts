@@ -45,6 +45,13 @@ describe('new money', () => {
     expect(spentSince([trade({ status: 'cancelled', fills: [fill('BUY', 3, 10, at('2026-12-01', 10))] })], TODAY)).toBe(30)
   })
 
+  it('a filled trade whose fills are not recorded yet counts at shares × limit', () => {
+    const open = trade({ status: 'open', shares: 90, limit: 10, openedAt: at('2026-12-01', 10), fills: [] })
+    expect(spentSince([open], TODAY)).toBe(900)
+    expect(inMarket([open])).toBe(900)
+    expect(spentSince([trade({ status: 'closed', shares: 90, limit: 10, openedAt: at('2026-12-01', 10), fills: [] })], TODAY)).toBe(900)
+  })
+
   it('in the market: working entries at their limit, open trades at cost of the shares still held', () => {
     const held = trade({ status: 'open', fills: [fill('BUY', 10, 10, at('2026-12-01', 10)), fill('SELL', 4, 11, at('2026-12-01', 11))] })
     expect(inMarket([trade({ status: 'working', shares: 10, limit: 20 }), held, trade({ status: 'closed' })])).toBe(200 + 60)

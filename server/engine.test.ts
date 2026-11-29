@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { rsi2Dip } from '../src/core/bots.ts'
 import { sizeShares } from '../src/core/risk.ts'
-import type { BotSettings, LossRule } from '../src/core/settings.ts'
+import { NO_CAPS, type BotSettings, type LossRule } from '../src/core/settings.ts'
 import type { DailyScan, Group } from '../src/core/groups.ts'
 import type { Bar, Timeframe } from '../src/core/types.ts'
 import { openDb, type TradeRow } from './db.ts'
@@ -791,7 +791,8 @@ describe('engine: loss rules', () => {
     const e = realEngine(db, ib)
     withRules(e, [rule()])
     await e.checkRules(T(10))
-    expect(ib.cancelled).toEqual([7, 8, 9])
+    // Only the entry: its stop and target stay, so a fill racing the cancel is still protected.
+    expect(ib.cancelled).toEqual([7])
   })
 
   it('also sell sells each trade in scope with its own reference, during market hours only', async () => {
@@ -852,6 +853,104 @@ describe('engine: loss rules', () => {
     expect((await e.checkRules(T(10)))[0]).toMatchObject({ reached: false, loss: 0 })
     withRules(e, [rule({ count: 'whole' })])
     expect((await e.checkRules(T(10)))[0]).toMatchObject({ reached: true, loss: -101 })
+  })
+
+  const sellOrder = (symbol: string, qty: number) => ({ orderId: 500, parentId: 0, symbol, action: 'SELL', type: 'MKT', qty, limit: null, stop: null, status: 'Submitted', filled: 0 })
+  const logs = (db: ReturnType<typeof openDb>) => db.listLog(500).map((l) => l.msg)
+
+  it('two sell rules reached together sell a trade once, and mark it sold', async () => {
+    const db = openDb(':memory:')
+    lose52(db, T(9, 45))
+    const t = add(db, { status: 'open', shares: 10 }, [['BUY', 10, 10, T(9, 40)]])
+    const ib = rulesIb([pos(10, 10)])
+    const e = realEngine(db, ib)
+    withRules(e, [rule({ sell: true }), rule({ id: 'r2', window: 'week', sell: true })])
+    await e.checkRules(T(10))
+    await e.checkRules(T(10, 1))
+    expect(ib.sold).toEqual([['AAA', 10, `mt:${t.id.slice(0, 8)}:close`]])
+    expect(db.activeTrades().find((x) => x.id === t.id)).toMatchObject({ timeExitSent: true, exitNote: expect.stringMatching(/^Loss limit/) })
+  })
+
+  it('a rule does not sell a trade another exit already sold, nor shares a market sell is already selling', async () => {
+    const db = openDb(':memory:')
+    lose52(db, T(9, 45))
+    add(db, { status: 'open', shares: 10, timeExitSent: true }, [['BUY', 10, 10, T(9, 40)]])
+    add(db, { status: 'open', shares: 10, symbol: 'CCC' }, [['BUY', 10, 10, T(9, 40)]])
+    const ib = rulesIb([pos(10, 10), { ...pos(10, 10), symbol: 'CCC' }])
+    ;(ib.state.orders as unknown[]).push(sellOrder('CCC', 10))
+    const e = realEngine(db, ib)
+    withRules(e, [rule({ sell: true })])
+    await e.checkRules(T(10))
+    expect(ib.sold).toEqual([])
+  })
+
+  it('overlapping checks sell once', async () => {
+    const db = openDb(':memory:')
+    lose52(db, T(9, 45))
+    add(db, { status: 'open', shares: 10 }, [['BUY', 10, 10, T(9, 40)]])
+    const ib = rulesIb([pos(10, 10)])
+    const e = realEngine(db, ib)
+    withRules(e, [rule({ sell: true }), rule({ id: 'r2', scope: 'all', target: '', sell: true })])
+    await Promise.all([e.checkRules(T(10)), e.checkRules(T(10))])
+    expect(ib.sold).toHaveLength(1)
+  })
+
+  it('a sell rule saved while its loss cannot be priced asks first', async () => {
+    const db = openDb(':memory:')
+    add(db, { status: 'open', shares: 10 }, [['BUY', 10, 10, Date.now() - 120e3]])
+    const e = realEngine(db, rulesIb([]))
+    const next = { ...e.getSettings(), lossRules: [rule({ sell: true })] }
+    await expect(e.updateSettings(next)).rejects.toMatchObject({ status: 409, message: "This rule's loss can't be checked now (1 open trade not priced yet): if it is already reached, it would sell AAA at the next check. Save again to confirm." })
+    await e.updateSettings(next, { confirmSell: true })
+    expect(e.getSettings().lossRules).toHaveLength(1)
+  })
+
+  it('a reached rule stays reached until its window ends, and keeps cancelling new entries', async () => {
+    const db = openDb(':memory:')
+    add(db, { status: 'open', shares: 10 }, [['BUY', 10, 10, T(9, 40)]])
+    const ib = rulesIb([pos(10, 4)])
+    const e = realEngine(db, ib)
+    withRules(e, [rule()])
+    expect((await e.checkRules(T(10)))[0].reached).toBe(true)
+    ;(ib.state.positions as { marketPrice: number }[])[0].marketPrice = 10
+    add(db, { status: 'working', orderIds: [20, 21, 22], symbol: 'CCC' }, [])
+    expect((await e.checkRules(T(10, 1)))[0].reached).toBe(true)
+    expect(ib.cancelled).toEqual([20])
+    // Editing the rule lifts it.
+    withRules(e, [rule({ maxLoss: 100 })])
+    expect((await e.checkRules(T(10, 2)))[0].reached).toBe(false)
+  })
+
+  it('a failed sale says which stock lost its stop, the others still sell, and nothing held does not use up the window', async () => {
+    const db = openDb(':memory:')
+    lose52(db, T(9, 45))
+    add(db, { status: 'open', shares: 10 }, [['BUY', 10, 10, T(9, 40)]])
+    const c = add(db, { status: 'open', shares: 10, symbol: 'CCC' }, [['BUY', 10, 10, T(9, 40)]])
+    const ib = rulesIb([])
+    const e = realEngine(db, ib)
+    withRules(e, [rule({ sell: true })])
+    await e.checkRules(T(10))
+    expect(ib.sold).toEqual([])
+    ;(ib.state.positions as unknown[]).push(pos(10, 10), { ...pos(10, 10), symbol: 'CCC' })
+    ib.sellMarket = async (s: string, n: number, ref: string) => {
+      if (s === 'AAA') throw new Error('halted')
+      ib.sold.push([s, n, ref])
+      return 1
+    }
+    await e.checkRules(T(10, 1))
+    expect(ib.sold).toEqual([['CCC', 10, `mt:${c.id.slice(0, 8)}:close`]])
+    expect(logs(db)).toContain('Loss limit: selling AAA failed (halted). Its stop and target are cancelled: sell it by hand or press Flatten.')
+  })
+
+  it('sells only the shares the trade bought, not shares bought by hand', async () => {
+    const db = openDb(':memory:')
+    lose52(db, T(9, 45))
+    add(db, { status: 'open', shares: 50 }, [['BUY', 20, 10, T(9, 40)]])
+    const ib = rulesIb([pos(60, 10)])
+    const e = realEngine(db, ib)
+    withRules(e, [rule({ sell: true })])
+    await e.checkRules(T(10))
+    expect(ib.sold.map((x) => x[1])).toEqual([20])
   })
 })
 
@@ -946,5 +1045,29 @@ describe('engine: reversal exits', () => {
     const p = { id: 'feed0002-0000-4000-8000-000000000000', symbol: 'AAA', shares: 5, entry: 20, stop: 19.25, target: 22, style: 'swing' }
     expect(bracketRequest(p, { trailing: true }, 0.2)).toEqual({ symbol: 'AAA', shares: 5, limit: 20.04, stop: 19.25, target: 22, swing: true, ref: 'mt:feed0002', trail: 0.75 })
     expect(bracketRequest(p, { trailing: false }, 0.2).trail).toBeUndefined()
+  })
+})
+
+
+describe('engine: review fixes', () => {
+  it('a bot stopped by a count cap says so once a day', async () => {
+    const db = openDb(':memory:')
+    db.putGroup(custom('c-x', ['AAA']))
+    db.addTrade({ id: 'feed0009-0000-4000-8000-000000000000', symbol: 'ZZZ', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 1, limit: 10, stop: 9, target: 12, orderIds: [], openedAt: Date.now(), day: '2026-12-01', status: 'open', exitNote: null, closedAt: null, timeExitSent: false, account: '' })
+    const r = recorder((s) => (s === 'AAA' ? dailyBars(true) : []))
+    const e = createEngine(db, fakeIb(), { fetchBars: r.fetchBars })
+    only(e, { rsi2: { groups: ['c-x'], caps: { ...NO_CAPS, maxOpen: 1 } } })
+    await e.scan(true)
+    await e.scan(true)
+    const msgs = db.listLog(200).map((l) => l.msg).filter((m) => m.includes('open trades (cap 1)'))
+    expect(msgs).toEqual(['Oversold snap-back (RSI 2) is paused: Oversold snap-back (RSI 2) already has 1 open trades (cap 1).'])
+  })
+
+  it('long swing backtests read extra years from Yahoo to warm up the averages', async () => {
+    const ranges: (string | undefined)[] = []
+    const e = createEngine(openDb(':memory:'), fakeIb(), { fetchBars: async (_s, _tf, _f, range) => (ranges.push(range), []) })
+    await e.historyBars('AAA', '1d', 730)
+    await e.historyBars('AAA', '1d', 1825)
+    expect(ranges).toEqual(['5y', '10y'])
   })
 })

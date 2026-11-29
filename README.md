@@ -67,9 +67,9 @@ them at a time. The site refuses requests that don't come from this PC (IIS rule
   days old. A failed or short download keeps the previous list and says so.
 - `src/core/backtest.ts`: replays a bot on past bars (entry at the next bar's open, stop before target inside a bar,
   slippage and IBKR fixed commissions). Backtest tab: pick a period (intraday bots 5, 10, 30 or 60 days; swing bots
-  6 months, 1, 2 or 5 years). Up to 10 days of 5-minute bars and 2 years of daily bars come from what the scanner
-  reads (TWS, else Yahoo); longer periods read Yahoo (60 days of 5-minute bars at most, 5 years of daily bars). Bars
-  before the period warm up the averages; only trades entered in it count. When the source has less history than
+  6 months, 1, 2 or 5 years). Up to 10 days of 5-minute bars and 1 year of daily bars come from what the scanner
+  reads (TWS, else Yahoo); longer periods read Yahoo (60 days of 5-minute bars at most; 5 years of daily bars for a
+  2-year test, 10 for a 5-year one). Bars before the period warm up the averages; only trades entered in it count. When the source has less history than
   asked, the result says "Asked 60 days, got 41". A summary table on top lists every bot run so far. The backtest
   uses each bot's trailing stop and "Sell when the setup fails" settings, and the wash-sale wait when that's on.
 - Spending caps (`src/core/limits.ts`): Settings caps the new money all bots together put in per calendar day, week
@@ -82,9 +82,11 @@ them at a time. The site refuses requests that don't come from this PC (IIS rule
   what trades gained or lost since the window started (a trade from before it is measured from the close before the
   window, plus commissions in it); "Whole trade" counts each trade's whole P&L, so a daily rule can sell a swing trade
   at the start of a day for a loss made on earlier days. A reached rule stops new trades it covers until the window
-  ends and cancels their unfilled entries. With "Also sell" ticked, it also sells the trades it covers at market,
+  ends (prices recovering don't lift it; editing or turning off the rule does) and cancels the buy orders of its
+  unfilled entries, keeping their stop and target. With "Also sell" ticked, it also sells the trades it covers at market,
   without asking, during market hours, at most once per window: saving that rule is your standing instruction, and a
-  save that would sell at once asks you to confirm.
+  save that would sell at once, or whose loss can't be worked out yet (TWS off, prices not in), asks you to confirm.
+  Several rules reached together sell each trade once, and a trade another exit already sold is left alone.
 - Avoid wash sales (Settings): after an app trade closes at a loss, no bot buys that stock for 31 days, and the next
   stocks take its place in daily, most-traded and shortlisted lists. It sees only this account's app trades: buys by
   hand or in another account (an IRA) still count for the IRS. Not tax advice.

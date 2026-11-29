@@ -52,15 +52,22 @@ const filledCost = (r: TradeResult) => (r.bought && r.entryPrice != null ? r.bou
 const isClosed = (t: LimitTrade) => t.status === 'closed' || (t.status === 'cancelled' && t.result.bought > 0)
 const exitTime = (t: LimitTrade) => t.result.exitedAt ?? t.closedAt
 
-/** New money put into entries sent at or after `from`: working entries at their limit, others at what was filled. */
+/**
+ * What an entry cost: working entries at their limit, filled ones at what was filled. A trade that filled (open or
+ * closed) before its fills were recorded counts at its limit, so a cap can't be overshot while fills are on their way.
+ */
+const entryCost = (t: LimitTrade) =>
+  t.status === 'working' || ((t.status === 'open' || t.status === 'closed') && !t.result.bought) ? t.shares * t.limit : filledCost(t.result)
+
+/** New money put into entries sent at or after `from`. */
 export function spentSince(trades: LimitTrade[], from: number): number {
-  return trades.filter((t) => t.openedAt >= from).reduce((a, t) => a + (t.status === 'working' ? t.shares * t.limit : filledCost(t.result)), 0)
+  return trades.filter((t) => t.openedAt >= from).reduce((a, t) => a + entryCost(t), 0)
 }
 
 /** What is in the market now, at cost: working entries at their limit, open trades' shares still held at their entry. */
 export function inMarket(trades: LimitTrade[]): number {
   return trades.reduce((a, t) => {
-    if (t.status === 'working') return a + t.shares * t.limit
+    if (t.status === 'working' || (t.status === 'open' && !t.result.bought)) return a + t.shares * t.limit
     if (t.status === 'open' && t.result.entryPrice != null) return a + Math.max(0, t.result.bought - t.result.sold) * t.result.entryPrice
     return a
   }, 0)

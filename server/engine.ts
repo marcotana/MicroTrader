@@ -31,7 +31,12 @@ export function bracketRequest(p: { id: string; symbol: string; shares: number; 
   const trail = bs?.trailing ? Math.round((p.entry - p.stop) * 100) / 100 : undefined
   return { symbol: p.symbol, shares: p.shares, limit, stop: p.stop, target: p.target, swing: p.style === 'swing', ref: `mt:${p.id.slice(0, 8)}`, ...(trail ? { trail } : {}) }
 }
-type RuleState = Record<string, { key: string; sold: boolean; logged: boolean; cancelled: boolean }>
+/**
+ * Per loss rule, for its current window: whether it sold, was logged, and was reached (`reached` latches until the
+ * window ends; `sig` is the rule as it was then, so editing the rule lifts it).
+ */
+type RuleState = Record<string, { key: string; sold: boolean; logged: boolean; cancelled: boolean; reached?: boolean; sig?: string }>
+const ruleSig = (r: LossRule) => JSON.stringify({ ...r, on: true })
 import type { Bar, Strategy, Timeframe } from '../src/core/types.ts'
 import type { Db } from './db.ts'
 import type { Bracket, Ib } from './ib.ts'
@@ -105,7 +110,7 @@ function seedGroups(db: Db): unknown {
 }
 
 /** `pace`: milliseconds between Yahoo requests while building shortlists (tests pass 0). */
-export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBars; fetchDividends?: typeof yahooDividends; pace?: number } = {}) {
+export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: (symbol: string, tf: Timeframe, f?: typeof fetch, range?: string) => Promise<Bar[]>; fetchDividends?: typeof yahooDividends; pace?: number } = {}) {
   const knownGroups = () => new Set(db.listGroups().map((g) => g.id))
   const stored = seedGroups(db)
   let settings: Settings = cleanSettings(stored, knownGroups())
@@ -205,34 +210,67 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
           if (live && t.result.enteredAt != null && t.result.enteredAt < from && !refs.has(t.symbol)) refs.set(t.symbol, await closeBefore(t.symbol, from))
         }
       const w = windowLoss(mine, from, rule.count, (s) => refs.get(s) ?? null)
-      const st = state[rule.id]
-      out.push({ rule, loss: w.pnl, reached: rule.on && w.pnl <= -rule.maxLoss, lifts: windowEnd(rule.window, now), leftOut: w.leftOut, unpriced: w.unpriced, sold: !!st && st.key === windowKey(rule.window, now) && st.sold })
+      const st = state[rule.id]?.key === windowKey(rule.window, now) ? state[rule.id] : undefined
+      // Once reached, a rule stays reached for the rest of its window, even if prices recover.
+      const latched = !!st?.reached && st.sig === ruleSig(rule)
+      out.push({ rule, loss: w.pnl, reached: rule.on && (w.pnl <= -rule.maxLoss || latched), lifts: windowEnd(rule.window, now), leftOut: w.leftOut, unpriced: w.unpriced, sold: !!st?.sold })
     }
     return out
   }
   const accountOk = (t: TradeRow, account = pnlAccount()) => !account || t.account === account || t.account === ''
   const activeIn = (r: LossRule) => db.activeTrades().filter((t) => accountOk(t) && inScope(r, t))
-  /**
-   * Cancels each trade's orders and sells the shares it holds at market under its own order reference, so the fills are
-   * recorded. Shares of a symbol bought outside the app stay. Returns what was sold, for the log.
-   */
-  async function sellTrades(trades: TradeRow[]): Promise<string[]> {
-    for (const t of trades)
-      for (const id of t.orderIds) {
-        try {
-          ib.cancel(id)
-        } catch {
-          /* already done */
-        }
+  const cancelAll = (ids: number[]) => {
+    for (const id of ids) {
+      try {
+        ib.cancel(id)
+      } catch {
+        /* already done */
       }
+    }
+  }
+  /**
+   * What each trade would sell now: the shares it bought and still holds (its order size before fills are recorded),
+   * never more than the account holds, less any market sell already working for the symbol (an exit sent earlier).
+   * Shares bought outside the app stay.
+   */
+  function sharesToSell(trades: TradeRow[]): Map<string, number> {
+    const fills = db.fillsFor(trades.map((t) => t.id))
     const left = new Map(ib.state.positions.filter((p) => p.shares > 0).map((p) => [p.symbol, p.shares]))
-    const sold: string[] = []
+    for (const o of ib.state.orders)
+      if (o.action === 'SELL' && o.type === 'MKT' && !/Filled|Cancel|Inactive/i.test(o.status)) left.set(o.symbol, (left.get(o.symbol) ?? 0) - Math.max(0, o.qty - o.filled))
+    const out = new Map<string, number>()
     for (const t of trades) {
-      const n = Math.min(left.get(t.symbol) ?? 0, t.shares)
+      const r = tradeResult(fills.get(t.id) ?? [])
+      const own = r.bought ? r.bought - r.sold : t.shares
+      const n = Math.min(left.get(t.symbol) ?? 0, own)
       if (n <= 0) continue
       left.set(t.symbol, (left.get(t.symbol) ?? 0) - n)
-      await ib.sellMarket(t.symbol, n, `mt:${t.id.slice(0, 8)}:close`)
-      sold.push(`${n} ${t.symbol}`)
+      out.set(t.id, n)
+    }
+    return out
+  }
+  /**
+   * Sells what each trade holds at market under its own order reference (so the fills are recorded), cancelling that
+   * trade's orders just before. `who` names the caller in the log; with `note` each sold trade is marked as exited, so
+   * no other exit sells it again. Flatten (`cancelIdle`) also cancels the orders of trades with nothing to sell.
+   */
+  async function sellTrades(trades: TradeRow[], o: { who: string; note?: string; cancelIdle?: boolean; now?: number }): Promise<string[]> {
+    const plan = sharesToSell(trades)
+    const sold: string[] = []
+    for (const t of trades) {
+      const n = plan.get(t.id)
+      if (!n) {
+        if (o.cancelIdle) cancelAll(t.orderIds)
+        continue
+      }
+      cancelAll(t.orderIds)
+      try {
+        await ib.sellMarket(t.symbol, n, `mt:${t.id.slice(0, 8)}:close`)
+        sold.push(`${n} ${t.symbol}`)
+        if (o.note) db.updateTrade(t.id, { timeExitSent: true, exitSentAt: o.now ?? Date.now(), exitNote: o.note })
+      } catch (e) {
+        log('error', `${o.who}: selling ${t.symbol} failed (${(e as Error).message}). Its stop and target are cancelled: sell it by hand${o.who === 'Flatten' ? '' : ' or press Flatten'}.`)
+      }
     }
     return sold
   }
@@ -240,41 +278,65 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
    * Every tick: a reached rule is logged once, cancels the unfilled entries in its scope once, and with "also sell"
    * sells the trades it covers once per window, during regular hours only. Its pause on new trades lifts with the window.
    */
+  let checkingRules = false
+  /** Entries whose buy order a reached rule already cancelled (the stop and target stay, in case it filled meanwhile). */
+  const entryCancelled = new Set<string>()
   async function checkRules(now = Date.now()): Promise<RuleView[]> {
+    // One check at a time: an overlapping tick could otherwise sell the same trades again.
+    if (checkingRules) return lastRules
+    checkingRules = true
+    try {
+      return await checkRulesNow(now)
+    } finally {
+      checkingRules = false
+    }
+  }
+  async function checkRulesNow(now: number): Promise<RuleView[]> {
     const views = await ruleViews(now)
     lastRules = views
     const state = db.getSetting<RuleState>('ruleState') ?? {}
     const connected = ib.state.status === 'connected'
     const open = marketClock(now).open
     let changed = false
+    const due: RuleView[] = []
     for (const v of views) {
+      // Turning a rule off lifts its pause.
+      if (!v.rule.on && state[v.rule.id]?.reached) {
+        state[v.rule.id].reached = false
+        changed = true
+      }
       if (!v.reached) continue
       const key = windowKey(v.rule.window, now)
       const st = state[v.rule.id]?.key === key ? state[v.rule.id] : { key, sold: false, logged: false, cancelled: false }
       state[v.rule.id] = st
+      if (!st.reached || st.sig !== ruleSig(v.rule)) Object.assign(st, { reached: true, sig: ruleSig(v.rule) })
       changed = true
       if (!st.logged) {
         st.logged = true
         log('warn', ruleReason(v))
       }
-      if (connected && !st.cancelled) {
-        st.cancelled = true
-        const working = activeIn(v.rule).filter((t) => t.status === 'working')
-        for (const t of working)
-          for (const id of t.orderIds) {
-            try {
-              ib.cancel(id)
-            } catch {
-              /* already done */
-            }
-          }
+      // Every check while reached: cancel the buy order of entries in scope, once each. Their stop and target stay.
+      if (connected) {
+        const working = activeIn(v.rule).filter((t) => t.status === 'working' && t.orderIds.length && !entryCancelled.has(t.id))
+        for (const t of working) {
+          entryCancelled.add(t.id)
+          cancelAll([t.orderIds[0]])
+        }
         if (working.length) log('order', `Loss limit: cancelled the unfilled entries in ${working.map((t) => t.symbol).join(', ')}`)
       }
-      if (v.rule.sell && connected && open && !st.sold) {
-        st.sold = true
+      if (v.rule.sell && connected && open && !st.sold) due.push(v)
+    }
+    if (due.length) {
+      // Every rule due to sell, together: each trade is sold once even when several rules cover it.
+      const trades = [...new Map(due.flatMap((v) => activeIn(v.rule)).filter((t) => t.status === 'open' && !t.timeExitSent).map((t) => [t.id, t])).values()]
+      // Nothing to sell yet (positions not loaded, say): the window isn't used up; try again next check.
+      if (sharesToSell(trades).size) {
+        // Saved before sending: a restart or a failed send never sells twice in a window.
+        for (const v of due) state[v.rule.id].sold = true
         db.putSetting('ruleState', state)
-        const sold = await sellTrades(activeIn(v.rule).filter((t) => t.status === 'open'))
-        log('order', `Loss limit "${scopeName(v.rule)} ${WINDOW_LABEL[v.rule.window]}" reached: sold ${sold.join(', ') || 'nothing (no shares held)'} at market`)
+        const names = due.map((v) => `"${scopeName(v.rule)} ${WINDOW_LABEL[v.rule.window]}"`).join(', ')
+        const sold = await sellTrades(trades, { who: 'Loss limit', note: `Loss limit ${names} reached: sold at market`, now })
+        log('order', `Loss limit ${names} reached: sold ${sold.join(', ') || 'nothing'} at market`)
       }
     }
     if (changed) db.putSetting('ruleState', state)
@@ -291,9 +353,19 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
       const before = new Map(settings.lossRules.map((r) => [r.id, JSON.stringify(r)]))
       const touched = clean.lossRules.filter((r) => r.on && r.sell && before.get(r.id) !== JSON.stringify(r))
       if (touched.length) {
-        const reached = (await ruleViews(Date.now(), touched)).filter((v) => v.reached)
-        const symbols = [...new Set(reached.flatMap((v) => activeIn(v.rule).filter((t) => t.status === 'open').map((t) => t.symbol)))]
+        const views = await ruleViews(Date.now(), touched)
+        const openIn = (vs: RuleView[]) => [...new Set(vs.flatMap((v) => activeIn(v.rule).filter((t) => t.status === 'open').map((t) => t.symbol)))]
+        const symbols = openIn(views.filter((v) => v.reached))
         if (symbols.length) throw fail(409, `This rule is already reached: it would sell ${symbols.join(', ')} now. Save again to confirm.`)
+        // A loss that can't be worked out now (no prices yet, TWS off, a starting price missing) may already be over.
+        const unsure = views.filter((v) => v.unpriced || v.leftOut)
+        const maybe = openIn(unsure)
+        if (maybe.length) {
+          const u = unsure.reduce((a, v) => a + v.unpriced, 0)
+          const l = unsure.reduce((a, v) => a + v.leftOut, 0)
+          const why = [...(u ? [`${u} open trade${u === 1 ? '' : 's'} not priced yet`] : []), ...(l ? [`${l} trade${l === 1 ? '' : 's'} left out`] : [])].join(', ')
+          throw fail(409, `This rule's loss can't be checked now (${why}): if it is already reached, it would sell ${maybe.join(', ')} at the next check. Save again to confirm.`)
+        }
       }
     }
     return saveSettings(next)
@@ -380,11 +452,13 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
 
   /**
    * Bars for a backtest over `days`: what the scanner reads when that covers it (10 days of 5-minute bars, a year of
-   * 2 years of daily bars), else Yahoo's longer history (60 days of 5-minute bars, 5 years of daily bars).
+   * daily bars), else Yahoo's longer history (60 days of 5-minute bars; 5 or 10 years of daily bars, for warm-up).
    */
   async function historyBars(symbol: string, tf: Timeframe, days: number, o: { dividends?: boolean } = {}): Promise<{ bars: Bar[]; source: string }> {
-    if (tf === '5m' ? days <= 10 : days <= 730) return bars(symbol, tf, 10 * 60_000, o)
-    const b = opts.fetchBars ? await opts.fetchBars(symbol, tf) : await yahooBars(symbol, tf, fetch, tf === '5m' ? '60d' : '5y')
+    if (tf === '5m' ? days <= 10 : days <= 365) return bars(symbol, tf, 10 * 60_000, o)
+    // Longer swing periods read 3 to 5 extra years, so a 200-day average is ready on the period's first day.
+    const range = tf === '5m' ? '60d' : days <= 730 ? '5y' : '10y'
+    const b = await (opts.fetchBars ?? yahooBars)(symbol, tf, fetch, range)
     return { bars: b, source: 'Yahoo (unofficial, may lag)' }
   }
 
@@ -696,8 +770,15 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
         if (bot.style === 'swing' && !force && !(clock.open && clock.min >= SWING_FROM_MIN)) continue
         const p = strategyParams(bot, bs.params)
         const caps = capCheck(id, 0, now, trades)
-        // Count caps (open trades, trades today) stop the bot for now; money caps shrink each proposal below.
-        if (caps.blocks.length) continue
+        // Count caps (open trades, trades today) stop the bot for now, said once a day; money caps shrink each proposal below.
+        if (caps.blocks.length) {
+          const k = `${clock.day}:${id}:${caps.blocks.join(' ')}`
+          if (!allBlockedLogged.has(k)) {
+            allBlockedLogged.add(k)
+            log('warn', `${bs.name} is paused: ${caps.blocks.join(' ')}`)
+          }
+          continue
+        }
         const watched = resolveUniverse(bs, groupMap())
         if (watched.length && watched.every((x) => blocked.has(x))) {
           if (!allBlockedLogged.has(`${clock.day}:${id}`)) {
@@ -1057,7 +1138,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
    */
   async function flatten() {
     if (ib.state.status !== 'connected') throw new Error('Not connected to TWS')
-    for (const s of await sellTrades(db.activeTrades())) log('order', `Flatten: sold ${s} at market`)
+    for (const s of await sellTrades(db.activeTrades(), { who: 'Flatten', cancelIdle: true })) log('order', `Flatten: sold ${s} at market`)
   }
 
   /** Rebuilds every daily group from the TWS scanner; a group keeps its last list when the scanner can't answer. */
@@ -1129,6 +1210,7 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
   }
 
   let lastSlot = -1
+  let lastExitSlot = -1
   let dailyDone = ''
   let indexTried = ''
   /** Every 20 s: expire stale proposals, follow TWS, time exits, and scan just after each 5-minute bar closes. */
@@ -1164,6 +1246,10 @@ export function createEngine(db: Db, ib: Ib, opts: { fetchBars?: typeof yahooBar
     if (settings.scanner && !settings.halted && clock.open && slot !== lastSlot && secs >= 15) {
       lastSlot = slot
       await scan().catch((e) => log('error', `Scan failed: ${(e as Error).message}`))
+    }
+    // Like the other exits, "Sell when the setup fails" runs whatever the scanner and kill switch say.
+    if (clock.open && slot !== lastExitSlot && secs >= 15) {
+      lastExitSlot = slot
       await reversalExits().catch((e) => log('error', `Setup checks failed: ${(e as Error).message}`))
     }
   }
