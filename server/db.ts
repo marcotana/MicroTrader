@@ -4,6 +4,8 @@ import { dirname } from 'node:path'
 import type { Group } from '../src/core/groups.ts'
 import { et } from '../src/core/indicators.ts'
 import type { Fill } from '../src/core/pnl.ts'
+import type { Outlook } from '../src/core/news.ts'
+import type { BtStats } from '../src/core/backtest.ts'
 
 /** Settings, groups, proposals, trades and the activity log, in data/microtrader.db (not in git). */
 
@@ -79,6 +81,12 @@ export const MIGRATIONS = [
    ALTER TABLE trades ADD COLUMN account TEXT NOT NULL DEFAULT '';
    CREATE TABLE pnl_points (account TEXT NOT NULL, at INTEGER NOT NULL, by_bot TEXT NOT NULL, names TEXT NOT NULL, PRIMARY KEY (account, at));`,
   `ALTER TABLE groups ADD COLUMN top TEXT;`,
+  `CREATE TABLE news (id TEXT PRIMARY KEY, at INTEGER NOT NULL, symbol TEXT, title TEXT NOT NULL, link TEXT NOT NULL, source TEXT NOT NULL, fetched_at INTEGER NOT NULL);
+   CREATE INDEX news_at ON news (at);
+   CREATE TABLE outlook_log (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, level TEXT NOT NULL, by TEXT NOT NULL, score REAL, note TEXT);
+   CREATE TABLE backtests (id TEXT PRIMARY KEY, at INTEGER NOT NULL, bot TEXT NOT NULL, strategy TEXT NOT NULL, period TEXT NOT NULL, from_t INTEGER NOT NULL, to_t INTEGER NOT NULL, params TEXT NOT NULL, overall TEXT NOT NULL, symbols INTEGER NOT NULL);
+   CREATE INDEX backtests_at ON backtests (at);
+   CREATE TABLE advice (id TEXT PRIMARY KEY, at INTEGER NOT NULL, body TEXT NOT NULL);`,
 ]
 
 type Raw = Record<string, unknown>
@@ -131,6 +139,38 @@ const trade = (r: Raw): TradeRow => ({
   exitSentAt: Number(r.time_exit_sent) > 1 ? Number(r.time_exit_sent) : null,
   account: String(r.account ?? ''),
 })
+/** A headline as read: `symbol` is the stock whose feed it came from, null for the market feed. Scored when read back. */
+export interface NewsRow {
+  id: string
+  at: number
+  symbol: string | null
+  title: string
+  link: string
+  source: string
+  fetchedAt: number
+}
+export interface OutlookEntry {
+  at: number
+  level: Outlook
+  /** 'owner', or 'app' when it moved toward caution on its own */
+  by: 'owner' | 'app'
+  score: number | null
+  note: string | null
+}
+/** A backtest run kept for the advisor: its period, the numbers it ran with and the overall result. */
+export interface BacktestRecord {
+  id: string
+  at: number
+  bot: string
+  strategy: string
+  period: string
+  from: number
+  to: number
+  params: Record<string, number>
+  overall: BtStats
+  symbols: number
+}
+
 export interface PnlPoint {
   at: number
   /** Each bot's total P&L at that moment */
@@ -283,6 +323,54 @@ export function openDb(path: string) {
       if (!cur) return
       const t = { ...trade(cur), ...f }
       db.prepare('UPDATE trades SET status = ?, exit_note = ?, closed_at = ?, time_exit_sent = ? WHERE id = ?').run(t.status, t.exitNote, t.closedAt, exitCol(t), id)
+    },
+
+    /** Stores a headline once; true when it was new. Headlines older than 14 days are dropped. */
+    addNews(n: NewsRow): boolean {
+      const r = db.prepare('INSERT OR IGNORE INTO news (id, at, symbol, title, link, source, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(n.id, n.at, n.symbol, n.title, n.link, n.source, n.fetchedAt)
+      return Number(r.changes) > 0
+    },
+    pruneNews(before: number) {
+      db.prepare('DELETE FROM news WHERE at < ?').run(before)
+    },
+    newsSince(from: number): NewsRow[] {
+      return (db.prepare('SELECT * FROM news WHERE at >= ? ORDER BY at DESC').all(from) as Raw[]).map((r) => ({
+        id: String(r.id), at: Number(r.at), symbol: r.symbol == null ? null : String(r.symbol), title: String(r.title), link: String(r.link), source: String(r.source), fetchedAt: Number(r.fetched_at),
+      }))
+    },
+    addOutlook(e: OutlookEntry) {
+      db.prepare('INSERT INTO outlook_log (at, level, by, score, note) VALUES (?, ?, ?, ?, ?)').run(e.at, e.level, e.by, e.score, e.note)
+    },
+    /** The newest first. */
+    outlookLog(limit = 50): OutlookEntry[] {
+      return (db.prepare('SELECT * FROM outlook_log ORDER BY id DESC LIMIT ?').all(limit) as Raw[]).map((r) => ({
+        at: Number(r.at), level: r.level as Outlook, by: r.by as OutlookEntry['by'], score: r.score == null ? null : Number(r.score), note: (r.note as string) ?? null,
+      }))
+    },
+    addBacktest(b: BacktestRecord) {
+      db.prepare('INSERT INTO backtests (id, at, bot, strategy, period, from_t, to_t, params, overall, symbols) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        b.id, b.at, b.bot, b.strategy, b.period, b.from, b.to, JSON.stringify(b.params), JSON.stringify(b.overall), b.symbols,
+      )
+      db.prepare('DELETE FROM backtests WHERE id NOT IN (SELECT id FROM backtests ORDER BY at DESC LIMIT 500)').run()
+    },
+    /** The newest first. */
+    listBacktests(limit = 200): BacktestRecord[] {
+      return (db.prepare('SELECT * FROM backtests ORDER BY at DESC LIMIT ?').all(limit) as Raw[]).map((r) => ({
+        id: String(r.id), at: Number(r.at), bot: String(r.bot), strategy: String(r.strategy), period: String(r.period), from: Number(r.from_t), to: Number(r.to_t),
+        params: JSON.parse(String(r.params)), overall: JSON.parse(String(r.overall)), symbols: Number(r.symbols),
+      }))
+    },
+    /** One advisor answer, stored whole as JSON (see server/advisor.ts). */
+    putAdvice(id: string, at: number, body: unknown) {
+      db.prepare('INSERT OR REPLACE INTO advice (id, at, body) VALUES (?, ?, ?)').run(id, at, JSON.stringify(body))
+    },
+    /** The newest first. */
+    listAdvice<T>(limit = 20): T[] {
+      return (db.prepare('SELECT body FROM advice ORDER BY at DESC LIMIT ?').all(limit) as Raw[]).map((r) => JSON.parse(String(r.body)) as T)
+    },
+    getAdvice<T>(id: string): T | null {
+      const r = db.prepare('SELECT body FROM advice WHERE id = ?').get(id) as Raw | undefined
+      return r ? (JSON.parse(String(r.body)) as T) : null
     },
 
     log(level: 'info' | 'warn' | 'error' | 'order', msg: string) {

@@ -49,6 +49,11 @@ describe('market score and the dial', () => {
     expect(marketScore(list, { fng: 10, btc24h: -6, eth24h: null, trending: [] }, DEFAULT_NEWS, NOW)).toEqual({ score: -4, news: -2, crypto: -2 })
   })
 
+  it('counts a story that came in several feeds once', () => {
+    const list = [h({ market: true, score: -3, symbol: 'NVDA' }), h({ market: true, score: -3, symbol: null })]
+    expect(marketScore(list, { fng: null, btc24h: null, eth24h: null, trending: [] }, DEFAULT_NEWS, NOW).news).toBe(-3)
+  })
+
   it('crypto: fear under 25 and a BTC fall over 5% count against, greed over 75 for, times the weight', () => {
     expect(cryptoScore({ fng: 80, btc24h: 1, eth24h: 0, trending: [] }, 2)).toBe(2)
     expect(cryptoScore({ fng: 50, btc24h: -5.5, eth24h: 0, trending: [] }, 1)).toBe(-1)

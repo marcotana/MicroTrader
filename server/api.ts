@@ -8,6 +8,7 @@ import { MARKET_SYMBOL, cleanSymbols, resolveUniverse } from '../src/core/groups
 import { openDb } from './db.ts'
 import { createEngine, marketClock } from './engine.ts'
 import { createIb } from './ib.ts'
+import { createNews, type News } from './news.ts'
 
 /**
  * The local API, mounted at /api by Vite. It only answers this PC: the server listens on 127.0.0.1 and every request
@@ -26,6 +27,9 @@ import { createIb } from './ib.ts'
  *   POST /api/proposals/:id/approve | /reject
  *   POST /api/halt | /api/resume | /api/flatten
  *   POST /api/backtest  {bot, params?, symbols?}
+ *   GET  /api/news                         headlines, scores, the dial and its history, crypto mood
+ *   POST /api/news/refresh                 read the feeds now
+ *   POST /api/outlook  {level}             set the dial
  */
 
 /** localhost, or the local IIS site (its hosts entry points to 127.0.0.1 and its bindings are loopback only). */
@@ -34,8 +38,12 @@ const LOCAL = /^(localhost|127\.0\.0\.1|\[::1\]|dev\.microtrader\.com)(:\d+)?$/
 export function createApi(root: string) {
   const db = openDb(join(root, 'data', 'microtrader.db'))
   const ib = createIb()
-  const engine = createEngine(db, ib)
+  // The engine reads the dial and bad news through the gate; the news reads what the engine watches.
+  let news: News | null = null
+  const engine = createEngine(db, ib, { gate: () => news!.gate() })
+  news = createNews(db, { settings: engine.getSettings, watched: engine.watchedSymbols })
   engine.start()
+  news.start()
 
   const send = (res: ServerResponse, status: number, body: unknown) => {
     res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
@@ -62,6 +70,7 @@ export function createApi(root: string) {
       log: db.listLog(),
       pnl: engine.pnl(),
       limits: engine.limitsView(),
+      news: news!.summary(),
     }
   }
 
@@ -194,6 +203,12 @@ export function createApi(root: string) {
       return send(res, 200, state())
     }
     if (path === '/backtest' && m === 'POST') return send(res, 200, await runBacktest(b))
+    if (path === '/news' && m === 'GET') return send(res, 200, news!.view())
+    if (path === '/news/refresh' && m === 'POST') return send(res, 200, await news!.refresh())
+    if (path === '/outlook' && m === 'POST') {
+      news!.setOutlook(b.level, 'owner', typeof b.note === 'string' ? b.note.slice(0, 200) : null)
+      return send(res, 200, news!.view())
+    }
     if (path === '/groups' && m === 'GET') return send(res, 200, { groups: db.listGroups() })
     if (path === '/groups' && m === 'POST') return send(res, 200, { group: engine.createGroup(b) })
     const gr = path.match(/^\/groups\/([a-z0-9-]{1,40})(\/refresh)?$/)
@@ -221,5 +236,5 @@ export function createApi(root: string) {
     }
   }
 
-  return { handle, close: () => (engine.stop(), ib.disconnect(), db.close()) }
+  return { handle, close: () => (engine.stop(), news!.stop(), ib.disconnect(), db.close()) }
 }

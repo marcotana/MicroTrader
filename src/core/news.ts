@@ -199,9 +199,15 @@ export function cryptoScore(m: CryptoMood, weight: number): number {
 
 const DAY = 864e5
 
-/** The last day's market-wide headline scores plus the crypto part. */
+/** The last day's market-wide headline scores plus the crypto part. A story in several feeds counts once. */
 export function marketScore(headlines: Headline[], crypto: CryptoMood, s: NewsSettings, now: number): { score: number; news: number; crypto: number } {
-  const news = headlines.filter((x) => x.market && x.at >= now - DAY && x.at <= now + 60e3).reduce((a, x) => a + x.score, 0)
+  const seen = new Set<string>()
+  let news = 0
+  for (const x of headlines) {
+    if (!x.market || x.at < now - DAY || x.at > now + 60e3 || seen.has(x.link)) continue
+    seen.add(x.link)
+    news += x.score
+  }
   const c = cryptoScore(crypto, s.cryptoWeight)
   return { score: news + c, news, crypto: c }
 }
@@ -231,4 +237,11 @@ export function badNews(headlines: Headline[], s: NewsSettings, now: number): Ma
 export function outlookLimits<L extends Pick<Limits, 'riskPerTrade' | 'maxPosition'>>(level: Outlook, limits: L, s: Pick<NewsSettings, 'cautiousScale'>): L {
   if (level !== 'cautious') return limits
   return { ...limits, riskPerTrade: limits.riskPerTrade * s.cautiousScale, maxPosition: limits.maxPosition * s.cautiousScale }
+}
+
+/** What the bots read from the news before proposing and approving. */
+export interface NewsGate {
+  outlook: Outlook
+  /** Stocks with bad news in the last day, each with its worst headline */
+  bad: Map<string, Headline>
 }
