@@ -9,6 +9,7 @@ import { createEngine, marketClock } from './engine.ts'
 import { createIb } from './ib.ts'
 import { createNews, type News } from './news.ts'
 import { loadBotData, runOn } from './backtests.ts'
+import { createAdvisor } from './advisor.ts'
 
 /**
  * The local API, mounted at /api by Vite. It only answers this PC: the server listens on 127.0.0.1 and every request
@@ -30,6 +31,12 @@ import { loadBotData, runOn } from './backtests.ts'
  *   GET  /api/news                         headlines, scores, the dial and its history, crypto mood
  *   POST /api/news/refresh                 read the feeds now
  *   POST /api/outlook  {level}             set the dial
+ *   GET  /api/advisor                      keys set (never the keys), provider, model, running, answers
+ *   PUT  /api/advisor/keys  {provider, key}  save a key ('' removes it)
+ *   PUT  /api/advisor/prefs  {provider, model}
+ *   GET  /api/advisor/models?provider=     the provider's models, or the built-in list
+ *   POST /api/advisor/ask                  ask in the background
+ *   POST /api/advisor/:id/:i/apply  {confirm?} | /dismiss
  */
 
 /** localhost, or the local IIS site (its hosts entry points to 127.0.0.1 and its bindings are loopback only). */
@@ -42,6 +49,7 @@ export function createApi(root: string) {
   let news: News | null = null
   const engine = createEngine(db, ib, { gate: () => news!.gate() })
   news = createNews(db, { settings: engine.getSettings, watched: engine.watchedSymbols })
+  const advisor = createAdvisor(db, engine, news)
   engine.start()
   news.start()
 
@@ -172,6 +180,13 @@ export function createApi(root: string) {
       return send(res, 200, state())
     }
     if (path === '/backtest' && m === 'POST') return send(res, 200, await runBacktest(b))
+    if (path === '/advisor' && m === 'GET') return send(res, 200, advisor.status())
+    if (path === '/advisor/keys' && m === 'PUT') return send(res, 200, advisor.setKey(b.provider, b.key))
+    if (path === '/advisor/prefs' && m === 'PUT') return send(res, 200, advisor.setPrefs(b))
+    if (path === '/advisor/models' && m === 'GET') return send(res, 200, await advisor.models(new URL(req.url ?? '', 'http://x').searchParams.get('provider')))
+    if (path === '/advisor/ask' && m === 'POST') return send(res, 200, advisor.start(b))
+    const ad = path.match(/^\/advisor\/([\w-]{8,40})\/(\d{1,2})\/(apply|dismiss)$/)
+    if (ad && m === 'POST') return send(res, 200, ad[3] === 'apply' ? await advisor.apply(ad[1], Number(ad[2]), b.confirm === true) : advisor.dismiss(ad[1], Number(ad[2])))
     if (path === '/news' && m === 'GET') return send(res, 200, news!.view())
     if (path === '/news/refresh' && m === 'POST') return send(res, 200, await news!.refresh())
     if (path === '/outlook' && m === 'POST') {

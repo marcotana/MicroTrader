@@ -76,7 +76,10 @@ if (-not $runAs) { $runAs = "$env:USERDOMAIN\$env:USERNAME" }
 Push-Location $root
 try {
     if (-not $SkipBuild) {
-        if (-not (Test-Path (Join-Path $root "node_modules\.bin\vite.cmd"))) {
+        # Installed when missing, and again when package-lock.json changed since the last install (a new dependency).
+        $installed = Join-Path $root "node_modules\.package-lock.json"
+        $stale = (Test-Path $installed) -and ((Get-Item (Join-Path $root "package-lock.json")).LastWriteTime -gt (Get-Item $installed).LastWriteTime)
+        if ($stale -or -not (Test-Path (Join-Path $root "node_modules\.bin\vite.cmd"))) {
             Step "Installing packages (npm ci)"
             npm ci --no-audit --no-fund
             if ($LASTEXITCODE) { throw "npm ci failed" }

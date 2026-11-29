@@ -11,6 +11,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.14.0",
     "@stoqey/ib": "^1.6.15",
     "rxjs": "^7.8.2",
     "vue": "^3.5.46"
