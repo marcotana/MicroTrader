@@ -118,6 +118,17 @@ describe('db', () => {
     expect(db.tradeByRef('ab12cd34')).toBeUndefined() // two match: neither is trusted
   })
 
+  it('counts the trades of a day, leaving out cancelled ones that never filled', () => {
+    const db = openDb(':memory:')
+    db.addTrade(trade('t-open'))
+    db.addTrade({ ...trade('t-working'), status: 'working' })
+    db.addTrade({ ...trade('t-never'), status: 'cancelled' })
+    db.addTrade({ ...trade('t-part'), status: 'cancelled' })
+    db.addTrade({ ...trade('t-other-day'), day: '2026-11-30' })
+    db.addFill({ execId: 'x1', tradeId: 't-part', side: 'BUY', shares: 2, price: 10, at: 1, commission: null })
+    expect(db.tradesOn('2026-12-01')).toBe(3)
+  })
+
   it('keeps P&L points per account', () => {
     const db = openDb(':memory:')
     expect(db.lastAccount()).toBeNull()

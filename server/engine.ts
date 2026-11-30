@@ -190,7 +190,8 @@ export function createEngine(
       }
       const open = mine.filter((t) => t.status === 'working' || t.status === 'open').length
       if (caps.maxOpen != null && open >= caps.maxOpen) blocks.push(`${name} already has ${open} open trades (cap ${caps.maxOpen}).`)
-      const today = mine.filter((t) => t.openedAt >= windowStart('day', now)).length
+      // A cancelled trade that never bought anything doesn't count, as for the all-bots trades-per-day limit.
+      const today = mine.filter((t) => t.openedAt >= windowStart('day', now) && !(t.status === 'cancelled' && !t.result.bought)).length
       if (caps.maxTradesDay != null && today >= caps.maxTradesDay) blocks.push(`${name} already made ${today} trades today (cap ${caps.maxTradesDay}).`)
     }
     return { room, blocks }

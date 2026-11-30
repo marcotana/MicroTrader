@@ -311,8 +311,11 @@ export function openDb(path: string) {
     activeTrades(): TradeRow[] {
       return (db.prepare("SELECT * FROM trades WHERE status IN ('working', 'open')").all() as Raw[]).map(trade)
     },
+    /** Trades opened on a day, for the trades-per-day limit. A cancelled trade that never bought anything doesn't count. */
     tradesOn(day: string): number {
-      return Number((db.prepare('SELECT COUNT(*) AS n FROM trades WHERE day = ?').get(day) as { n: number }).n)
+      const sql = `SELECT COUNT(*) AS n FROM trades t WHERE day = ?
+        AND NOT (status = 'cancelled' AND NOT EXISTS (SELECT 1 FROM fills f WHERE f.trade_id = t.id AND f.side = 'BUY'))`
+      return Number((db.prepare(sql).get(day) as { n: number }).n)
     },
     /** Intraday trades closed the day they opened, since a day (the pattern-day-trader count). */
     dayTradesSince(day: string): number {

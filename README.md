@@ -95,7 +95,8 @@ them at a time. The site refuses requests that don't come from this PC (IIS rule
   5-minute bar closes against the setup after the entry: back inside the opening range (opening-range breakout),
   back below VWAP (VWAP reclaim, momentum, gap and go), or below the slow average (intraday trend pullback).
 - `src/core/risk.ts`: position size and the hard limits, enforced on the server before every order: per position,
-  total, risk per trade, daily loss, trades per day, proposal age (swing proposals expire at 3:58 pm ET) and
+  total, risk per trade, daily loss, trades per day (6 by default, 1 to 50 in Settings; here and in a bot's "most
+  trades a day", a trade cancelled before any of it filled doesn't count), proposal age (swing proposals expire at 3:58 pm ET) and
   price drift, one trade per symbol, the
   pattern-day-trader rule, paper-only unless unlocked, kill switch.
 - `server/engine.ts`: scanner (every 5 minutes in market hours; swing bots after 3:30 pm ET), approvals, trade

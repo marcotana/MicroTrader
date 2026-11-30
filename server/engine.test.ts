@@ -668,6 +668,20 @@ describe('engine: caps and wash sales', () => {
     expect((await e.approve(proposal(db))).blocks).toContain(`${NAME} already has 1 open trades (cap 1).`)
   })
 
+  it('a cancelled trade that never filled does not count toward the bot’s trades a day', async () => {
+    const db = openDb(':memory:')
+    db.addTrade(row({ symbol: 'BBB', status: 'cancelled', closedAt: Date.now() }))
+    const part = row({ symbol: 'CCC', status: 'cancelled', closedAt: Date.now() })
+    db.addTrade(part)
+    db.addFill({ execId: 'p1', tradeId: part.id, side: 'BUY', shares: 3, price: 10, at: part.openedAt, commission: 1 })
+    const e = realEngine(db, approvalIb())
+    const s = e.getSettings()
+    e.saveSettings({ ...s, bots: { ...s.bots, rsi2: { ...s.bots.rsi2, caps: { ...s.bots.rsi2.caps, maxTradesDay: 2 } } } })
+    expect((await e.approve(proposal(db))).blocks.filter((b) => b.includes('trades today'))).toEqual([])
+    // That approval placed a trade: with the partly filled one, the bot is now at its cap.
+    expect((await e.approve(proposal(db))).blocks).toContain(`${NAME} already made 2 trades today (cap 2).`)
+  })
+
   it('blocks approval of a wash-sale stock and names the dates', async () => {
     const db = openDb(':memory:')
     lostOn(db, 'AAA')
