@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { app, call, refresh, signed, usd } from './api'
 import Dashboard from './views/Dashboard.vue'
+import ProposalsView from './views/ProposalsView.vue'
 import BotsView from './views/BotsView.vue'
 import GroupsView from './views/GroupsView.vue'
 import BacktestView from './views/BacktestView.vue'
@@ -12,6 +13,7 @@ import SettingsView from './views/SettingsView.vue'
 
 const tabs = [
   { id: 'dash', label: 'Dashboard' },
+  { id: 'proposals', label: 'Proposals' },
   { id: 'bots', label: 'Bots' },
   { id: 'groups', label: 'Groups' },
   { id: 'backtest', label: 'Backtest' },
@@ -74,7 +76,7 @@ async function act(path: string, body: unknown = {}) {
     </div>
     <nav class="tabs" aria-label="Sections">
       <button v-for="t in tabs" :key="t.id" class="tab" :class="{ 'tab--on': tab === t.id }" :aria-current="tab === t.id ? 'page' : undefined" @click="tab = t.id">
-        {{ t.label }}<span v-if="t.id === 'dash' && open" class="count">{{ open }}</span>
+        {{ t.label }}<span v-if="t.id === 'proposals' && open" class="count">{{ open }}</span>
       </button>
     </nav>
   </header>
@@ -83,7 +85,8 @@ async function act(path: string, body: unknown = {}) {
     <p v-if="s?.settings.halted" class="note note--bad">Trading is halted (kill switch). No orders will be sent. Open positions keep their stops.</p>
     <p v-if="!s" class="muted">Loading…</p>
     <template v-else>
-      <Dashboard v-if="tab === 'dash'" :act="act" :busy="busy" />
+      <Dashboard v-if="tab === 'dash'" :act="act" :busy="busy" @go="tab = $event" />
+      <ProposalsView v-else-if="tab === 'proposals'" :act="act" />
       <BotsView v-else-if="tab === 'bots'" />
       <GroupsView v-else-if="tab === 'groups'" />
       <BacktestView v-else-if="tab === 'backtest'" />

@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { app, call, signed, time, usd, type AppState, type PnlHistory, type Proposal } from '../api'
-import { botName } from '../core/settings'
+import { app, call, signed, usd, type PnlHistory } from '../api'
 import { botColor, seriesFrom } from '../core/chart'
 import { RANGES, emptyPnl, type Range } from '../core/pnl'
 import { strategyById } from '../core/strategies'
@@ -11,45 +10,13 @@ import { WINDOW_LABEL } from '../core/limits'
 import { OUTLOOK_LABEL } from '../core/news'
 import LineChart from '../components/LineChart.vue'
 
-const props = defineProps<{ act: (path: string, body?: unknown) => Promise<void>; busy: boolean }>()
+defineProps<{ act: (path: string, body?: unknown) => Promise<void>; busy: boolean }>()
+const emit = defineEmits<{ go: [tab: 'proposals'] }>()
 const s = computed(() => app.state!)
-const openProps = computed(() => s.value.proposals.filter((p) => p.status === 'open'))
-const recent = computed(() => s.value.proposals.filter((p) => p.status !== 'open').slice(0, 8))
+const waiting = computed(() => s.value.proposals.filter((p) => p.status === 'open').length)
 const working = computed(() => s.value.ib.orders.filter((o) => !/Filled|Cancel/i.test(o.status)))
 const exposure = computed(() => s.value.ib.positions.reduce((a, p) => a + Math.abs(p.marketValue ?? p.shares * p.avgCost), 0))
 
-const results = ref<Record<string, { ok: boolean; blocks: string[]; warnings: string[] }>>({})
-const pending = ref<string | null>(null)
-async function approve(p: Proposal) {
-  pending.value = p.id
-  try {
-    const r = await call<AppState & { result: { ok: boolean; blocks: string[]; warnings: string[] } }>('POST', `/proposals/${p.id}/approve`, {})
-    results.value[p.id] = r.result
-    app.state = r
-  } catch (e) {
-    results.value[p.id] = { ok: false, blocks: [(e as Error).message], warnings: [] }
-  } finally {
-    pending.value = null
-  }
-}
-const reject = (p: Proposal) => props.act(`/proposals/${p.id}/reject`)
-async function setScanner(on: boolean) {
-  app.state = { ...s.value, ...(await call<Pick<AppState, 'settings'>>('PUT', '/settings', { settings: { ...s.value.settings, scanner: on } })) }
-}
-const scanMsg = ref<string | null>(null)
-async function scanNow() {
-  scanMsg.value = 'Scanning…'
-  try {
-    const r = await call<AppState & { made: number }>('POST', '/scan', {})
-    app.state = r
-    scanMsg.value = r.made ? `${r.made} new proposal${r.made === 1 ? '' : 's'}` : 'No setups right now'
-  } catch (e) {
-    scanMsg.value = (e as Error).message
-  }
-}
-const risk = (p: Proposal) => p.shares * (p.entry - p.stop)
-const reward = (p: Proposal) => p.shares * (p.target - p.entry)
-const age = (p: Proposal) => Math.round((Date.now() - p.createdAt) / 60000)
 const confirmFlatten = ref(false)
 
 // ---- Results: tiles, the P&L chart and a card per bot
@@ -159,50 +126,10 @@ const openCount = computed(() => s.value.ib.positions.filter((p) => p.shares !==
       </div>
     </div>
   </section>
-  <section class="stack">
-    <h2>Proposals <span class="muted small">(waiting for you)</span></h2>
-    <p v-if="!openProps.length" class="muted small">None right now. Intraday proposals expire after {{ s.settings.limits.proposalTtlMin }} minutes, because the price moves on; swing proposals stay open until 3:58 pm ET.</p>
-    <article v-for="p in openProps" :key="p.id" class="card stack proposal">
-      <div class="row">
-        <h3>{{ p.symbol }} <span class="muted small">· {{ botName(s.settings, p.bot, p.strategy) }} · {{ p.style }}</span></h3>
-        <span class="small muted">{{ age(p) }} min ago</span>
-      </div>
-      <div class="nums num">
-        <div><small class="muted">Buy</small><strong>{{ p.shares }} @ {{ usd(p.entry) }}</strong><small class="muted">{{ usd(p.shares * p.entry, 0) }}</small></div>
-        <div><small class="muted">Stop</small><strong>{{ usd(p.stop) }}</strong><small class="loss">risk {{ usd(risk(p), 0) }}</small></div>
-        <div><small class="muted">Target</small><strong>{{ usd(p.target) }}</strong><small class="gain">+{{ usd(reward(p), 0) }}</small></div>
-      </div>
-      <ul class="why small">
-        <li v-for="(w, i) in p.why" :key="i">{{ w }}</li>
-        <li v-if="p.style === 'intraday'">Closed at market at 3:55 pm ET if neither the stop nor the target is hit</li>
-      </ul>
-      <p class="small muted">Bars from {{ p.source }}. The buy is a limit up to {{ s.settings.entryBufferPct }}% above the entry, with the stop and target attached.</p>
-      <div v-if="results[p.id] && !results[p.id].ok" class="note note--bad small" role="alert">
-        <div v-for="(b, i) in results[p.id].blocks" :key="i">{{ b }}</div>
-      </div>
-      <div class="row">
-        <button class="btn btn--primary" :disabled="pending === p.id || s.settings.halted" @click="approve(p)">{{ pending === p.id ? 'Checking…' : 'Approve and send' }}</button>
-        <button class="btn" @click="reject(p)">Skip</button>
-      </div>
-    </article>
-    <details v-if="recent.length" class="card">
-      <summary class="small">Recent decisions</summary>
-      <div class="scroll">
-        <table>
-          <tbody>
-            <tr v-for="p in recent" :key="p.id">
-              <td>{{ time(p.createdAt) }}</td>
-              <td>{{ p.symbol }}</td>
-              <td>{{ botName(s.settings, p.bot, p.strategy) }}</td>
-              <td class="num">{{ p.shares }} @ {{ usd(p.entry) }}</td>
-              <td>{{ p.status }}</td>
-              <td class="muted">{{ p.note }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </details>
-  </section>
+  <p v-if="waiting" class="note row waiting">
+    <span>{{ waiting }} proposal{{ waiting === 1 ? '' : 's' }} waiting for you.</span>
+    <button class="btn btn--primary btn--sm" @click="emit('go', 'proposals')">Open Proposals</button>
+  </p>
   <section class="card stack" aria-labelledby="pnl-h">
     <div class="row">
       <h2 id="pnl-h">Profit and loss</h2>
@@ -266,21 +193,6 @@ const openCount = computed(() => s.value.ib.positions.filter((p) => p.shares !==
       <p v-if="s.settings.avoidWashSales" class="small muted">
         Wash-sale blocks: {{ s.limits.wash.length ? s.limits.wash.map((w) => w.symbol).join(', ') : 'none' }}
       </p>
-    </div>
-
-    <div class="card stack">
-      <h2>Scanner</h2>
-      <label class="toggle">
-        <input type="checkbox" :checked="s.settings.scanner" :disabled="s.settings.halted" @change="setScanner(($event.target as HTMLInputElement).checked)" />
-        <span>Scan every 5 minutes while the market is open</span>
-      </label>
-      <p class="small muted">
-        Intraday bots read each 5-minute bar as it closes; swing bots read the day after 3:30 pm ET.
-        <template v-if="s.scanner.lastScan"> Last scan {{ time(s.scanner.lastScan) }}.</template>
-      </p>
-      <button class="btn" :disabled="s.scanner.scanning" @click="scanNow">Scan now</button>
-      <p v-if="scanMsg" class="small" role="status">{{ scanMsg }}</p>
-      <p v-if="s.scanner.lastError" class="note note--warn small">{{ s.scanner.lastError }}</p>
     </div>
   </section>
 
@@ -383,38 +295,7 @@ h3 {
   height: 100%;
   background: var(--primary);
 }
-.toggle {
-  display: flex;
-  gap: 10px;
-  align-items: center;
-  min-height: var(--tap);
-  font-size: 14px;
-}
-.toggle input {
-  width: 20px;
-  height: 20px;
-}
-.proposal {
-  border-left: 4px solid var(--primary);
-}
-.nums {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 8px;
-}
-.nums div {
-  display: grid;
-}
-.why {
+.waiting {
   margin: 0;
-  padding-left: 18px;
-  display: grid;
-  gap: 2px;
-}
-summary {
-  min-height: var(--tap);
-  display: flex;
-  align-items: center;
-  cursor: pointer;
 }
 </style>

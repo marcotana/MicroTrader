@@ -112,7 +112,9 @@ them at a time. The site refuses requests that don't come from this PC (IIS rule
   every 5 minutes while the market is open and once after the close, per IBKR account, so paper and live never mix;
   `GET /api/pnl?range=1D|1W|1M|All` serves them to the Dashboard's chart. TWS only reports a day's executions that
   same day: a trade that filled while the app was off shows "Fill not recorded" and is left out of the totals.
-- Dashboard: tiles (P&L of all bots, today, open positions, account, outlook), your proposals, the P&L chart with a line per
+- Proposals tab: the scanner (on/off, Scan now, last scan), the proposals waiting for you with Approve and send or Skip,
+  and the last 20 decisions. The tab shows how many are waiting, and so does a line on the Dashboard.
+- Dashboard: tiles (P&L of all bots, today, open positions, account, outlook), the P&L chart with a line per
   bot plus "All bots", and a card per bot with its week's trend, booked and open P&L, win rate and trades. The look
   (colours, light and dark themes, tiles, tabs) comes from CryptoTrade; the tokens are in `src/style.css`.
 - News (`src/core/news.ts`, `server/news.ts`, News tab): every 15 minutes on weekdays from 7 am to 4:30 pm ET the
