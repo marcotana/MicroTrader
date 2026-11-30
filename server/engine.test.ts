@@ -1049,6 +1049,60 @@ describe('engine: reversal exits', () => {
 })
 
 
+describe('engine: following TWS orders', () => {
+  const NOW = Date.parse('2026-11-30T17:48:44Z')
+  const ID = 'cafe0001-0000-4000-8000-000000000000'
+  const tr = (f: Partial<TradeRow> = {}): TradeRow => ({ id: ID, symbol: 'EMR', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 7, limit: 162.96, stop: 153.06, target: 181.77, orderIds: [1, 2, 3], openedAt: NOW - 15_000, day: '2026-11-30', status: 'working', exitNote: null, closedAt: null, timeExitSent: false, account: 'DU1', ...f })
+  const order = (orderId: number, status: string) => ({ orderId, parentId: orderId === 1 ? 0 : 1, symbol: 'EMR', action: orderId === 1 ? 'BUY' : 'SELL', type: 'LMT', qty: 7, limit: null, stop: null, status, filled: 0, avgFill: null, ref: 'mt:cafe0001' })
+  function setup(trade: TradeRow, orders: ReturnType<typeof order>[] = [], held = 0) {
+    const db = openDb(':memory:')
+    db.addTrade(trade)
+    const ib = fakeIb({ connected: true })
+    ib.state.orders = orders as Ib['state']['orders']
+    ib.state.positions = held ? [{ symbol: 'EMR', shares: held, avgCost: 162.9, marketPrice: null, marketValue: null, unrealized: null }] : []
+    return { db, ib, e: realEngine(db, ib) }
+  }
+
+  it('keeps a new trade working while TWS has not listed its orders yet', () => {
+    const { db, e } = setup(tr())
+    e.syncTrades(NOW)
+    expect(db.listTrades()[0].status).toBe('working')
+  })
+
+  it('cancels an entry with no order and no position after 10 minutes', () => {
+    const { db, e } = setup(tr({ openedAt: NOW - 11 * 60_000 }))
+    e.syncTrades(NOW)
+    expect(db.listTrades()[0]).toMatchObject({ status: 'cancelled', exitNote: 'Entry never filled' })
+  })
+
+  it('cancels at once when TWS reports the entry cancelled', () => {
+    const { db, e } = setup(tr(), [order(1, 'Cancelled'), order(2, 'Cancelled'), order(3, 'Cancelled')])
+    e.syncTrades(NOW)
+    expect(db.listTrades()[0].status).toBe('cancelled')
+  })
+
+  it('an entry TWS holds as Inactive stays working, with one warning', () => {
+    const { db, e } = setup(tr({ openedAt: NOW - 30 * 60_000 }), [order(1, 'Inactive'), order(2, 'Inactive'), order(3, 'Inactive')])
+    e.syncTrades(NOW)
+    e.syncTrades(NOW + 20_000)
+    expect(db.listTrades()[0].status).toBe('working')
+    expect(db.listLog().filter((l) => l.msg.includes('EMR')).map((l) => l.msg)).toEqual(['TWS lists the EMR order as Inactive, so it is not working yet. Check TWS: an order confirmation or a setting may be holding it.'])
+  })
+
+  it('reopens a trade marked cancelled once its entry fills in TWS', () => {
+    const { db, e } = setup(tr({ status: 'cancelled', closedAt: NOW - 60_000, exitNote: 'Entry never filled' }), [order(1, 'Filled'), order(2, 'PreSubmitted'), order(3, 'Submitted')], 7)
+    e.syncTrades(NOW)
+    expect(db.listTrades()[0]).toMatchObject({ status: 'open', closedAt: null, exitNote: null })
+    expect(db.listLog().map((l) => l.msg)).toContain('EMR entry filled after the trade was marked cancelled; trade reopened')
+  })
+
+  it('does not reopen a cancelled trade for shares it has no live order or fill for', () => {
+    const { db, e } = setup(tr({ status: 'cancelled', closedAt: NOW - 60_000, exitNote: 'Entry never filled' }), [], 7)
+    e.syncTrades(NOW)
+    expect(db.listTrades()[0].status).toBe('cancelled')
+  })
+})
+
 describe('engine: review fixes', () => {
   it('a bot stopped by a count cap says so once a day', async () => {
     const db = openDb(':memory:')

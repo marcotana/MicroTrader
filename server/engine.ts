@@ -88,6 +88,10 @@ const SHORTLIST_MAX_FAILED = 0.1
 const SHORTLIST_RETRY_MS = 15 * 60_000
 /** A scan slower than this (the next one is due 5 minutes after it started) is logged once a day. */
 const SCAN_SLOW_MS = 4 * 60_000
+/** How long a new entry may go unlisted in TWS (held for a confirmation, say) before the trade is given up. */
+const ENTRY_GRACE_MS = 10 * 60_000
+/** A trade marked cancelled this recently is reopened if its entry turns out to have filled. */
+const REOPEN_WITHIN_MS = 3 * 864e5
 const fail = (status: number, message: string) => Object.assign(new Error(message), { status })
 const clamp = (v: unknown, lo: number, hi: number, d: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d)
 
@@ -971,14 +975,33 @@ export function createEngine(
     if (p?.status === 'open') db.decideProposal(id, 'rejected', null)
   }
 
-  /** Trades follow TWS: a position means open; no position and no orders left means closed or cancelled. */
-  /** Matches trades to TWS; returns how many it closed. */
-  function syncTrades(): number {
+  const inactiveWarned = new Set<string>()
+  /**
+   * Trades follow TWS: a position means open; no position and no orders left means closed or cancelled.
+   * A new entry is not given up just because TWS hasn't listed its orders yet: TWS can hold an order (an order
+   * confirmation, a precaution) and send it later. And a trade marked cancelled is reopened when its entry fills after all.
+   * Returns how many trades it closed.
+   */
+  function syncTrades(now = Date.now()): number {
     if (ib.state.status !== 'connected') return 0
     let closed = 0
+    reopenFilled(now)
     for (const t of db.activeTrades()) {
       const held = ib.state.positions.find((p) => p.symbol === t.symbol && p.shares > 0)
-      const live = ib.state.orders.some((o) => t.orderIds.includes(o.orderId) && !/Filled|Cancel|Inactive/i.test(o.status))
+      const mine = ib.state.orders.filter((o) => t.orderIds.includes(o.orderId))
+      const live = mine.some((o) => !/Filled|Cancel|Inactive/i.test(o.status))
+      if (t.status === 'working' && !held && !live) {
+        const entry = mine.find((o) => o.orderId === t.orderIds[0])
+        if (entry && /Inactive/i.test(entry.status)) {
+          if (!inactiveWarned.has(t.id)) {
+            inactiveWarned.add(t.id)
+            log('warn', `TWS lists the ${t.symbol} order as Inactive, so it is not working yet. Check TWS: an order confirmation or a setting may be holding it.`)
+          }
+          continue
+        }
+        // Not listed yet: wait, unless TWS said it was cancelled.
+        if (!(entry && /Cancel/i.test(entry.status)) && now - t.openedAt < ENTRY_GRACE_MS) continue
+      }
       // A filled swing exit closes its trade even when more shares of the symbol are held (bought outside the app).
       const exited = t.timeExitSent && ib.state.orders.some((o) => o.ref === `mt:${t.id.slice(0, 8)}:exit` && o.action === 'SELL' && /^Filled/i.test(o.status))
       if (exited) {
@@ -996,6 +1019,23 @@ export function createEngine(
       }
     }
     return closed
+  }
+
+  /** A trade marked cancelled in the last 3 days whose shares are held and whose own orders are still working, or whose entry fill was recorded. */
+  function reopenFilled(now: number) {
+    const active = new Set(db.activeTrades().map((t) => t.symbol))
+    const recent = db.allTrades().filter((t) => t.status === 'cancelled' && (t.closedAt ?? 0) > now - REOPEN_WITHIN_MS && !active.has(t.symbol))
+    if (!recent.length) return
+    const fills = db.fillsFor(recent.map((t) => t.id))
+    for (const t of recent) {
+      if (!ib.state.positions.some((p) => p.symbol === t.symbol && p.shares > 0)) continue
+      const live = ib.state.orders.some((o) => t.orderIds.includes(o.orderId) && !/Filled|Cancel|Inactive/i.test(o.status))
+      const bought = (fills.get(t.id) ?? []).some((f) => f.side === 'BUY')
+      if (!live && !bought) continue
+      db.updateTrade(t.id, { status: 'open', closedAt: null, exitNote: null })
+      active.add(t.symbol)
+      log('order', `${t.symbol} entry filled after the trade was marked cancelled; trade reopened`)
+    }
   }
 
   // ---- Fills and P&L

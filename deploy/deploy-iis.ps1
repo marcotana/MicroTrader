@@ -81,6 +81,15 @@ try {
         $stale = (Test-Path $installed) -and ((Get-Item (Join-Path $root "package-lock.json")).LastWriteTime -gt (Get-Item $installed).LastWriteTime)
         if ($stale -or -not (Test-Path (Join-Path $root "node_modules\.bin\vite.cmd"))) {
             Step "Installing packages (npm ci)"
+            # npm ci deletes node_modules, and Windows won't delete a native module a running process has loaded.
+            # Stop the deployed server first (it is restarted below); anything else from this folder must be closed by hand.
+            & (Join-Path $PSScriptRoot "start-backend.ps1") -Port $BackendPort -StopOnly
+            $modules = [regex]::Escape((Join-Path $root "node_modules"))
+            $users = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -match $modules })
+            if ($users.Count) {
+                $list = ($users | ForEach-Object { "  PID $($_.ProcessId): $($_.CommandLine)" }) -join "`n"
+                throw "These processes use $root\node_modules, so npm ci can't replace it. Stop them (for example npm run dev, or vitest), then deploy again. The deployed server was stopped and stays off until then.`n$list"
+            }
             npm ci --no-audit --no-fund
             if ($LASTEXITCODE) { throw "npm ci failed" }
         }
