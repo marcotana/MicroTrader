@@ -5,6 +5,7 @@ import { BACKTEST_DEFAULTS, INTRADAY_PERIODS, PERIOD_DAYS, SWING_PERIODS, period
 import { STRATEGIES, strategyById } from '../src/core/strategies.ts'
 import { RANGES, rangeStart, type Range } from '../src/core/pnl.ts'
 import { openDb } from './db.ts'
+import { createAuto } from './auto.ts'
 import { createEngine, marketClock } from './engine.ts'
 import { createIb } from './ib.ts'
 import { createNews, type News } from './news.ts'
@@ -52,6 +53,17 @@ export function createApi(root: string) {
   const advisor = createAdvisor(db, engine, news)
   engine.start()
   news.start()
+  // The auto-bots run on their own 2-second loop; a slow tick (TWS answering late) is never overlapped.
+  const auto = createAuto(db, ib, engine)
+  let autoBusy = false
+  const autoTimer = setInterval(() => {
+    if (autoBusy) return
+    autoBusy = true
+    auto
+      .tick()
+      .catch((e) => db.log('error', `Auto-bots: ${(e as Error).message}`))
+      .finally(() => (autoBusy = false))
+  }, 2_000)
 
   const send = (res: ServerResponse, status: number, body: unknown) => {
     res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
@@ -220,5 +232,5 @@ export function createApi(root: string) {
     }
   }
 
-  return { handle, close: () => (engine.stop(), news!.stop(), ib.disconnect(), db.close()) }
+  return { handle, close: () => (clearInterval(autoTimer), engine.stop(), news!.stop(), ib.disconnect(), db.close()) }
 }

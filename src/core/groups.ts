@@ -180,4 +180,9 @@ export const DAILY_SEEDS: Group[] = [
   daily('d-gappers', 'Opening gappers', 'TOP_OPEN_PERC_GAIN'),
   daily('d-gainers', 'Top % gainers', 'TOP_PERC_GAIN'),
   daily('d-volume', 'Hot by volume', 'HOT_BY_VOLUME'),
+  // The auto-bots' two lists. Approval bots never scan them, so they don't count toward the intraday budget.
+  { ...daily('a-penny', 'Auto: busy $1 to $5', 'HOT_BY_VOLUME'), scan: { scanCode: 'HOT_BY_VOLUME', abovePrice: 1, belowPrice: 5, aboveVolume: 2_000_000, rows: 10 } },
+  { ...daily('a-mid', 'Auto: busy $10 to $30', 'HOT_BY_VOLUME'), scan: { scanCode: 'HOT_BY_VOLUME', abovePrice: 10, belowPrice: 30, aboveVolume: 1_000_000, rows: 10 } },
 ]
+/** Daily groups that feed the auto-bots rather than the approval bots. */
+export const isAutoList = (id: string) => id === 'a-penny' || id === 'a-mid'

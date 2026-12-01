@@ -1,0 +1,270 @@
+import { describe, expect, it } from 'vitest'
+import { cleanSettings, type Settings } from '../src/core/settings.ts'
+import type { Bar } from '../src/core/types.ts'
+import { createAuto } from './auto.ts'
+import { openDb, type TradeRow } from './db.ts'
+import type { Bracket, Ib } from './ib.ts'
+
+/** New York time on Tuesday 1 December 2026 (EST). */
+const ET = (h: number, m = 0, s = 0) => Date.parse(`2026-12-01T${String(h + 5).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}Z`)
+const DAY = '2026-12-01'
+const MID = 'a-microbreakout-mid'
+const PENNY = 'a-microbreakout-penny'
+
+type Quote = { bid: number | null; ask: number | null; last: number | null }
+function fakeTws() {
+  const sent: Bracket[] = []
+  const sold: [string, number, string][] = []
+  const cancelled: number[] = []
+  const streamed: string[] = []
+  const unsubscribed: string[] = []
+  let next = 1
+  const ib = {
+    state: { status: 'connected', account: 'DU1', paper: true, positions: [] as unknown[], orders: [] as unknown[], netLiq: 50_000, dayPnl: 0 },
+    stream: (symbol: string) => (streamed.push(symbol), () => unsubscribed.push(symbol)),
+    history1m: async () => [] as Bar[],
+    placeBracket: async (b: Bracket) => (sent.push(b), [next++, next++, next++]),
+    sellMarket: async (s: string, n: number, ref: string) => (sold.push([s, n, ref]), next++),
+    cancel: (id: number) => void cancelled.push(id),
+  }
+  return Object.assign(ib as unknown as Ib, { sent, sold, cancelled, streamed, unsubscribed })
+}
+
+function setup(o: { bots?: string[]; on?: boolean; tweak?: (s: Settings) => void; dayPnl?: number; lists?: Record<string, string[]> } = {}) {
+  const db = openDb(':memory:')
+  const ib = fakeTws()
+  let settings = cleanSettings({})
+  settings.auto.on = o.on ?? true
+  for (const id of o.bots ?? [MID]) settings.auto.bots[id].enabled = true
+  o.tweak?.(settings)
+  for (const [list, symbols] of Object.entries(o.lists ?? { 'a-mid': ['AAA'] })) db.saveAutoList(DAY, list, symbols)
+  const clock = { t: ET(10) }
+  const engine = {
+    getSettings: () => settings,
+    saveSettings: (s: unknown) => (settings = s as Settings),
+    poolDayPnl: () => o.dayPnl ?? 0,
+    groupMap: () => new Map(),
+  }
+  const auto = createAuto(db, ib, engine, { now: () => clock.t })
+  return { db, ib, auto, clock, settings: () => settings }
+}
+
+/**
+ * A gentle climb for 25 minutes from `h:m`, then a breakout minute on 2.5 times the volume, finished by the first bar
+ * of the next minute. Each minute is one 5-second bar. Leaves the clock 2 s after the breakout minute closed.
+ */
+function breakout(s: ReturnType<typeof setup>, symbol = 'AAA', h = 10, m = 0, quote: Quote = { bid: 10.39, ask: 10.4, last: 10.4 }) {
+  const start = ET(h, m)
+  for (let i = 0; i < 25; i++) {
+    const c = 10 + i * 0.01
+    s.clock.t = start + i * 60_000 + 1000
+    s.auto.onBar5(symbol, { t: start + i * 60_000, o: c, h: c + 0.02, l: c - 0.02, c, v: 100 })
+  }
+  s.clock.t = start + 25 * 60_000 + 1000
+  s.auto.onBar5(symbol, { t: start + 25 * 60_000, o: 10.3, h: 10.42, l: 10.25, c: 10.4, v: 250 })
+  s.clock.t = start + 26 * 60_000 + 1000
+  s.auto.onBar5(symbol, { t: start + 26 * 60_000, o: 10.4, h: 10.41, l: 10.39, c: 10.4, v: 20 })
+  s.auto.onQuote(symbol, quote)
+  s.clock.t = start + 26 * 60_000 + 2500
+}
+
+let k = 0
+const tid = () => `${(++k + 0xb00).toString(16).padStart(8, '0')}-0000-4000-8000-000000000000`
+function autoTrade(db: ReturnType<typeof openDb>, o: Partial<TradeRow>): TradeRow {
+  const t: TradeRow = { id: tid(), symbol: 'ZZZ', bot: MID, strategy: 'microBreakout', style: 'intraday', shares: 100, limit: 10, stop: 9.8, target: 10.3, orderIds: [91, 92, 93], openedAt: ET(10), day: DAY, status: 'open', exitNote: null, closedAt: null, timeExitSent: false, account: 'DU1', mode: 'auto', ...o }
+  db.addTrade(t)
+  return t
+}
+const held = (symbol: string, shares: number) => ({ symbol, shares, avgCost: 10, marketPrice: 10, marketValue: shares * 10, unrealized: 0 })
+
+describe('auto engine: entries', () => {
+  it('an enabled bot with a qualifying minute on a paper account sends one bracket', async () => {
+    const s = setup()
+    await s.auto.tick()
+    breakout(s)
+    await s.auto.tick()
+    expect(s.ib.sent).toHaveLength(1)
+    const b = s.ib.sent[0]
+    expect(b).toMatchObject({ symbol: 'AAA', swing: false, stop: 10.24, target: 10.64 })
+    expect(b.ref).toMatch(/^mt:auto:[0-9a-f]{8}$/)
+    expect(b.limit).toBe(10.41) // ask + 1 cent (0.1% is under a cent)
+    expect(b.shares).toBe(93) // $15 risk / $0.16
+    const [t] = s.db.activeTrades('auto')
+    expect(t).toMatchObject({ symbol: 'AAA', bot: MID, mode: 'auto', style: 'intraday', status: 'working', shares: 93 })
+    expect(b.ref).toBe(`mt:auto:${t.id.slice(0, 8)}`)
+    expect(s.auto.status().feed[0].msg).toMatch(/^PAPER/)
+    await s.auto.tick()
+    expect(s.ib.sent).toHaveLength(1) // a minute is evaluated once
+  })
+
+  it('nothing is sent while auto-bots are off', async () => {
+    const s = setup({ on: false })
+    breakout(s)
+    await s.auto.tick()
+    expect(s.ib.sent).toEqual([])
+    expect(s.auto.status().state).toBe('off')
+  })
+
+  it('nothing is sent when the gate fails: live, delayed data, after 3:45, kill switch', async () => {
+    const live = setup()
+    ;(live.ib.state as { paper: boolean }).paper = false
+    breakout(live)
+    await live.auto.tick()
+    expect(live.ib.sent).toEqual([])
+    expect(live.auto.status()).toMatchObject({ state: 'paused', reason: expect.stringMatching(/live/i) })
+
+    const delayed = setup()
+    breakout(delayed, 'AAA', 10, 0, { bid: null, ask: null, last: null })
+    await delayed.auto.tick()
+    expect(delayed.ib.sent).toEqual([])
+    expect(delayed.auto.status().reason).toMatch(/real-time/)
+
+    const late = setup()
+    breakout(late, 'AAA', 15, 20) // breakout minute 3:45, read at 3:46
+    await late.auto.tick()
+    expect(late.ib.sent).toEqual([])
+
+    const halted = setup({ tweak: (x) => void (x.halted = true) })
+    breakout(halted)
+    await halted.auto.tick()
+    expect(halted.ib.sent).toEqual([])
+  })
+
+  it('one entry per symbol per minute, even when two bots fire', async () => {
+    const s = setup({ bots: [MID, PENNY], lists: { 'a-mid': ['AAA'], 'a-penny': ['AAA'] } })
+    breakout(s)
+    await s.auto.tick()
+    expect(s.ib.sent).toHaveLength(1)
+  })
+
+  it('a setup that cannot clear fees is counted, not sent', async () => {
+    const s = setup({ tweak: (x) => void (x.auto.limits.minNet = 100) })
+    breakout(s)
+    await s.auto.tick()
+    expect(s.ib.sent).toEqual([])
+    expect(s.auto.status().skipped.fees).toBe(1)
+  })
+
+  it('20 trades in the last hour pause new entries', async () => {
+    const s = setup()
+    for (let i = 0; i < 20; i++) autoTrade(s.db, { symbol: `S${i}`, status: 'cancelled', openedAt: ET(10, 5), closedAt: ET(10, 6) })
+    breakout(s)
+    await s.auto.tick()
+    expect(s.ib.sent).toEqual([])
+    expect(s.auto.status().skipped.limits).toBe(1)
+  })
+
+  it('a losing close pauses that symbol for 15 minutes', async () => {
+    const recent = setup()
+    const t = autoTrade(recent.db, { symbol: 'AAA', status: 'closed', closedAt: ET(10, 20) })
+    recent.db.addFill({ execId: 'b1', tradeId: t.id, side: 'BUY', shares: 100, price: 10, at: ET(10, 10), commission: 1 })
+    recent.db.addFill({ execId: 's1', tradeId: t.id, side: 'SELL', shares: 100, price: 9.8, at: ET(10, 20), commission: 1 })
+    breakout(recent) // read at 10:26
+    await recent.auto.tick()
+    expect(recent.ib.sent).toEqual([])
+
+    const older = setup()
+    const u = autoTrade(older.db, { symbol: 'AAA', status: 'closed', closedAt: ET(10, 5) })
+    older.db.addFill({ execId: 'b2', tradeId: u.id, side: 'BUY', shares: 100, price: 10, at: ET(10, 1), commission: 1 })
+    older.db.addFill({ execId: 's2', tradeId: u.id, side: 'SELL', shares: 100, price: 9.8, at: ET(10, 5), commission: 1 })
+    breakout(older)
+    await older.auto.tick()
+    expect(older.ib.sent).toHaveLength(1)
+  })
+})
+
+describe('auto engine: exits and stops', () => {
+  it('the daily loss stop sells once and stays off', async () => {
+    const s = setup({ dayPnl: -150, lists: { 'a-mid': ['AAA'] } })
+    autoTrade(s.db, { symbol: 'BBB' })
+    ;(s.ib.state as { positions: unknown[] }).positions = [held('BBB', 100)]
+    s.clock.t = ET(11)
+    await s.auto.tick()
+    expect(s.ib.sold).toEqual([['BBB', 100, expect.stringMatching(/^mt:auto:[0-9a-f]{8}:close$/)]])
+    await s.auto.tick()
+    expect(s.ib.sold).toHaveLength(1)
+    expect(s.auto.status()).toMatchObject({ state: 'paused', reason: expect.stringMatching(/daily loss stop/) })
+    breakout(s, 'AAA', 11, 0)
+    await s.auto.tick()
+    expect(s.ib.sent).toEqual([])
+    // A restart the same day remembers it.
+    const again = createAuto(s.db, s.ib, { getSettings: s.settings, saveSettings: s.settings, poolDayPnl: () => 0, groupMap: () => new Map() }, { now: () => ET(11, 30) })
+    await again.tick()
+    expect(again.status().reason).toMatch(/daily loss stop/)
+  })
+
+  it('the time stop sells at market after the hold limit', async () => {
+    const s = setup()
+    const t = autoTrade(s.db, { symbol: 'BBB', openedAt: ET(10) })
+    ;(s.ib.state as { positions: unknown[] }).positions = [held('BBB', 100)]
+    s.clock.t = ET(10, 19)
+    await s.auto.tick()
+    expect(s.ib.sold).toEqual([])
+    s.clock.t = ET(10, 20, 30)
+    await s.auto.tick()
+    expect(s.ib.sold).toEqual([['BBB', 100, `mt:auto:${t.id.slice(0, 8)}:close`]])
+    expect(s.ib.cancelled).toEqual(expect.arrayContaining([92, 93]))
+    expect(s.db.activeTrades('auto')[0]).toMatchObject({ timeExitSent: true })
+    await s.auto.tick()
+    expect(s.ib.sold).toHaveLength(1)
+  })
+
+  it('sells an open auto trade at 3:55', async () => {
+    const s = setup({ tweak: (x) => void (x.auto.limits.holdMin = 60) })
+    autoTrade(s.db, { symbol: 'BBB', openedAt: ET(15, 30) })
+    ;(s.ib.state as { positions: unknown[] }).positions = [held('BBB', 100)]
+    s.clock.t = ET(15, 55, 5)
+    await s.auto.tick()
+    expect(s.ib.sold).toHaveLength(1)
+  })
+
+  it('stopAll sells every auto position and cancels auto entries', async () => {
+    const s = setup()
+    autoTrade(s.db, { symbol: 'BBB' })
+    autoTrade(s.db, { symbol: 'CCC', status: 'working', orderIds: [71, 72, 73] })
+    ;(s.ib.state as { positions: unknown[] }).positions = [held('BBB', 100)]
+    expect(await s.auto.stopAll('Stopped from the Auto tab')).toBe(1)
+    expect(s.ib.sold.map((x) => x[0])).toEqual(['BBB'])
+    expect(s.ib.cancelled).toEqual(expect.arrayContaining([71]))
+  })
+})
+
+describe('auto engine: streams', () => {
+  it("streams today's list symbols and the held ones, at most 20, held first", async () => {
+    const list = Array.from({ length: 25 }, (_, i) => `L${String(i).padStart(2, '0')}`)
+    const s = setup({ lists: { 'a-mid': list } })
+    autoTrade(s.db, { symbol: 'HELD1' })
+    autoTrade(s.db, { symbol: 'HELD2', status: 'working' })
+    await s.auto.tick()
+    expect(s.ib.streamed).toHaveLength(20)
+    expect(s.ib.streamed.slice(0, 2).sort()).toEqual(['HELD1', 'HELD2'])
+    expect(s.auto.status().symbols).toHaveLength(20)
+  })
+
+  it('a dropped symbol is unsubscribed; a new one subscribed', async () => {
+    const s = setup({ lists: { 'a-mid': ['AAA', 'BBB'] } })
+    await s.auto.tick()
+    s.db.saveAutoList(DAY, 'a-mid', ['BBB', 'CCC'])
+    await s.auto.tick()
+    expect(s.ib.streamed).toEqual(['AAA', 'BBB', 'CCC'])
+    expect(s.ib.unsubscribed).toEqual(['AAA'])
+  })
+
+  it('resubscribes once after a reconnect', async () => {
+    const s = setup()
+    await s.auto.tick()
+    ;(s.ib.state as { status: string }).status = 'off'
+    await s.auto.tick()
+    ;(s.ib.state as { status: string }).status = 'connected'
+    await s.auto.tick()
+    await s.auto.tick()
+    expect(s.ib.streamed).toEqual(['AAA', 'AAA'])
+  })
+
+  it('picks up open auto trades after a restart', async () => {
+    const s = setup({ on: false, lists: {} })
+    autoTrade(s.db, { symbol: 'BBB' })
+    await s.auto.tick()
+    expect(s.ib.streamed).toEqual(['BBB'])
+  })
+})

@@ -52,9 +52,29 @@ describe('engine: groups', () => {
     const asked: DailyScan[] = []
     const e = createEngine(db, fakeIb({ connected: true, scan: async (s) => (asked.push(s), ['aaa', 'BBB', 'bad symbol!']) }))
     await e.rebuildDaily(AT_936)
-    expect(asked.map((s) => s.scanCode).sort()).toEqual(['HOT_BY_VOLUME', 'TOP_OPEN_PERC_GAIN', 'TOP_PERC_GAIN'])
+    expect(asked.map((s) => s.scanCode).sort()).toEqual(['HOT_BY_VOLUME', 'HOT_BY_VOLUME', 'HOT_BY_VOLUME', 'TOP_OPEN_PERC_GAIN', 'TOP_PERC_GAIN'])
     expect(db.getGroup('d-gainers')).toMatchObject({ symbols: ['AAA', 'BBB'], refreshedAt: AT_936, note: null })
     expect(db.dailyList('d-gainers', '2026-12-01')).toEqual(['AAA', 'BBB'])
+  })
+
+  it('builds the two auto lists, saves them by day and ignores wash-sale blocks for them', async () => {
+    const db = openDb(':memory:')
+    // PENA lost money on an approval trade yesterday: blocked for approval lists, not for auto ones.
+    db.addTrade({ id: 'ab000001-0000-4000-8000-000000000000', symbol: 'PENA', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 10, limit: 10, stop: 9, target: 12, orderIds: [], openedAt: AT_936 - 2 * 864e5, day: '2026-11-29', status: 'closed', exitNote: null, closedAt: AT_936 - 864e5, timeExitSent: false, account: '', mode: 'approval' })
+    db.addFill({ execId: 'w1', tradeId: 'ab000001-0000-4000-8000-000000000000', side: 'BUY', shares: 10, price: 10, at: AT_936 - 2 * 864e5, commission: 1 })
+    db.addFill({ execId: 'w2', tradeId: 'ab000001-0000-4000-8000-000000000000', side: 'SELL', shares: 10, price: 9, at: AT_936 - 864e5, commission: 1 })
+    const asked: DailyScan[] = []
+    const e = createEngine(db, fakeIb({ connected: true, scan: async (s) => (asked.push(s), s.belowPrice <= 5 ? ['PENA', 'PENB'] : s.belowPrice <= 30 ? ['MIDA'] : ['PENA', 'XYZ']) }))
+    e.saveSettings({ ...e.getSettings(), avoidWashSales: true })
+    await e.rebuildDaily(AT_936)
+    expect(asked).toEqual(expect.arrayContaining([
+      { scanCode: 'HOT_BY_VOLUME', abovePrice: 1, belowPrice: 5, aboveVolume: 2_000_000, rows: 10 },
+      { scanCode: 'HOT_BY_VOLUME', abovePrice: 10, belowPrice: 30, aboveVolume: 1_000_000, rows: 10 },
+    ]))
+    expect(db.autoListsOn('2026-12-01')).toEqual({ 'a-penny': ['PENA', 'PENB'], 'a-mid': ['MIDA'] })
+    expect(db.getGroup('d-volume')?.symbols).toEqual(['XYZ'])
+    expect(db.getGroup('a-penny')).toMatchObject({ kind: 'daily', name: 'Auto: busy $1 to $5' })
+    expect(db.getGroup('a-mid')).toMatchObject({ kind: 'daily', name: 'Auto: busy $10 to $30' })
   })
 
   it('keeps the last daily list when TWS is not connected', async () => {

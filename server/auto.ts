@@ -1,0 +1,286 @@
+import { randomUUID } from 'node:crypto'
+import { AUTO_LISTS, autoBlocks, autoGate, entryCheck, type AutoListId, type AutoState } from '../src/core/auto.ts'
+import { MinuteBars } from '../src/core/autoBars.ts'
+import { autoStrategy } from '../src/core/autoStrategies.ts'
+import { et } from '../src/core/indicators.ts'
+import { tradeResult } from '../src/core/pnl.ts'
+import type { Bar } from '../src/core/types.ts'
+import type { Db, TradeRow } from './db.ts'
+import { marketClock, type Engine } from './engine.ts'
+import type { Ib } from './ib.ts'
+
+export type Quote = { bid: number | null; ask: number | null; last: number | null }
+type Skip = 'fees' | 'spread' | 'size' | 'limits'
+export interface AutoStatus {
+  state: 'running' | 'paused' | 'off'
+  reason: string | null
+  symbols: string[]
+  skipped: Record<Skip, number>
+  today: { trades: number; lastHour: number; pnl: number; open: number; inPositions: number }
+  dayTrades: { used: number; left: number } | null
+  feed: { at: number; msg: string }[]
+}
+
+/** Most symbols streamed at once: 20 real-time bar streams plus 20 quote lines stay inside IBKR's default 100 lines. */
+const MAX_STREAMS = 20
+/** A minute is read this long after it closes. */
+const READ_AFTER_MS = 2_000
+/** Real-time data counts as flowing while a real bid or ask arrived within this long. */
+const REALTIME_MS = 30_000
+const CLOSE_ALL_MIN = 15 * 60 + 55
+const FEED_MAX = 50
+const STOPPED_KEY = 'autoStoppedOn'
+
+const round2 = (v: number) => Math.round(v * 100) / 100
+const money = (v: number) => `$${v.toFixed(2)}`
+const refOf = (t: Pick<TradeRow, 'id'>) => `mt:auto:${t.id.slice(0, 8)}`
+
+/**
+ * The auto-bots: they stream real-time bars for today's two auto lists, build 1-minute bars, run each enabled bot's
+ * strategy 2 s after a minute closes and send the entries that pass the gate, the auto limits and the fee check, with
+ * no approval step. Exits: the bracket's stop and target, a time stop after the hold limit, everything at 3:55 pm, and
+ * everything when the auto daily loss stop is reached. The approval engine keeps their trades in step with TWS.
+ */
+export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 'saveSettings' | 'poolDayPnl' | 'groupMap'>, opts: { now?: () => number } = {}) {
+  const now = opts.now ?? Date.now
+  const series = new Map<string, MinuteBars>()
+  const quotes = new Map<string, Quote>()
+  const subs = new Map<string, () => void>()
+  /** Symbol → start of the finished minute waiting to be read. */
+  const pending = new Map<string, number>()
+  let realtimeAt = 0
+  let skipped: Record<Skip, number> = { fees: 0, spread: 0, size: 0, limits: 0 }
+  let skippedDay = ''
+  const feed: { at: number; msg: string }[] = []
+  let gateReason: string | null = null
+
+  const note = (msg: string, level: 'info' | 'warn' | 'error' | 'order' = 'order') => {
+    feed.unshift({ at: now(), msg })
+    feed.length = Math.min(feed.length, FEED_MAX)
+    db.log(level, `Auto: ${msg}`)
+  }
+  const tag = () => (ib.state.paper ? 'PAPER' : 'LIVE')
+  const active = () => db.activeTrades('auto')
+  const heldShares = (symbol: string) => ib.state.positions.find((p) => p.symbol === symbol && p.shares > 0)?.shares ?? 0
+  const cancelAll = (ids: number[]) => {
+    for (const id of ids) {
+      try {
+        ib.cancel(id)
+      } catch {
+        /* already done */
+      }
+    }
+  }
+  /** Cancels a trade's orders and sells what it holds at market; true when something was sold. */
+  async function closeTrade(t: TradeRow, why: string): Promise<boolean> {
+    cancelAll(t.orderIds)
+    const n = Math.min(heldShares(t.symbol), t.shares)
+    if (n > 0) await ib.sellMarket(t.symbol, n, `${refOf(t)}:close`)
+    db.updateTrade(t.id, { timeExitSent: true, exitNote: why })
+    note(`${tag()} ${t.symbol}: ${why}; ${n > 0 ? `sold ${n} at market` : 'entry cancelled'}`)
+    return n > 0
+  }
+
+  /** Sells every auto position at market and cancels auto entries; returns how many positions were sold. */
+  async function stopAll(why: string): Promise<number> {
+    let sold = 0
+    for (const t of active()) if (await closeTrade(t, why)) sold++
+    return sold
+  }
+
+  // ---- Data
+  function onBar5(symbol: string, b: Bar) {
+    let s = series.get(symbol)
+    if (!s) series.set(symbol, (s = new MinuteBars()))
+    const done = s.push(b)
+    if (done) pending.set(symbol, done.t)
+  }
+  function onQuote(symbol: string, q: Quote) {
+    quotes.set(symbol, q)
+    if (q.bid != null || q.ask != null) realtimeAt = now()
+  }
+
+  /** Held and working auto symbols first, then today's lists, at most 20; list symbols only while auto-bots are on. */
+  function wanted(day: string, on: boolean): string[] {
+    const out = [...new Set(active().map((t) => t.symbol))]
+    if (on) {
+      const lists = db.autoListsOn(day)
+      for (const l of AUTO_LISTS) for (const s of lists[l] ?? []) if (!out.includes(s)) out.push(s)
+    }
+    const held = new Set(active().map((t) => t.symbol)).size
+    return out.slice(0, Math.max(MAX_STREAMS, held))
+  }
+
+  function syncStreams(want: string[]) {
+    for (const [s, off] of subs)
+      if (!want.includes(s)) {
+        off()
+        subs.delete(s)
+        series.delete(s)
+        quotes.delete(s)
+        pending.delete(s)
+      }
+    for (const s of want) {
+      if (subs.has(s)) continue
+      try {
+        subs.set(s, ib.stream(s, { bar5: (b) => onBar5(s, b), quote: (q) => onQuote(s, q), error: (e) => note(`${s} data: ${e.message}`, 'warn') }))
+      } catch (e) {
+        note(`${s} data: ${(e as Error).message}`, 'warn')
+        continue
+      }
+      void ib
+        .history1m(s)
+        .then((hist) => {
+          if (!hist.length || !subs.has(s)) return
+          let m = series.get(s)
+          if (!m) series.set(s, (m = new MinuteBars()))
+          // Minutes already built from the stream are kept; history fills in before them.
+          const have = m.bars()
+          m.seed(have.length ? [...hist.filter((b) => b.t < have[0].t), ...have] : hist)
+        })
+        .catch((e) => note(`${s} history: ${(e as Error).message}`, 'warn'))
+    }
+  }
+  function dropStreams() {
+    for (const off of subs.values()) {
+      try {
+        off()
+      } catch {
+        /* the connection is gone */
+      }
+    }
+    subs.clear()
+  }
+
+  // ---- Limits
+  function counts(t: number) {
+    const day = marketClock(t).day
+    const today = db.allTrades().filter((x) => x.mode === 'auto' && x.day === day)
+    const open = active()
+    const price = (sym: string) => ib.state.positions.find((p) => p.symbol === sym)?.marketPrice ?? null
+    return {
+      tradesToday: today.length,
+      tradesLastHour: today.filter((x) => x.openedAt > t - 3600_000).length,
+      open: open.length,
+      inPositions: open.reduce((a, x) => a + x.shares * (price(x.symbol) ?? x.limit), 0),
+    }
+  }
+  /** Symbols with a losing auto trade closed within the pause, and when each pause ends. */
+  function pausedSymbols(t: number, pauseMin: number): Map<string, number> {
+    const out = new Map<string, number>()
+    if (!pauseMin) return out
+    const recent = db.allTrades().filter((x) => x.mode === 'auto' && x.status === 'closed' && (x.closedAt ?? 0) > t - pauseMin * 60_000)
+    const fills = db.fillsFor(recent.map((x) => x.id))
+    for (const x of recent) {
+      const r = tradeResult(fills.get(x.id) ?? [])
+      if (r.realized != null && r.realized < 0) out.set(x.symbol, Math.max(out.get(x.symbol) ?? 0, x.closedAt! + pauseMin * 60_000))
+    }
+    return out
+  }
+  const stoppedOn = () => db.getSetting<string>(STOPPED_KEY)
+
+  // ---- Entries
+  async function enter(symbol: string, minute: number, t: number) {
+    const s = engine.getSettings()
+    const a = s.auto
+    const bars = series.get(symbol)?.bars() ?? []
+    if (!bars.length || bars[bars.length - 1].t !== minute) return
+    const lists = db.autoListsOn(marketClock(t).day)
+    const busy = () => new Set([...db.activeTrades().map((x) => x.symbol), ...ib.state.positions.filter((p) => p.shares > 0).map((p) => p.symbol), ...ib.state.orders.filter((o) => !/Filled|Cancel/i.test(o.status)).map((o) => o.symbol)])
+    for (const [botId, bot] of Object.entries(a.bots)) {
+      if (!bot.enabled || !(lists[bot.list] ?? []).includes(symbol)) continue
+      const strat = autoStrategy(bot.strategy)
+      const sig = strat?.evaluate(bars, bars.length - 1, bot.params)
+      if (!sig) continue
+      const c = counts(t)
+      const st: AutoState = { ...c, dayPnl: engine.poolDayPnl('auto', t), stoppedToday: stoppedOn() === marketClock(t).day }
+      if (autoBlocks(st, a.limits).length) {
+        skipped.limits++
+        continue
+      }
+      if (busy().has(symbol)) continue
+      if ((pausedSymbols(t, a.limits.pauseMin).get(symbol) ?? 0) > t) continue
+      const q = quotes.get(symbol)
+      const check = q?.bid != null && q.ask != null ? entryCheck({ ...sig, bid: q.bid, ask: q.ask, list: bot.list as AutoListId }, a.limits.maxTotal - c.inPositions, a, bot.sizeMult) : ({ ok: false, reason: 'spread', shares: 0, net: 0 } as const)
+      if (!check.ok) {
+        skipped[check.reason ?? 'spread']++
+        continue
+      }
+      const ask = q!.ask!
+      const limit = round2(ask + Math.max(ask * 0.001, 0.01))
+      const stop = Math.floor(sig.stop * 100) / 100
+      const target = round2(sig.target)
+      const id = randomUUID()
+      const ref = refOf({ id })
+      try {
+        const orderIds = await ib.placeBracket({ symbol, shares: check.shares, limit, stop, target, swing: false, ref })
+        db.addTrade({ id, symbol, bot: botId, strategy: bot.strategy, style: 'intraday', shares: check.shares, limit, stop, target, orderIds, openedAt: t, day: marketClock(t).day, status: 'working', exitNote: null, closedAt: null, timeExitSent: false, account: ib.state.account ?? '', mode: 'auto' })
+        note(`${tag()} ${bot.name}: buy ${check.shares} ${symbol} at up to ${money(limit)}, stop ${money(stop)}, target ${money(target)} (aims for ${money(check.net)} after fees). ${sig.why.join('; ')}`)
+      } catch (e) {
+        note(`${bot.name}: ${symbol} order failed: ${(e as Error).message}`, 'error')
+      }
+    }
+  }
+
+  // ---- The loop
+  let wasConnected = false
+  async function tick() {
+    const t = now()
+    const s = engine.getSettings()
+    const a = s.auto
+    const clock = marketClock(t)
+    const { min, dow } = et(t)
+    if (skippedDay !== clock.day) {
+      skippedDay = clock.day
+      skipped = { fees: 0, spread: 0, size: 0, limits: 0 }
+    }
+    const connected = ib.state.status === 'connected'
+    if (!connected) {
+      if (wasConnected) dropStreams()
+      wasConnected = false
+      gateReason = 'Not connected to TWS.'
+      return
+    }
+    wasConnected = true
+    syncStreams(wanted(clock.day, a.on))
+
+    // Exits run whatever the switches say: they close trades already made.
+    if (stoppedOn() !== clock.day && engine.poolDayPnl('auto', t) <= -a.limits.dailyLoss) {
+      db.putSetting(STOPPED_KEY, clock.day)
+      note(`Daily loss stop (${money(a.limits.dailyLoss)}) reached: selling every auto position; auto-bots are off until tomorrow`, 'warn')
+      await stopAll('Auto daily loss stop')
+    }
+    for (const x of active()) {
+      if (x.timeExitSent) continue
+      if (clock.open && min >= CLOSE_ALL_MIN) await closeTrade(x, 'Closed at 3:55 pm (auto-bot)')
+      else if (x.status === 'open' && t - x.openedAt >= a.limits.holdMin * 60_000) await closeTrade(x, `Time stop: held ${a.limits.holdMin} min`)
+    }
+
+    const gate = autoGate({ paper: ib.state.paper, liveUnlocked: s.liveUnlocked, autoLive: a.live, netLiq: ib.state.netLiq, halted: s.halted, connected, realtime: t - realtimeAt < REALTIME_MS, etMin: min, weekday: dow >= 1 && dow <= 5 })
+    gateReason = !a.on ? null : stoppedOn() === clock.day ? `The auto daily loss stop (${money(a.limits.dailyLoss)}) was reached: auto-bots are off until tomorrow.` : gate
+    const due = [...pending].filter(([, m]) => t >= m + 60_000 + READ_AFTER_MS)
+    for (const [symbol] of due) pending.delete(symbol)
+    if (!a.on || gateReason) return
+    for (const [symbol, m] of due) await enter(symbol, m, t)
+  }
+
+  function status(): AutoStatus {
+    const t = now()
+    const s = engine.getSettings()
+    const c = counts(t)
+    const live = !ib.state.paper && ib.state.netLiq != null && ib.state.netLiq < 25_000
+    const used = live ? db.dayTradesSince(new Date(t - 7 * 864e5).toISOString().slice(0, 10)) + db.dayTradesSince(new Date(t - 7 * 864e5).toISOString().slice(0, 10), 'auto') : 0
+    return {
+      state: !s.auto.on ? 'off' : gateReason ? 'paused' : 'running',
+      reason: s.auto.on ? gateReason : null,
+      symbols: [...subs.keys()],
+      skipped: { ...skipped },
+      today: { trades: c.tradesToday, lastHour: c.tradesLastHour, pnl: engine.poolDayPnl('auto', t), open: c.open, inPositions: Math.round(c.inPositions) },
+      dayTrades: live ? { used, left: Math.max(0, 3 - used) } : null,
+      feed: [...feed],
+    }
+  }
+
+  return { tick, onBar5, onQuote, stopAll, status }
+}
+export type Auto = ReturnType<typeof createAuto>

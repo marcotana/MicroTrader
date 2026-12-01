@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { strategyById, strategyParams } from '../src/core/strategies.ts'
 import { CLOSE_MIN, OPEN_MIN, et, sessionVwap } from '../src/core/indicators.ts'
 import { checkOrder, proposalExpiry, sizeShares } from '../src/core/risk.ts'
-import { DAILY_SEEDS, INDEX_SOURCES, SECTORS, TOP_SIZES, checkBudget, cleanSymbols, intradayLoad, rankByDollarVolume, resolveUniverse, sectorGroupId, type DailyScan, type Group, type TopSpec, type Universe } from '../src/core/groups.ts'
+import { DAILY_SEEDS, INDEX_SOURCES, isAutoList, SECTORS, TOP_SIZES, checkBudget, cleanSymbols, intradayLoad, rankByDollarVolume, resolveUniverse, sectorGroupId, type DailyScan, type Group, type TopSpec, type Universe } from '../src/core/groups.ts'
 import { MARKET_SYMBOL, MY_WATCHLIST, START_WATCHLIST, botName, cleanSettings, migrateLegacy, type BotSettings, type Settings } from '../src/core/settings.ts'
 import { emptyPnl, summarize, tradeResult, type BotPnl, type TradeResult } from '../src/core/pnl.ts'
 import { WINDOW_LABEL, capUses, inMarket, spentSince, washBlocks, windowEnd, windowKey, windowLoss, windowStart, type CapUse, type LimitTrade } from '../src/core/limits.ts'
@@ -1292,8 +1292,10 @@ export function createEngine(
       if (ib.state.status === 'connected') {
         try {
           // Extra rows, so stocks the wash-sale rule blocks are replaced by the next ones and the list keeps its size.
-          const blocked = blockedSymbols(now)
-          symbols = cleanSymbols(await ib.scan({ ...g.scan, rows: g.scan.rows + 10 }))
+          // The auto lists skip that: wash-sale blocks don't apply to auto-bots.
+          const auto = isAutoList(g.id)
+          const blocked = auto ? new Map() : blockedSymbols(now)
+          symbols = cleanSymbols(await ib.scan({ ...g.scan, rows: g.scan.rows + (auto ? 0 : 10) }))
             .filter((x) => !blocked.has(x))
             .slice(0, g.scan.rows)
           if (!symbols.length) reason = 'the scanner returned no stocks'
@@ -1304,6 +1306,7 @@ export function createEngine(
       if (symbols.length) {
         db.putGroup({ ...g, symbols, refreshedAt: now, note: null })
         db.putDailyList(g.id, clock.day, symbols)
+        if (isAutoList(g.id)) db.saveAutoList(clock.day, g.id, symbols)
       } else {
         const since = g.refreshedAt ? `showing the list from ${et(g.refreshedAt).day}` : 'no list yet'
         db.putGroup({ ...g, note: `TWS scanner unavailable at ${clock.label} (${reason}); ${since}` })
