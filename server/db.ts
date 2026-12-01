@@ -31,6 +31,11 @@ export interface ProposalRow {
   status: 'open' | 'approved' | 'rejected' | 'expired' | 'blocked' | 'failed'
   note: string | null
   decidedAt: number | null
+  /**
+   * A buy (a bot's entry: a bracket order) or a sell (a bot's exit rule fired on shares you bought outside the app:
+   * sold at market once you approve). Buy when not given.
+   */
+  kind?: 'buy' | 'sell'
 }
 
 export interface TradeRow {
@@ -106,6 +111,7 @@ export const MIGRATIONS = [
   `ALTER TABLE trades ADD COLUMN mode TEXT NOT NULL DEFAULT 'approval';
    CREATE TABLE auto_lists (day TEXT NOT NULL, list TEXT NOT NULL, symbols TEXT NOT NULL, PRIMARY KEY (day, list));
    CREATE TABLE auto_backtests (bot TEXT PRIMARY KEY, at INTEGER NOT NULL, net REAL NOT NULL, gross REAL NOT NULL, fees REAL NOT NULL, trades INTEGER NOT NULL, wins INTEGER NOT NULL, worst_day REAL NOT NULL, fallback_days INTEGER NOT NULL);`,
+  `ALTER TABLE proposals ADD COLUMN kind TEXT NOT NULL DEFAULT 'buy';`,
 ]
 
 type Raw = Record<string, unknown>
@@ -127,6 +133,7 @@ const prop = (r: Raw): ProposalRow => ({
   status: r.status as ProposalRow['status'],
   note: (r.note as string) ?? null,
   decidedAt: r.decided_at == null ? null : Number(r.decided_at),
+  kind: r.kind === 'sell' ? 'sell' : 'buy',
 })
 const group = (r: Raw): Group => ({
   id: String(r.id),
@@ -224,8 +231,8 @@ export function openDb(path: string) {
     },
 
     addProposal(p: ProposalRow) {
-      db.prepare('INSERT INTO proposals (id, created_at, expires_at, symbol, bot, strategy, style, bar_t, entry, stop, target, shares, why, source, status, note, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
-        p.id, p.createdAt, p.expiresAt, p.symbol, p.bot, p.strategy, p.style, p.barT, p.entry, p.stop, p.target, p.shares, JSON.stringify(p.why), p.source, p.status, p.note, p.decidedAt,
+      db.prepare('INSERT INTO proposals (id, created_at, expires_at, symbol, bot, strategy, style, bar_t, entry, stop, target, shares, why, source, status, note, decided_at, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        p.id, p.createdAt, p.expiresAt, p.symbol, p.bot, p.strategy, p.style, p.barT, p.entry, p.stop, p.target, p.shares, JSON.stringify(p.why), p.source, p.status, p.note, p.decidedAt, p.kind ?? 'buy',
       )
     },
     /** Whether this bot already proposed this symbol off this bar (one proposal per signal). */

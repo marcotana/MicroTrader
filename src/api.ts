@@ -1,3 +1,4 @@
+import type { PortfolioRow } from './core/portfolio'
 import { reactive } from 'vue'
 import type { BtPeriod, BtStats, BtTrade } from './core/backtest'
 import type { Group } from './core/groups'
@@ -23,6 +24,8 @@ export interface Proposal {
   source: string
   status: string
   note: string | null
+  /** buy: a bot's entry; sell: a bot's exit rule fired on shares you bought outside the app */
+  kind: 'buy' | 'sell'
 }
 export interface Trade {
   id: string
@@ -52,7 +55,7 @@ export interface IbView {
   dayPnl: number | null
   unrealized: number | null
   positions: { symbol: string; shares: number; avgCost: number; marketPrice: number | null; marketValue: number | null; unrealized: number | null }[]
-  orders: { orderId: number; parentId: number; symbol: string; action: string; type: string; qty: number; limit: number | null; stop: number | null; status: string; filled: number }[]
+  orders: { orderId: number; parentId: number; symbol: string; action: string; type: string; qty: number; limit: number | null; stop: number | null; status: string; filled: number; ref: string }[]
   error: string | null
 }
 export interface PnlView {
@@ -113,6 +116,10 @@ export interface AppState {
   autoBacktests: Record<string, AutoBacktestRow>
   /** The auto backtest running now, if any */
   autoBacktesting: { bot: string; done: number; total: number } | null
+  /** Positions split between the app's trades and your own shares, with their working orders */
+  portfolio: PortfolioRow[]
+  /** Your stocks a bot watches: symbol to bot id */
+  ownWatch: Record<string, string>
 }
 export interface AutoStatus {
   state: 'running' | 'paused' | 'off'

@@ -9,6 +9,7 @@ export const PAGES = {
   news: ['outlook', 'headlines', 'skipped'],
   advisor: [],
   trades: ['trades', 'log'],
+  portfolio: ['positions', 'orders'],
   settings: ['limits', 'rules', 'news', 'scanning', 'connection', 'advisor'],
 } as const satisfies Record<string, readonly string[]>
 export type PageId = keyof typeof PAGES

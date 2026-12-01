@@ -11,6 +11,7 @@ import BacktestView from './views/BacktestView.vue'
 import NewsView from './views/NewsView.vue'
 import AdvisorView from './views/AdvisorView.vue'
 import TradesView from './views/TradesView.vue'
+import PortfolioView from './views/PortfolioView.vue'
 import SettingsView from './views/SettingsView.vue'
 
 const tabs = [
@@ -23,6 +24,7 @@ const tabs = [
   { id: 'news', label: 'News' },
   { id: 'advisor', label: 'Advisor' },
   { id: 'trades', label: 'Trades & log' },
+  { id: 'portfolio', label: 'Portfolio' },
   { id: 'settings', label: 'Settings' },
 ] as const
 // The page and sub-tab live in the location hash (#settings/rules), so reload and Back return to them.
@@ -115,6 +117,7 @@ async function act(path: string, body: unknown = {}) {
       <NewsView v-else-if="tab === 'news'" :sub="sub!" @sub="setSub" />
       <AdvisorView v-else-if="tab === 'advisor'" />
       <TradesView v-else-if="tab === 'trades'" :sub="sub!" @sub="setSub" />
+      <PortfolioView v-else-if="tab === 'portfolio'" :sub="sub!" @sub="setSub" />
       <SettingsView v-else-if="tab === 'settings'" :act="act" :sub="sub!" @sub="setSub" />
     </template>
     <p class="muted small foot">

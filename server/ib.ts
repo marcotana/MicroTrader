@@ -66,6 +66,23 @@ export function bracketOrders(b: Bracket, id: number, account: string): [Order, 
   return [parent, take, stop]
 }
 
+/** A stop and a target on shares already held, placed from the app. */
+export interface OcaExit {
+  symbol: string
+  shares: number
+  stop: number
+  target: number
+  ref: string
+}
+/** A stop sell and a limit sell in one OCA group (a fill of one cancels the other), good until cancelled. */
+export function ocaExitOrders(x: OcaExit, id: number, account: string): [Order, Order] {
+  const base: Partial<Order> = { account, action: OrderAction.SELL, totalQuantity: x.shares, orderRef: x.ref, tif: TimeInForce.GTC, ocaGroup: `mt-own-${id}`, ocaType: 1, outsideRth: false, transmit: true }
+  return [
+    { ...base, orderType: OrderType.STP, auxPrice: x.stop },
+    { ...base, orderType: OrderType.LMT, lmtPrice: x.target },
+  ]
+}
+
 type Quote = Pick<IbPosition, 'marketPrice' | 'marketValue' | 'unrealized'>
 /** Positions with the prices from the portfolio updates; TWS's positions list carries none of its own. */
 export function pricePositions(positions: IbPosition[], quotes: Map<string, Quote>): IbPosition[] {
@@ -357,6 +374,15 @@ export function createIb() {
     a.placeOrder(id, stock(symbol), { account: state.account ?? undefined, action: OrderAction.SELL, orderType: OrderType.MKT, totalQuantity: shares, tif: TimeInForce.DAY, orderRef: ref, transmit: true })
     return id
   }
+  async function placeOcaExit(x: OcaExit): Promise<number[]> {
+    const a = need()
+    if (!state.account) throw new Error('No account')
+    const id = await a.getNextValidOrderId()
+    const [stopO, take] = ocaExitOrders(x, id, state.account)
+    a.placeOrder(id, stock(x.symbol), stopO)
+    a.placeOrder(id + 1, stock(x.symbol), take)
+    return [id, id + 1]
+  }
   const cancel = (orderId: number) => need().cancelOrder(orderId)
   const cancelAll = () => need().cancelAllOrders()
 
@@ -400,6 +426,6 @@ export function createIb() {
     )
   }
 
-  return { state, connect, disconnect, bars, history1m, stream, price, placeBracket, modifyChildren, history1mWeek, sellMarket, cancel, cancelAll, scan, executions }
+  return { state, connect, disconnect, bars, history1m, stream, price, placeBracket, placeOcaExit, modifyChildren, history1mWeek, sellMarket, cancel, cancelAll, scan, executions }
 }
 export type Ib = ReturnType<typeof createIb>

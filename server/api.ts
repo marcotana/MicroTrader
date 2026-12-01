@@ -29,6 +29,9 @@ import { createAdvisor } from './advisor.ts'
  *   POST /api/proposals/:id/approve | /reject
  *   POST /api/halt | /api/resume | /api/flatten
  *   POST /api/trades/:id/close   {confirm: true}: cancels one trade's orders and sells its shares at market
+ *   PUT  /api/own/watch  {symbol, bot|null}: a bot's exit rule watches a stock you bought outside the app
+ *   POST /api/own/protect  {symbol, shares, stop, target, confirm: true}: a stop and target on your own shares
+ *   POST /api/orders/:id/cancel  {confirm: true}: cancels a working order of yours (not an app trade's)
  *   POST /api/backtest  {bot, params?, symbols?}
  *   GET  /api/news                         headlines, scores, the dial and its history, crypto mood
  *   POST /api/news/refresh                 read the feeds now
@@ -99,6 +102,8 @@ export function createApi(root: string) {
         return r ? [[id, r]] : []
       })),
       autoBacktesting: auto.backtestProgress(),
+      portfolio: engine.portfolio(),
+      ownWatch: engine.ownWatch(),
     }
   }
 
@@ -197,6 +202,21 @@ export function createApi(root: string) {
     if (path === '/flatten' && m === 'POST') {
       if (b.confirm !== true) return send(res, 400, { error: 'Confirm first' })
       await engine.flatten()
+      return send(res, 200, state())
+    }
+    if (path === '/own/watch' && m === 'PUT') {
+      engine.setOwnWatch(String(b.symbol ?? ''), typeof b.bot === 'string' && b.bot ? b.bot : null)
+      return send(res, 200, state())
+    }
+    if (path === '/own/protect' && m === 'POST') {
+      if (b.confirm !== true) return send(res, 400, { error: 'Confirm first' })
+      const r = await engine.protectOwn({ symbol: String(b.symbol ?? ''), shares: Number(b.shares), stop: Number(b.stop), target: Number(b.target) })
+      return send(res, 200, { result: r, ...state() })
+    }
+    const oc = path.match(/^\/orders\/(\d{1,10})\/cancel$/)
+    if (oc && m === 'POST') {
+      if (b.confirm !== true) return send(res, 400, { error: 'Confirm first' })
+      engine.cancelOwnOrder(Number(oc[1]))
       return send(res, 200, state())
     }
     const tc = path.match(/^\/trades\/([0-9a-f-]{36})\/close$/)

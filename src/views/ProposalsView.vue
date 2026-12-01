@@ -110,24 +110,29 @@ const age = (p: Proposal) => Math.round((Date.now() - p.createdAt) / 60000)
     <p v-if="!openProps.length" class="muted small">None right now. Intraday proposals expire after {{ s.settings.limits.proposalTtlMin }} minutes, because the price moves on; swing proposals stay open until 3:58 pm ET.</p>
     <article v-for="p in openProps" :key="p.id" class="card stack proposal">
       <div class="row">
-        <h3>{{ p.symbol }} <span class="muted small">· {{ botName(s.settings, p.bot, p.strategy) }} · {{ p.style }}</span></h3>
+        <h3>{{ p.symbol }} <span class="muted small">· {{ botName(s.settings, p.bot, p.strategy) }} · {{ p.kind === 'sell' ? 'your stock' : p.style }}</span></h3>
         <span class="small muted">{{ age(p) }} min ago</span>
       </div>
-      <div class="nums num">
+      <div v-if="p.kind === 'sell'" class="nums num">
+        <div><small class="muted">Sell (yours)</small><strong>{{ p.shares }} at market</strong><small class="muted">about {{ usd(p.shares * p.entry, 0) }}</small></div>
+        <div><small class="muted">Last price</small><strong>{{ usd(p.entry) }}</strong></div>
+      </div>
+      <div v-else class="nums num">
         <div><small class="muted">Buy</small><strong>{{ p.shares }} @ {{ usd(p.entry) }}</strong><small class="muted">{{ usd(p.shares * p.entry, 0) }}</small></div>
         <div><small class="muted">Stop</small><strong>{{ usd(p.stop) }}</strong><small class="loss">risk {{ usd(risk(p), 0) }}</small></div>
         <div><small class="muted">Target</small><strong>{{ usd(p.target) }}</strong><small class="gain">+{{ usd(reward(p), 0) }}</small></div>
       </div>
       <ul class="why small">
         <li v-for="(w, i) in p.why" :key="i">{{ w }}</li>
-        <li v-if="p.style === 'intraday'">Closed at market at 3:55 pm ET if neither the stop nor the target is hit</li>
+        <li v-if="p.kind !== 'sell' && p.style === 'intraday'">Closed at market at 3:55 pm ET if neither the stop nor the target is hit</li>
       </ul>
-      <p class="small muted">Bars from {{ p.source }}. The buy is a limit up to {{ s.settings.entryBufferPct }}% above the entry, with the stop and target attached.</p>
+      <p v-if="p.kind === 'sell'" class="small muted">Shares you bought outside the app. Approving sells them at market under your own reference; the kill switch doesn't block a sale. Open until the close.</p>
+      <p v-else class="small muted">Bars from {{ p.source }}. The buy is a limit up to {{ s.settings.entryBufferPct }}% above the entry, with the stop and target attached.</p>
       <div v-if="results[p.id] && !results[p.id].ok" class="note note--bad small" role="alert">
         <div v-for="(b, i) in results[p.id].blocks" :key="i">{{ b }}</div>
       </div>
       <div class="row">
-        <button class="btn btn--primary" :disabled="pending === p.id || s.settings.halted" @click="approve(p)">{{ pending === p.id ? 'Checking…' : 'Approve and send' }}</button>
+        <button class="btn btn--primary" :disabled="pending === p.id || (p.kind !== 'sell' && s.settings.halted)" @click="approve(p)">{{ pending === p.id ? 'Checking…' : p.kind === 'sell' ? 'Approve and sell' : 'Approve and send' }}</button>
         <button class="btn" @click="reject(p)">Skip</button>
       </div>
     </article>
@@ -145,7 +150,7 @@ const age = (p: Proposal) => Math.round((Date.now() - p.createdAt) / 60000)
             <td>{{ time(p.createdAt) }}</td>
             <td>{{ p.symbol }}</td>
             <td>{{ botName(s.settings, p.bot, p.strategy) }}</td>
-            <td class="num">{{ p.shares }} @ {{ usd(p.entry) }}</td>
+            <td class="num">{{ p.kind === 'sell' ? `Sell ${p.shares} (yours)` : `${p.shares} @ ${usd(p.entry)}` }}</td>
             <td>{{ p.status }}</td>
             <td class="muted">{{ p.note }}</td>
           </tr>

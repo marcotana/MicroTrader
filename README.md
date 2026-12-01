@@ -112,6 +112,17 @@ them at a time. The site refuses requests that don't come from this PC (IIS rule
   rule fires on today's bar, or once it has been held its most days (the same rules the backtest uses). Its stop
   and target are cancelled first. These run whatever the kill switch says, and an exit that didn't fill is sent
   again the next day. A check missed while the app or TWS was down is not made up later.
+- Portfolio tab (`src/core/portfolio.ts`): every position TWS holds, split between the app's open trades (tagged
+  Bot or Auto, with the bot's name) and your own shares (anything beyond them: bought in TWS or before the app), with
+  each position's working orders (type, stop, limit, status) tagged the same way; Working orders lists them all.
+  Order references tell them apart: `mt:<trade>` and `mt:auto:<trade>` are the app's trades, `mt:own:` is yours,
+  placed from the app, and an empty reference is yours, placed in TWS. For your own shares you can:
+  - put a stop and a target on them (good until cancelled, one cancels the other, `POST /api/own/protect`);
+  - cancel an order of yours (`POST /api/orders/:id/cancel`); the app's orders close with their trade instead;
+  - have an approval bot with an exit rule (the swing bots) watch them (`PUT /api/own/watch`): from 3:50 pm ET it runs
+    its exit rule on today's daily bar with your average cost as the entry and, when it fires, makes a sell proposal
+    (once a day, open until the close). Nothing of yours is sold until you approve it; the sale is at market, at most
+    the shares you still hold, and the kill switch doesn't block it.
 - Results: `src/core/pnl.ts` turns fills into each trade's average entry and exit and its P&L after IBKR fixed
   commissions (what TWS reports, else $0.005 a share with a $1 minimum). Every minute the engine reads today's
   executions from TWS and keeps those whose order reference is the app's (`mt:<trade>`, `mt:<trade>:exit`,

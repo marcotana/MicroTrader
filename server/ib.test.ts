@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { bracketOrders, parseExecTime, pricePositions, realtimeQuote, type IbPosition } from './ib.ts'
+import { bracketOrders, ocaExitOrders, parseExecTime, pricePositions, realtimeQuote, type IbPosition } from './ib.ts'
 
 describe('ib', () => {
   it('parseExecTime reads TWS execution times', () => {
@@ -44,5 +44,13 @@ describe('TWS: real-time quotes for auto-bots', () => {
   it('ignores delayed ticks and the -1 TWS sends for no price', () => {
     expect(realtimeQuote(ticks({ 66: 9.99, 67: 10, 68: 10 }))).toEqual({ bid: null, ask: null, last: null })
     expect(realtimeQuote(ticks({ 1: -1, 2: 0, 4: 10 }))).toEqual({ bid: null, ask: null, last: 10 })
+  })
+})
+
+describe('a stop and target on shares you hold', () => {
+  it('two sells, one cancels the other, good until cancelled, under your reference', () => {
+    const [stop, take] = ocaExitOrders({ symbol: 'AAA', shares: 50, stop: 9, target: 12, ref: 'mt:own:AAA' }, 200, 'DU1')
+    expect(stop).toMatchObject({ action: 'SELL', orderType: 'STP', auxPrice: 9, totalQuantity: 50, tif: 'GTC', orderRef: 'mt:own:AAA', ocaGroup: 'mt-own-200', ocaType: 1, transmit: true, account: 'DU1' })
+    expect(take).toMatchObject({ action: 'SELL', orderType: 'LMT', lmtPrice: 12, totalQuantity: 50, tif: 'GTC', orderRef: 'mt:own:AAA', ocaGroup: 'mt-own-200', ocaType: 1, transmit: true })
   })
 })

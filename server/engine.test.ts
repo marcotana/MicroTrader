@@ -1396,6 +1396,107 @@ describe('engine: approval and auto pools', () => {
     expect(cancelled).toEqual([5, 6, 7])
     expect(db.activeTrades().find((x) => x.id === t.id)).toMatchObject({ timeExitSent: true, exitNote: 'Closed from the app' })
   })
+
+  // ---- Your own stocks (bought outside the app)
+  /** 20 daily bars up to `day`, rising, so the last close is above its 5-day average. */
+  const rising = (day = '2026-12-01') => Array.from({ length: 20 }, (_, k) => {
+    const t = Date.parse(`${day}T14:30:00Z`) - (19 - k) * 864e5
+    const c = 10 + k * 0.1
+    return { t, o: c, h: c + 0.1, l: c - 0.1, c, v: 1e6 }
+  })
+  const ownIb = (positions: unknown[], orders: unknown[] = []) => {
+    const ib = poolIb(positions)
+    const placed: unknown[] = []
+    const cancelled: number[] = []
+    ;(ib.state as { orders: unknown[] }).orders = orders
+    Object.assign(ib, { placeOcaExit: async (x: unknown) => (placed.push(x), [41, 42]), cancel: (id: number) => void cancelled.push(id) })
+    return Object.assign(ib, { placed, cancelled })
+  }
+
+  it("your shares are what is held beyond the app's open trades", () => {
+    const db = openDb(':memory:')
+    approvalTrade(db, { shares: 30 })
+    const e = realEngine(db, ownIb([pos('AAA', 100, 10), pos('BBB', 5, 10)]))
+    expect(e.ownShares('AAA')).toBe(70)
+    expect(e.ownShares('BBB')).toBe(5)
+    expect(e.ownShares('CCC')).toBe(0)
+    expect(e.portfolio().map((r) => [r.symbol, r.yours])).toEqual([['AAA', 70], ['BBB', 5]])
+  })
+
+  it("a watched stock of yours gets a sell proposal when its bot's exit rule fires, once a day", async () => {
+    const db = openDb(':memory:')
+    const e = realEngine(db, ownIb([pos('AAA', 100, 10)]), { fetchBars: async () => rising() })
+    e.setOwnWatch('AAA', 'rsi2')
+    expect(e.ownWatch()).toEqual({ AAA: 'rsi2' })
+    await e.ownExits(T(15, 49))
+    expect(db.listProposals()).toEqual([])
+    await e.ownExits(T(15, 51))
+    await e.ownExits(T(15, 55))
+    const ps = db.listProposals()
+    expect(ps).toHaveLength(1)
+    expect(ps[0]).toMatchObject({ kind: 'sell', symbol: 'AAA', bot: 'rsi2', shares: 100, status: 'open', expiresAt: T(16) })
+    expect(ps[0].why.join(' ')).toMatch(/5-day average/)
+  })
+
+  it('watching needs a bot with an exit rule; none stops watching', () => {
+    const db = openDb(':memory:')
+    const e = realEngine(db, ownIb([pos('AAA', 100, 10)]))
+    expect(() => e.setOwnWatch('AAA', 'nope')).toThrow(/No such bot/)
+    expect(() => e.setOwnWatch('AAA', 'orb')).toThrow(/no exit rule/)
+    e.setOwnWatch('AAA', 'rsi2')
+    e.setOwnWatch('AAA', null)
+    expect(e.ownWatch()).toEqual({})
+  })
+
+  it('approving a sell proposal sells your shares at market, under your own reference', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(T(15, 52))
+    try {
+      const db = openDb(':memory:')
+      const ib = ownIb([pos('AAA', 40, 10)])
+      db.addProposal({ id: 'feedbeef-0000-4000-8000-000000000000', createdAt: T(15, 51), expiresAt: T(16), symbol: 'AAA', bot: 'rsi2', strategy: 'rsi2', style: 'swing', barT: 1, entry: 12, stop: 0, target: 0, shares: 100, why: [], source: 'your stocks', status: 'open', note: null, decidedAt: null, kind: 'sell' })
+      const e = realEngine(db, ib)
+      e.halt() // the kill switch doesn't stop selling your own shares
+      const r = await e.approve('feedbeef-0000-4000-8000-000000000000')
+      expect(r).toMatchObject({ ok: true })
+      expect(ib.sold).toEqual([['AAA', 40, 'mt:own:feedbeef']]) // only what you still hold
+      expect(db.getProposal('feedbeef-0000-4000-8000-000000000000')?.status).toBe('approved')
+      expect(db.activeTrades()).toEqual([])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('places a stop and target on your shares, checked against the price', async () => {
+    const db = openDb(':memory:')
+    const ib = ownIb([pos('AAA', 100, 10)])
+    const e = realEngine(db, ib)
+    await expect(e.protectOwn({ symbol: 'AAA', shares: 101, stop: 9, target: 12 })).rejects.toThrow(/100 shares of yours/)
+    await expect(e.protectOwn({ symbol: 'AAA', shares: 50, stop: 10.5, target: 12 })).rejects.toThrow(/below the price/)
+    await expect(e.protectOwn({ symbol: 'AAA', shares: 50, stop: 9, target: 9.5 })).rejects.toThrow(/above the price/)
+    expect(await e.protectOwn({ symbol: 'AAA', shares: 50, stop: 9, target: 12 })).toEqual({ orderIds: [41, 42] })
+    expect(ib.placed).toEqual([{ symbol: 'AAA', shares: 50, stop: 9, target: 12, ref: 'mt:own:AAA' }])
+  })
+
+  it('cancels your own orders only; app orders are closed from their trade', () => {
+    const db = openDb(':memory:')
+    const ib = ownIb([], [order(31, 'Submitted'), { ...order(32), ref: 'mt:own:AAA' }, { ...order(33), ref: 'mt:aaaaaaaa' }].map((o, k) => ({ ...o, ref: k === 0 ? '' : o.ref })))
+    const e = realEngine(db, ib)
+    e.cancelOwnOrder(31)
+    e.cancelOwnOrder(32)
+    expect(() => e.cancelOwnOrder(33)).toThrow(/app's order/)
+    expect(() => e.cancelOwnOrder(99)).toThrow(/No working order/)
+    expect(ib.cancelled).toEqual([31, 32])
+  })
+
+  it('a sell of your own from the app is not taken for a hand sell of an app trade', async () => {
+    const db = openDb(':memory:')
+    const t = approvalTrade(db, { status: 'closed', exitNote: 'Sold in TWS (outside the app)', closedAt: Date.now() - 30e3 })
+    const ib = poolIb()
+    ;(ib as unknown as { executions: () => Promise<IbExecution[]> }).executions = async () => [{ execId: 'o1', orderRef: 'mt:own:feedbeef', symbol: 'AAA', side: 'SELL', shares: 100, price: 11, at: Date.now() - 60e3, commission: 1 }]
+    await realEngine(db, ib).recordFills()
+    expect(db.fillsFor([t.id]).get(t.id)?.map((f) => f.execId)).toEqual([`${t.id}BUY${t.openedAt}`])
+  })
 })
 
 describe('daily lists schedule', () => {

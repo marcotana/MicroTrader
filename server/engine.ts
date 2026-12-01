@@ -7,7 +7,7 @@ import { MARKET_SYMBOL, MY_WATCHLIST, START_WATCHLIST, botName, cleanSettings, m
 import { emptyPnl, summarize, tradeResult, type BotPnl, type TradeResult } from '../src/core/pnl.ts'
 import { WINDOW_LABEL, capUses, inMarket, spentSince, washBlocks, windowEnd, windowKey, windowLoss, windowStart, type CapUse, type LimitTrade } from '../src/core/limits.ts'
 import type { LossRule, LossWindow } from '../src/core/settings.ts'
-import type { TradeMode, TradeRow } from './db.ts'
+import type { ProposalRow, TradeMode, TradeRow } from './db.ts'
 import { OUTLOOK_LABEL, outlookLimits, type NewsGate } from '../src/core/news.ts'
 
 /** A loss rule as it stands now. */
@@ -42,6 +42,7 @@ import type { Bar, Strategy, Timeframe } from '../src/core/types.ts'
 import type { Db } from './db.ts'
 import type { Bracket, Ib, IbExecution } from './ib.ts'
 import { downloadIndexGroups } from './indexes.ts'
+import { portfolioRows, type PortfolioRow } from '../src/core/portfolio.ts'
 import { completed, mergeBars, withDividends, yahooBars, yahooDividends, type Dividend } from './yahoo.ts'
 
 /**
@@ -946,6 +947,7 @@ export function createEngine(
     if (!p) return { ok: false, blocks: ['No such proposal'], warnings: [] }
     if (p.status !== 'open') return { ok: false, blocks: [`This proposal is ${p.status}.`], warnings: [] }
     if (ib.state.status !== 'connected') return { ok: false, blocks: ['Not connected to TWS. Start TWS (paper) and press Connect.'], warnings: [] }
+    if (p.kind === 'sell') return approveSell(p)
     const now = Date.now()
     const clock = marketClock(now)
     const lastPrice = await ib.price(p.symbol).catch(() => null)
@@ -1149,7 +1151,8 @@ export function createEngine(
     const trades = db.allTrades().filter((t) => t.exitNote === SOLD_IN_TWS && t.openedAt > Date.now() - REOPEN_WITHIN_MS)
     if (!trades.length) return 0
     const fills = db.fillsFor(trades.map((t) => t.id))
-    const loose = execs.filter((x) => x.side === 'SELL' && !APP_REF.test(x.orderRef)).sort((a, b) => a.at - b.at)
+    // Anything the app sent (its trades' orders, sells of your own shares) carries an mt: reference.
+    const loose = execs.filter((x) => x.side === 'SELL' && !x.orderRef.startsWith('mt:')).sort((a, b) => a.at - b.at)
     let added = 0
     for (const t of trades) {
       const r = tradeResult(fills.get(t.id) ?? [])
@@ -1372,6 +1375,115 @@ export function createEngine(
     return { sold: n }
   }
 
+  // ---- Your own stocks: shares held beyond the app's open trades (bought outside the app)
+  const OWN_WATCH = 'ownWatch'
+  const nameOf = (bot: string, mode: 'approval' | 'auto') => (mode === 'auto' ? (settings.auto.bots[bot]?.name ?? bot) : botName(settings, bot))
+  /** Each position split between the app's open trades and your own shares, with its working orders. */
+  function portfolio(): PortfolioRow[] {
+    return portfolioRows(ib.state.positions, ib.state.orders, db.activeTrades(), nameOf)
+  }
+  const ownShares = (symbol: string) => portfolio().find((r) => r.symbol === symbol)?.yours ?? 0
+  /** Your stocks a bot watches: symbol to bot id. */
+  const ownWatch = () => db.getSetting<Record<string, string>>(OWN_WATCH) ?? {}
+  function setOwnWatch(symbol: string, bot: string | null) {
+    const sym = cleanSymbols([symbol])[0]
+    if (!sym) throw fail(400, 'Not a stock symbol')
+    const next = Object.fromEntries(Object.entries(ownWatch()).filter(([k]) => k !== sym))
+    if (bot != null) {
+      const b = settings.bots[bot]
+      if (!b) throw fail(400, 'No such bot')
+      if (!strategyById(b.strategy)?.exitAt) throw fail(400, `${b.name} has no exit rule to watch a stock with; pick a swing bot`)
+      next[sym] = bot
+    }
+    db.putSetting(OWN_WATCH, next)
+    log('info', bot == null ? `Your ${sym}: no longer watched` : `Your ${sym}: watched by ${settings.bots[bot].name}; it proposes a sale when its exit rule fires`)
+  }
+
+  /**
+   * From 3:50 pm ET: each watched stock of yours is run through its bot's exit rule on today's daily bar, with your
+   * average cost as the entry. When it fires, a sell proposal is made (once a day), open until the close. Nothing is
+   * sold until you approve it.
+   */
+  async function ownExits(now = Date.now()) {
+    const clock = marketClock(now)
+    if (!clock.open || clock.min < SWING_EXIT_MIN || ib.state.status !== 'connected' || ib.state.synced === false) return
+    for (const [symbol, botId] of Object.entries(ownWatch())) {
+      const b = settings.bots[botId]
+      const strat = b && strategyById(b.strategy)
+      const row = portfolio().find((r) => r.symbol === symbol)
+      if (!strat?.exitAt || !row || row.yours <= 0) continue
+      let list: Bar[]
+      try {
+        list = (await bars(symbol, '1d', 50_000)).bars
+      } catch (e) {
+        log('warn', `Exit check for your ${symbol} couldn't read bars (${(e as Error).message})`)
+        continue
+      }
+      const i = list.length - 1
+      if (i < 0 || et(list[i].t).day !== clock.day || db.hasProposal(botId, symbol, list[i].t)) continue
+      const why = strat.exitAt(list, i, strategyParams(strat, b.params), row.avgCost)
+      if (!why) continue
+      db.addProposal({
+        id: randomUUID(), createdAt: now, expiresAt: now - (now % 60_000) + (CLOSE_MIN - clock.min) * 60_000, symbol, bot: botId, strategy: b.strategy, style: 'swing', barT: list[i].t,
+        entry: list[i].c, stop: 0, target: 0, shares: row.yours, why: [why, `${b.name}'s exit rule, on ${row.yours} shares you bought outside the app (average cost $${row.avgCost.toFixed(2)})`],
+        source: 'your stocks', status: 'open', note: null, decidedAt: null, kind: 'sell',
+      })
+      log('info', `${b.name} proposes selling your ${row.yours} ${symbol}: ${why}`)
+    }
+  }
+
+  /**
+   * A sell proposal on your own shares: sold at market under your own reference, at most the shares you still hold.
+   * The kill switch and the approval limits don't apply: a sale only lowers risk.
+   */
+  async function approveSell(p: ProposalRow): Promise<{ ok: boolean; blocks: string[]; warnings: string[] }> {
+    const now = Date.now()
+    const blocks: string[] = []
+    if (now > p.expiresAt) blocks.push('This proposal has expired; its bot proposes again on a later day if the rule still holds.')
+    if (!marketClock(now).open) blocks.push('The market is closed; orders are sent during regular hours only.')
+    if (ib.state.synced === false) blocks.push('TWS has not sent positions yet; try again in a moment.')
+    const n = Math.min(p.shares, ownShares(p.symbol))
+    if (n <= 0) blocks.push(`You no longer hold ${p.symbol} outside the app.`)
+    if (blocks.length) return { ok: false, blocks, warnings: [] }
+    try {
+      await ib.sellMarket(p.symbol, n, `mt:own:${p.id.slice(0, 8)}`)
+      db.decideProposal(p.id, 'approved', `Sold ${n} at market`)
+      log('order', `${ib.state.paper ? 'PAPER' : 'LIVE'} sell ${n} ${p.symbol} (yours) at market, approved`)
+      return { ok: true, blocks: [], warnings: n < p.shares ? [`You hold ${n} now, so ${n} were sold.`] : [] }
+    } catch (e) {
+      db.decideProposal(p.id, 'failed', (e as Error).message)
+      return { ok: false, blocks: [(e as Error).message], warnings: [] }
+    }
+  }
+
+  /** A stop and a target (one cancels the other, good until cancelled) on shares of yours, placed from the app. */
+  async function protectOwn(o: { symbol: string; shares: number; stop: number; target: number }): Promise<{ orderIds: number[] }> {
+    if (ib.state.status !== 'connected') throw fail(409, 'Not connected to TWS')
+    if (ib.state.synced === false) throw fail(409, 'TWS has not sent positions yet; try again in a moment')
+    const row = portfolio().find((r) => r.symbol === o.symbol)
+    const yours = row?.yours ?? 0
+    const shares = Math.floor(o.shares)
+    if (!(shares >= 1 && shares <= yours)) throw fail(400, `Pick 1 to ${yours} shares: you hold ${yours} shares of yours in ${o.symbol}`)
+    const price = row?.price ?? (await ib.price(o.symbol).catch(() => null))
+    if (price == null) throw fail(409, `No price for ${o.symbol} yet; try again in a moment`)
+    const stop = Math.round(o.stop * 100) / 100
+    const target = Math.round(o.target * 100) / 100
+    if (!(stop > 0 && stop < price)) throw fail(400, `The stop must be below the price ($${price.toFixed(2)})`)
+    if (!(target > price)) throw fail(400, `The target must be above the price ($${price.toFixed(2)})`)
+    const orderIds = await ib.placeOcaExit({ symbol: o.symbol, shares, stop, target, ref: `mt:own:${o.symbol}` })
+    log('order', `${ib.state.paper ? 'PAPER' : 'LIVE'} your ${o.symbol}: stop $${stop.toFixed(2)} and target $${target.toFixed(2)} on ${shares} shares (orders ${orderIds.join(', ')})`)
+    return { orderIds }
+  }
+
+  /** Cancels a working order of yours (placed in TWS or from the app); the app's trade orders close with their trade. */
+  function cancelOwnOrder(orderId: number) {
+    const o = ib.state.orders.find((x) => x.orderId === orderId && !/Filled|Cancel|Inactive/i.test(x.status))
+    if (!o) throw fail(404, 'No working order with that id')
+    if (APP_REF.test(o.ref ?? '')) throw fail(409, "That is an app's order: close its trade instead (Trades, Close)")
+    ib.cancel(orderId)
+    log('order', `Cancelled your order ${orderId} (${o.action} ${o.qty} ${o.symbol})`)
+  }
+
   /** Rebuilds every daily group from the TWS scanner; a group keeps its last list when the scanner can't answer. */
   async function rebuildDaily(now = Date.now()) {
     const clock = marketClock(now)
@@ -1455,6 +1567,7 @@ export function createEngine(
     const closedNow = syncTrades()
     await timeExits().catch((e) => log('error', `Time exit failed: ${(e as Error).message}`))
     await swingExits().catch((e) => log('error', `Swing exits failed: ${(e as Error).message}`))
+    await ownExits().catch((e) => log('error', `Exit checks on your stocks failed: ${(e as Error).message}`))
     if (ib.state.status === 'connected' && (closedNow || Date.now() - fillsReadAt >= 60_000)) {
       fillsReadAt = Date.now()
       await recordFills()
@@ -1498,6 +1611,6 @@ export function createEngine(
   /** When the scanner next runs on its own, epoch ms; null while it is off or trading is halted. */
   const nextScan = (now = Date.now()) => (settings.scanner && !settings.halted ? nextScanAt(now, settings.scanEveryMin, lastScanSlot) : null)
 
-  return { closeOne, nextScan, poolDayPnl, timeExits, watchedSymbols, historyBars, reversalExits, rebuildTop, checkRules, updateSettings, limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
+  return { portfolio, ownShares, ownWatch, setOwnWatch, ownExits, protectOwn, cancelOwnOrder, closeOne, nextScan, poolDayPnl, timeExits, watchedSymbols, historyBars, reversalExits, rebuildTop, checkRules, updateSettings, limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
 }
 export type Engine = ReturnType<typeof createEngine>

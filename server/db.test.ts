@@ -223,3 +223,26 @@ describe('db: auto-bot trades, lists and backtests', () => {
     expect(db.autoBacktest('a-x')).toEqual({ ...r, at: 6, net: -1 })
   })
 })
+
+describe('db: sell proposals for your own stocks', () => {
+  it('a proposal is a buy unless it says sell', () => {
+    const db = openDb(':memory:')
+    db.addProposal(proposal('b', 1000))
+    db.addProposal({ ...proposal('s', 1000), kind: 'sell' })
+    expect(db.getProposal('b')?.kind).toBe('buy')
+    expect(db.getProposal('s')?.kind).toBe('sell')
+  })
+
+  it('migration 8 keeps existing proposals as buys', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mt-db-'))
+    const path = join(dir, 'microtrader.db')
+    const old = new DatabaseSync(path)
+    old.exec(`${MIGRATIONS.slice(0, 7).join(' ')} PRAGMA user_version = 7;`)
+    old.exec(`INSERT INTO proposals (id, created_at, expires_at, symbol, bot, strategy, style, bar_t, entry, stop, target, shares, why, source, status)
+              VALUES ('p1', 1, 2, 'AAA', 'rsi2', 'rsi2', 'swing', 0, 10, 9, 12, 5, '[]', 'test', 'open');`)
+    old.close()
+    const db = openDb(path)
+    expect(db.getProposal('p1')?.kind).toBe('buy')
+    db.close()
+  })
+})

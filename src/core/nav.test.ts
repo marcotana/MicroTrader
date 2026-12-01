@@ -20,6 +20,11 @@ describe('hash navigation', () => {
     expect(parseHash('#auto/lists')).toEqual({ page: 'auto', sub: 'lists' })
   })
 
+  it('the Portfolio page: positions, then orders', () => {
+    expect(parseHash('#portfolio')).toEqual({ page: 'portfolio', sub: 'positions' })
+    expect(parseHash('#portfolio/orders')).toEqual({ page: 'portfolio', sub: 'orders' })
+  })
+
   it('writes what it reads', () => {
     expect(toHash('news', 'headlines')).toBe('#news/headlines')
     expect(toHash('dash', null)).toBe('#dash')
