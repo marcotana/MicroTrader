@@ -206,7 +206,7 @@ export function createApi(root: string) {
     }
     if (path === '/auto/stop-all' && m === 'POST') {
       if (b.confirm !== true) return send(res, 400, { error: 'Confirm first' })
-      await auto.stopAll('Stopped from the Auto tab')
+      await auto.haltAll('Stopped from the Auto tab')
       return send(res, 200, state())
     }
     const ab = path.match(/^\/auto\/backtest\/([a-z0-9-]{1,40})$/)

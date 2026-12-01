@@ -43,7 +43,7 @@ const stateLabel = computed(() => (st.value.state === 'running' ? 'Running' : st
 const toggle = () => send('PUT', '/auto', { on: !a.value.on }, a.value.on ? 'Auto-bots switched off.' : 'Auto-bots switched on.')
 const confirmStop = ref(false)
 async function stopAll() {
-  if (await send('POST', '/auto/stop-all', { confirm: true }, 'Every auto position was sent to sell at market; auto entries were cancelled.')) confirmStop.value = false
+  if (await send('POST', '/auto/stop-all', { confirm: true }, 'Auto-bots switched off. Every auto position was sent to sell at market; auto entries were cancelled.')) confirmStop.value = false
 }
 const openTrades = computed(() => s.value.trades.filter((t) => t.mode === 'auto' && (t.status === 'working' || t.status === 'open')))
 const botNameOf = (id: string) => a.value.bots[id]?.name ?? id

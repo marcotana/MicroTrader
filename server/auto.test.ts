@@ -90,9 +90,9 @@ describe('auto engine: entries', () => {
     expect(b).toMatchObject({ symbol: 'AAA', swing: false, stop: 10.24, target: 10.64 })
     expect(b.ref).toMatch(/^mt:auto:[0-9a-f]{8}$/)
     expect(b.limit).toBe(10.41) // ask + 1 cent (0.1% is under a cent)
-    expect(b.shares).toBe(93) // $15 risk / $0.16
+    expect(b.shares).toBe(88) // $15 risk / $0.17, from the limit to the stop
     const [t] = s.db.activeTrades('auto')
-    expect(t).toMatchObject({ symbol: 'AAA', bot: MID, mode: 'auto', style: 'intraday', status: 'working', shares: 93 })
+    expect(t).toMatchObject({ symbol: 'AAA', bot: MID, mode: 'auto', style: 'intraday', status: 'working', shares: 88 })
     expect(b.ref).toBe(`mt:auto:${t.id.slice(0, 8)}`)
     expect(s.auto.status().feed[0].msg).toMatch(/^PAPER/)
     await s.auto.tick()
@@ -281,31 +281,6 @@ describe('auto engine: streams', () => {
 describe('auto engine: entry follow-up', () => {
   const entry = (filled: number, status = 'Submitted') => ({ orderId: 91, parentId: 0, symbol: 'BBB', action: 'BUY', type: 'LMT', qty: 100, limit: 10, stop: null, status, filled, avgFill: filled ? 10 : null, ref: 'mt:auto:x' })
 
-  it('an unfilled auto entry is cancelled after 30 s', async () => {
-    const s = setup()
-    const t = autoTrade(s.db, { symbol: 'BBB', status: 'working', openedAt: ET(10) })
-    ;(s.ib.state as { orders: unknown[] }).orders = [entry(0)]
-    s.clock.t = ET(10, 0, 20)
-    await s.auto.tick()
-    expect(s.ib.cancelled).toEqual([])
-    s.clock.t = ET(10, 0, 31)
-    await s.auto.tick()
-    expect(s.ib.cancelled).toEqual([91])
-    expect(s.db.listTrades().find((x) => x.id === t.id)).toMatchObject({ status: 'cancelled', exitNote: 'Entry not filled in 30 s' })
-  })
-
-  it('a partly filled entry keeps its filled shares', async () => {
-    const s = setup()
-    const t = autoTrade(s.db, { symbol: 'BBB', status: 'working', openedAt: ET(10) })
-    ;(s.ib.state as { orders: unknown[] }).orders = [entry(40)]
-    ;(s.ib.state as { positions: unknown[] }).positions = [held('BBB', 40)]
-    s.clock.t = ET(10, 0, 31)
-    await s.auto.tick()
-    expect(s.ib.cancelled).toEqual([91])
-    expect(s.ib.modified).toEqual([[[91, 92, 93], 40]])
-    expect(s.db.listTrades().find((x) => x.id === t.id)).toMatchObject({ status: 'open', shares: 40 })
-  })
-
   it('a filled entry opens its trade', async () => {
     const s = setup()
     const t = autoTrade(s.db, { symbol: 'BBB', status: 'working', openedAt: ET(10) })
@@ -386,5 +361,137 @@ describe('auto API', () => {
     // On paper the same switch is fine.
     ;(s.ib.state as { paper: boolean }).paper = true
     expect(updateAuto(s.db, s.ib, e, { bots: { [MID]: { enabled: true } } }, ET(10)).auto.bots[MID].enabled).toBe(true)
+  })
+})
+
+describe('auto engine: final review fixes', () => {
+  const entry = (filled: number, status = 'Submitted') => ({ orderId: 91, parentId: 0, symbol: 'BBB', action: 'BUY', type: 'LMT', qty: 100, limit: 10, stop: null, status, filled, avgFill: filled ? 10 : null, ref: 'mt:auto:x' })
+  const st = (s: ReturnType<typeof setup>) => s.ib.state as { synced?: boolean; positions: unknown[]; orders: unknown[]; status: string; paper: boolean; account: string }
+
+  it('exits wait until TWS has sent positions and orders, and never cancel the stop of a trade with nothing held', async () => {
+    const s = setup()
+    const t = autoTrade(s.db, { symbol: 'BBB', openedAt: ET(9, 40) })
+    st(s).synced = false
+    s.clock.t = ET(10, 30)
+    await s.auto.tick()
+    expect(s.ib.cancelled).toEqual([])
+    st(s).synced = true
+    await s.auto.tick()
+    expect(s.ib.cancelled).toEqual([])
+    expect(s.db.activeTrades('auto')[0].timeExitSent).toBe(false)
+    st(s).positions = [held('BBB', 100)]
+    await s.auto.tick()
+    expect(s.ib.sold).toEqual([['BBB', 100, `mt:auto:${t.id.slice(0, 8)}:close`]])
+  })
+
+  it('a second stop-all, at once or right after, sells nothing more', async () => {
+    const s = setup()
+    autoTrade(s.db, { symbol: 'BBB' })
+    st(s).positions = [held('BBB', 100)]
+    await Promise.all([s.auto.stopAll('a'), s.auto.stopAll('b')])
+    await s.auto.stopAll('c')
+    expect(s.ib.sold).toHaveLength(1)
+  })
+
+  it('a partial fill is settled only once TWS confirms the entry is cancelled, with its final fill', async () => {
+    const s = setup()
+    const t = autoTrade(s.db, { symbol: 'BBB', status: 'working', openedAt: ET(10) })
+    st(s).orders = [entry(40)]
+    s.clock.t = ET(10, 0, 31)
+    await s.auto.tick()
+    expect(s.ib.cancelled).toEqual([91])
+    expect(s.ib.modified).toEqual([])
+    expect(s.db.listTrades().find((x) => x.id === t.id)?.status).toBe('working')
+    st(s).orders = [entry(60, 'Cancelled')]
+    s.clock.t = ET(10, 0, 33)
+    await s.auto.tick()
+    expect(s.ib.modified).toEqual([[[91, 92, 93], 60]])
+    expect(s.db.listTrades().find((x) => x.id === t.id)).toMatchObject({ status: 'open', shares: 60 })
+  })
+
+  it('an unfilled entry is marked cancelled once TWS confirms it', async () => {
+    const s = setup()
+    const t = autoTrade(s.db, { symbol: 'BBB', status: 'working', openedAt: ET(10) })
+    st(s).orders = [entry(0)]
+    s.clock.t = ET(10, 0, 31)
+    await s.auto.tick()
+    expect(s.db.listTrades().find((x) => x.id === t.id)?.status).toBe('working')
+    st(s).orders = [entry(0, 'Cancelled')]
+    await s.auto.tick()
+    expect(s.db.listTrades().find((x) => x.id === t.id)).toMatchObject({ status: 'cancelled', exitNote: 'Entry not filled in 30 s' })
+  })
+
+  it('when the stop and target cannot be resized, the filled shares are sold', async () => {
+    const s = setup()
+    const t = autoTrade(s.db, { symbol: 'BBB', status: 'working', openedAt: ET(10) })
+    ;(s.ib as unknown as { modifyChildren: () => Promise<void> }).modifyChildren = async () => {
+      throw new Error('rejected')
+    }
+    st(s).orders = [entry(40, 'Cancelled')]
+    st(s).positions = [held('BBB', 40)]
+    s.clock.t = ET(10, 0, 31)
+    await s.auto.tick()
+    expect(s.ib.cancelled).toEqual(expect.arrayContaining([92, 93]))
+    expect(s.ib.sold).toEqual([['BBB', 40, `mt:auto:${t.id.slice(0, 8)}:close`]])
+  })
+
+  it('a minute read late, or from before a reconnect, is not traded', async () => {
+    const late = setup()
+    await late.auto.tick()
+    breakout(late)
+    late.clock.t += 15_000
+    await late.auto.tick()
+    expect(late.ib.sent).toEqual([])
+
+    const re = setup()
+    await re.auto.tick()
+    breakout(re)
+    st(re).status = 'off'
+    await re.auto.tick()
+    st(re).status = 'connected'
+    await re.auto.tick()
+    expect(re.ib.sent).toEqual([])
+  })
+
+  it('on a live account, an entry needs the bot to be live-ready at the time', async () => {
+    const s = setup({ tweak: (x) => void ((x.liveUnlocked = true), (x.auto.live = true)) })
+    st(s).paper = false
+    await s.auto.tick()
+    breakout(s)
+    await s.auto.tick()
+    expect(s.ib.sent).toEqual([])
+    expect(s.auto.status().feed[0]?.msg ?? '').toMatch(/backtest/)
+  })
+
+  it('Stop all switches the auto-bots off; the daily loss stop does not', async () => {
+    const s = setup()
+    autoTrade(s.db, { symbol: 'BBB' })
+    st(s).positions = [held('BBB', 100)]
+    await s.auto.haltAll('Stopped from the Auto tab')
+    expect(s.ib.sold).toHaveLength(1)
+    expect(s.settings().auto.on).toBe(false)
+    const d = setup({ dayPnl: -150 })
+    d.clock.t = ET(11)
+    await d.auto.tick()
+    expect(d.settings().auto.on).toBe(true)
+  })
+
+  it('the fee check uses the order limit: an ask above the target is skipped', async () => {
+    const s = setup()
+    await s.auto.tick()
+    breakout(s, 'AAA', 10, 0, { bid: 10.69, ask: 10.7, last: 10.7 })
+    await s.auto.tick()
+    expect(s.ib.sent).toEqual([])
+    expect(s.auto.status().skipped.fees).toBe(1)
+  })
+
+  it("exits leave another account's trades alone", async () => {
+    const s = setup()
+    autoTrade(s.db, { symbol: 'BBB', account: 'U999', openedAt: ET(9, 40) })
+    st(s).positions = [held('BBB', 100)]
+    s.clock.t = ET(10, 30)
+    await s.auto.tick()
+    expect(await s.auto.stopAll('x')).toBe(0)
+    expect(s.ib.sold).toEqual([])
   })
 })

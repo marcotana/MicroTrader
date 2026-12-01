@@ -390,6 +390,8 @@ export function createEngine(
    * would sell at the next tick: it needs `confirmSell`, so the owner sees what would be sold first.
    */
   async function updateSettings(next: unknown, o: { confirmSell?: boolean } = {}) {
+    // The auto settings change only through PUT /api/auto and the auto live switch, which check them.
+    next = { ...(next && typeof next === 'object' ? next : {}), auto: settings.auto }
     if (!o.confirmSell) {
       const raw = next && typeof next === 'object' ? (next as Record<string, unknown>) : {}
       const clean = cleanSettings({ ...raw, version: 2, bots: raw.bots ?? settings.bots }, knownGroups())
@@ -437,7 +439,8 @@ export function createEngine(
   function saveSettings(next: unknown, { check = true } = {}) {
     const raw = next && typeof next === 'object' ? (next as Record<string, unknown>) : {}
     // A save that doesn't send bots (the scanner switch, say) keeps them.
-    const clean = cleanSettings({ ...raw, version: 2, bots: raw.bots ?? settings.bots }, knownGroups())
+    // Likewise the auto settings: a save without them keeps them.
+    const clean = cleanSettings({ ...raw, version: 2, bots: raw.bots ?? settings.bots, auto: raw.auto ?? settings.auto }, knownGroups())
     if (check) refuseOverBudget(intradayUniverses(clean), groupMap(), clean.scanLimits.intraday)
     const gone = Object.keys(settings.bots).filter((id) => !(id in clean.bots))
     for (const t of db.activeTrades())
@@ -1023,7 +1026,8 @@ export function createEngine(
    * Returns how many trades it closed.
    */
   function syncTrades(now = Date.now()): number {
-    if (ib.state.status !== 'connected') return 0
+    // Until TWS has sent positions and orders, "no position" means "not sent yet": closing trades on it would be wrong.
+    if (ib.state.status !== 'connected' || ib.state.synced === false) return 0
     let closed = 0
     reopenFilled(now)
     for (const t of db.activeTrades()) {
@@ -1066,7 +1070,8 @@ export function createEngine(
   /** A trade marked cancelled in the last 3 days whose shares are held and whose own orders are still working, or whose entry fill was recorded. */
   function reopenFilled(now: number) {
     const active = new Set(db.activeTrades().map((t) => t.symbol))
-    const recent = db.allTrades().filter((t) => t.status === 'cancelled' && (t.closedAt ?? 0) > now - REOPEN_WITHIN_MS && !active.has(t.symbol))
+    // Auto trades are settled by the auto engine, which reads the entry's final fill.
+    const recent = db.allTrades().filter((t) => t.status === 'cancelled' && t.mode !== 'auto' && (t.closedAt ?? 0) > now - REOPEN_WITHIN_MS && !active.has(t.symbol))
     if (!recent.length) return
     const fills = db.fillsFor(recent.map((t) => t.id))
     for (const t of recent) {
@@ -1146,14 +1151,15 @@ export function createEngine(
   }
 
   /**
-   * 3:55 pm ET: intraday and auto-bot trades are closed at market and their unfilled orders cancelled. Part of the plan
-   * you approved, or of the auto-bots' rules.
+   * 3:55 pm ET: intraday trades are closed at market and their unfilled orders cancelled, part of the plan you approved.
+   * Auto-bot trades are closed by the auto engine.
    */
   async function timeExits(now = Date.now()) {
     const clock = marketClock(now)
-    if (!clock.open || clock.min < TIME_EXIT_MIN || ib.state.status !== 'connected') return
+    if (!clock.open || clock.min < TIME_EXIT_MIN || ib.state.status !== 'connected' || ib.state.synced === false) return
     for (const t of db.activeTrades()) {
-      if ((t.style !== 'intraday' && t.mode !== 'auto') || t.timeExitSent) continue
+      // Auto trades have one owner for their exits, the auto engine, so they are never sold twice.
+      if (t.style !== 'intraday' || t.mode === 'auto' || t.timeExitSent) continue
       for (const id of t.orderIds) {
         try {
           ib.cancel(id)
@@ -1163,7 +1169,7 @@ export function createEngine(
       }
       const held = ib.state.positions.find((p) => p.symbol === t.symbol && p.shares > 0)
       if (held) await ib.sellMarket(t.symbol, Math.min(held.shares, t.shares), `${refOf(t)}:close`)
-      db.updateTrade(t.id, { timeExitSent: true, exitNote: `Closed at 3:55 pm (${t.mode === 'auto' ? 'auto-bot' : 'intraday'})` })
+      db.updateTrade(t.id, { timeExitSent: true, exitNote: 'Closed at 3:55 pm (intraday)' })
       log('order', `3:55 pm exit: ${t.symbol}${held ? `, sold ${Math.min(held.shares, t.shares)} at market` : ', entry cancelled'}`)
     }
   }
@@ -1281,6 +1287,11 @@ export function createEngine(
    */
   async function flatten() {
     if (ib.state.status !== 'connected') throw new Error('Not connected to TWS')
+    // Flatten means everything stops: the auto-bots are switched off first so they don't buy again.
+    if (settings.auto.on) {
+      saveSettings({ ...settings, auto: { ...settings.auto, on: false } }, { check: false })
+      log('warn', 'Flatten: auto-bots switched off')
+    }
     for (const s of await sellTrades(db.activeTrades(), { who: 'Flatten', cancelIdle: true })) log('order', `Flatten: sold ${s} at market`)
   }
 

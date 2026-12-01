@@ -32,6 +32,12 @@ const REALTIME_MS = 30_000
 const CLOSE_ALL_MIN = 15 * 60 + 55
 /** An auto entry not filled within this long is cancelled; unlike approval trades there is no grace period. */
 const ENTRY_WAIT_MS = 30_000
+/** A cancelled entry TWS hasn't confirmed is asked again this often; a missing one is settled from positions after it. */
+const CANCEL_AGAIN_MS = 15_000
+/** A finished minute not read within this long after its read time (a busy loop, a reconnect) is skipped. */
+const STALE_MS = 10_000
+/** A trade's close is not sent again within this long. */
+const CLOSE_AGAIN_MS = 60_000
 const FEED_MAX = 50
 const STOPPED_KEY = 'autoStoppedOn'
 
@@ -57,6 +63,7 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
   let skippedDay = ''
   const feed: { at: number; msg: string }[] = []
   let gateReason: string | null = null
+  const liveWarned = new Set<string>()
 
   const note = (msg: string, level: 'info' | 'warn' | 'error' | 'order' = 'order') => {
     feed.unshift({ at: now(), msg })
@@ -64,7 +71,8 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     db.log(level, `Auto: ${msg}`)
   }
   const tag = () => (ib.state.paper ? 'PAPER' : 'LIVE')
-  const active = () => db.activeTrades('auto')
+  /** Open and working auto trades of the connected account (trades saved before accounts were recorded have none). */
+  const active = () => db.activeTrades('auto').filter((t) => t.account === '' || t.account === ib.state.account)
   const heldShares = (symbol: string) => ib.state.positions.find((p) => p.symbol === symbol && p.shares > 0)?.shares ?? 0
   const cancelAll = (ids: number[]) => {
     for (const id of ids) {
@@ -75,12 +83,39 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
       }
     }
   }
-  /** Cancels a trade's orders and sells what it holds at market; true when something was sold. */
-  async function closeTrade(t: TradeRow, why: string): Promise<boolean> {
-    cancelAll(t.orderIds)
-    const n = Math.min(heldShares(t.symbol), t.shares)
-    if (n > 0) await ib.sellMarket(t.symbol, n, `${refOf(t)}:close`)
+  /** Trade id → when its close was sent. */
+  const closing = new Map<string, number>()
+  const noShares = new Set<string>()
+  /**
+   * Cancels a trade's orders and sells what it holds (or `shares`) at market; true when something was sold. A close is
+   * sent once: not again within a minute, nor while its sell is working. An open trade with nothing held is left as it
+   * is, its stop still working: TWS may not have sent the position yet, and the approval engine closes a trade whose
+   * position and orders are gone.
+   */
+  async function closeTrade(t: TradeRow, why: string, shares?: number): Promise<boolean> {
+    const at = now()
+    if ((closing.get(t.id) ?? -Infinity) > at - CLOSE_AGAIN_MS) return false
+    if (ib.state.orders.some((o) => o.ref === `${refOf(t)}:close` && o.action === 'SELL' && !/Filled|Cancel|Inactive/i.test(o.status))) return false
+    const n = shares ?? Math.min(heldShares(t.symbol), t.shares)
+    if (t.status === 'open' && n <= 0) {
+      if (!noShares.has(t.id)) {
+        noShares.add(t.id)
+        note(`${t.symbol}: ${why}, but TWS shows no shares held; the stop and target stay as they are`, 'warn')
+      }
+      return false
+    }
+    closing.set(t.id, at)
     db.updateTrade(t.id, { timeExitSent: true, exitNote: why })
+    cancelAll(t.orderIds)
+    if (n > 0)
+      try {
+        await ib.sellMarket(t.symbol, n, `${refOf(t)}:close`)
+      } catch (e) {
+        // Tried again after CLOSE_AGAIN_MS.
+        db.updateTrade(t.id, { timeExitSent: false })
+        note(`${t.symbol}: ${why}, but the sell failed (${(e as Error).message})`, 'error')
+        return false
+      }
     note(`${tag()} ${t.symbol}: ${why}; ${n > 0 ? `sold ${n} at market` : 'entry cancelled'}`)
     return n > 0
   }
@@ -90,6 +125,13 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     let sold = 0
     for (const t of active()) if (await closeTrade(t, why)) sold++
     return sold
+  }
+  /** Stop all from the Auto tab: switches the auto-bots off, then sells everything they hold. */
+  async function haltAll(why: string): Promise<number> {
+    const s = engine.getSettings()
+    if (s.auto.on) engine.saveSettings({ ...s, auto: { ...s.auto, on: false } })
+    note(`${why}: auto-bots switched off`, 'warn')
+    return stopAll(why)
   }
 
   // ---- Data
@@ -154,6 +196,10 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
       }
     }
     subs.clear()
+    // Minutes and quotes from before the break may be stale or have gaps: start again from the new streams.
+    series.clear()
+    quotes.clear()
+    pending.clear()
   }
 
   // ---- Limits
@@ -190,9 +236,20 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     const bars = series.get(symbol)?.bars() ?? []
     if (!bars.length || bars[bars.length - 1].t !== minute) return
     const lists = db.autoListsOn(marketClock(t).day)
+    const live = !ib.state.paper
     const busy = () => new Set([...db.activeTrades().map((x) => x.symbol), ...ib.state.positions.filter((p) => p.shares > 0).map((p) => p.symbol), ...ib.state.orders.filter((o) => !/Filled|Cancel/i.test(o.status)).map((o) => o.symbol)])
     for (const [botId, bot] of Object.entries(a.bots)) {
       if (!bot.enabled || !(lists[bot.list] ?? []).includes(symbol)) continue
+      // Readiness is checked at each entry too: a backtest goes stale, and a paper result can turn.
+      const notReady = live ? liveReason(db, botId, t) : null
+      if (notReady) {
+        const key = `${botId} ${marketClock(t).day}`
+        if (!liveWarned.has(key)) {
+          liveWarned.add(key)
+          note(`${bot.name} may not trade live: ${notReady}`, 'warn')
+        }
+        continue
+      }
       const strat = autoStrategy(bot.strategy)
       const sig = strat?.evaluate(bars, bars.length - 1, bot.params)
       if (!sig) continue
@@ -205,13 +262,21 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
       if (busy().has(symbol)) continue
       if ((pausedSymbols(t, a.limits.pauseMin).get(symbol) ?? 0) > t) continue
       const q = quotes.get(symbol)
-      const check = q?.bid != null && q.ask != null ? entryCheck({ ...sig, bid: q.bid, ask: q.ask, list: bot.list as AutoListId }, a.limits.maxTotal - c.inPositions, a, bot.sizeMult) : ({ ok: false, reason: 'spread', shares: 0, net: 0 } as const)
+      if (q?.bid == null || q.ask == null) {
+        skipped.spread++
+        continue
+      }
+      // The fee check and the size use the order's limit, the worst price it can fill at, not the bar's close.
+      const limit = round2(q.ask + Math.max(q.ask * 0.001, 0.01))
+      if (!(q.bid > sig.stop && limit < sig.target)) {
+        skipped.fees++
+        continue
+      }
+      const check = entryCheck({ ...sig, entry: limit, bid: q.bid, ask: q.ask, list: bot.list as AutoListId }, a.limits.maxTotal - c.inPositions, a, bot.sizeMult)
       if (!check.ok) {
         skipped[check.reason ?? 'spread']++
         continue
       }
-      const ask = q!.ask!
-      const limit = round2(ask + Math.max(ask * 0.001, 0.01))
       const stop = Math.floor(sig.stop * 100) / 100
       const target = round2(sig.target)
       const id = randomUUID()
@@ -226,9 +291,13 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     }
   }
 
+  /** Trade id → when its entry's cancel was last asked for. */
+  const cancelAsked = new Map<string, number>()
   /**
-   * Working auto entries: filled ones become open; after 30 s an unfilled one is cancelled, and a partly filled one keeps
-   * what it bought, with its stop and target resized to match.
+   * Working auto entries: filled ones become open. After 30 s an unfilled entry is cancelled, and the trade is settled
+   * once TWS says the entry is cancelled (or filled), from its final fill, since shares can fill while the cancel is
+   * on its way: none means cancelled; some means open with those shares and the stop and target resized to them. When
+   * they can't be resized, the shares are sold.
    */
   async function followEntries(t: number) {
     for (const x of active()) {
@@ -236,23 +305,36 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
       const entry = ib.state.orders.find((o) => o.orderId === x.orderIds[0])
       const filled = Math.min(x.shares, Math.max(entry?.filled ?? 0, heldShares(x.symbol)))
       if (filled >= x.shares) {
+        cancelAsked.delete(x.id)
         db.updateTrade(x.id, { status: 'open' })
         note(`${tag()} ${x.symbol}: bought ${filled}`)
         continue
       }
       if (t - x.openedAt < ENTRY_WAIT_MS) continue
-      cancelAll([x.orderIds[0]])
-      if (filled > 0) {
-        db.updateTrade(x.id, { status: 'open', shares: filled })
-        try {
-          await ib.modifyChildren(x.orderIds, filled)
-          note(`${tag()} ${x.symbol}: ${filled} of ${x.shares} filled in 30 s; the rest cancelled, stop and target resized`)
-        } catch (e) {
-          note(`${x.symbol}: ${filled} of ${x.shares} filled, but the stop and target couldn't be resized (${(e as Error).message})`, 'error')
+      const asked = cancelAsked.get(x.id)
+      const done = entry ? /Cancel|Filled|Inactive/i.test(entry.status) : asked != null && t - asked >= CANCEL_AGAIN_MS
+      if (!done) {
+        if (asked == null || t - asked >= CANCEL_AGAIN_MS) {
+          cancelAll([x.orderIds[0]])
+          cancelAsked.set(x.id, t)
         }
-      } else {
-        db.updateTrade(x.id, { status: 'cancelled', closedAt: t, exitNote: 'Entry not filled in 30 s' })
+        continue
+      }
+      cancelAsked.delete(x.id)
+      if (filled <= 0) {
+        db.updateTrade(x.id, { status: 'cancelled', closedAt: t, exitNote: x.exitNote ?? 'Entry not filled in 30 s' })
         note(`${tag()} ${x.symbol}: entry not filled in 30 s; cancelled`)
+        continue
+      }
+      db.updateTrade(x.id, { status: 'open', shares: filled })
+      // Already being closed (a stop-all or time exit): its orders were cancelled and what was held sold.
+      if (x.timeExitSent) continue
+      try {
+        await ib.modifyChildren(x.orderIds, filled)
+        note(`${tag()} ${x.symbol}: ${filled} of ${x.shares} filled in 30 s; the rest cancelled, stop and target resized`)
+      } catch (e) {
+        note(`${x.symbol}: ${filled} of ${x.shares} filled, but the stop and target couldn't be resized (${(e as Error).message}); selling them`, 'error')
+        await closeTrade({ ...x, status: 'open', shares: filled }, 'Stop and target could not be resized', filled)
       }
     }
   }
@@ -278,6 +360,10 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     }
     wasConnected = true
     syncStreams(wanted(clock.day, a.on))
+    if (ib.state.synced === false) {
+      gateReason = 'Waiting for TWS to send positions and orders.'
+      return
+    }
 
     await followEntries(t)
     // Exits run whatever the switches say: they close trades already made.
@@ -297,7 +383,7 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     const due = [...pending].filter(([, m]) => t >= m + 60_000 + READ_AFTER_MS)
     for (const [symbol] of due) pending.delete(symbol)
     if (!a.on || gateReason) return
-    for (const [symbol, m] of due) await enter(symbol, m, t)
+    for (const [symbol, m] of due) if (t <= m + 60_000 + READ_AFTER_MS + STALE_MS) await enter(symbol, m, t)
   }
 
   // ---- Backtests
@@ -379,7 +465,7 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     }
   }
 
-  return { tick, onBar5, onQuote, stopAll, status, backtest, backtestProgress: () => backtesting && { ...backtesting } }
+  return { tick, onBar5, onQuote, stopAll, haltAll, status, backtest, backtestProgress: () => backtesting && { ...backtesting } }
 }
 export type Auto = ReturnType<typeof createAuto>
 

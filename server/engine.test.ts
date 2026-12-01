@@ -1278,11 +1278,49 @@ describe('engine: approval and auto pools', () => {
     expect(db.activeTrades('auto').map((x) => [x.id, x.status])).toEqual([[t.id, 'working']])
   })
 
-  it('the 3:55 exit sells an open auto trade', async () => {
+  it("the engine's 3:55 exit leaves auto trades to the auto engine", async () => {
     const db = openDb(':memory:')
-    const t = add(db, { status: 'open', style: 'swing' }, [['BUY', 100, 10, T(15, 0)]])
+    add(db, { status: 'open', style: 'intraday' }, [['BUY', 100, 10, T(15, 0)]])
     const ib = poolIb([pos('AAA', 100, 10)])
     await realEngine(db, ib).timeExits(T(15, 56))
-    expect(ib.sold).toEqual([['AAA', 100, `mt:auto:${t.id.slice(0, 8)}:close`]])
+    expect(ib.sold).toEqual([])
+  })
+
+  it('trade sync and the 3:55 exit wait until TWS has sent positions and orders', async () => {
+    const db = openDb(':memory:')
+    const t = add(db, { status: 'open', mode: 'approval', bot: 'orb', strategy: 'orb' }, [['BUY', 100, 10, T(15, 0)]])
+    const ib = poolIb([])
+    ;(ib.state as { synced?: boolean }).synced = false
+    const e = realEngine(db, ib)
+    e.syncTrades()
+    await e.timeExits(T(15, 56))
+    expect(db.activeTrades().map((x) => [x.id, x.status, x.timeExitSent])).toEqual([[t.id, 'open', false]])
+  })
+
+  it('a cancelled auto trade is not reopened by the approval engine', () => {
+    const db = openDb(':memory:')
+    const t = add(db, { status: 'cancelled', closedAt: Date.now() - 60e3, orderIds: [5, 6, 7] }, [['BUY', 40, 10, Date.now() - 90e3]])
+    realEngine(db, poolIb([pos('AAA', 40, 10)])).syncTrades()
+    expect(db.listTrades().find((x) => x.id === t.id)?.status).toBe('cancelled')
+  })
+
+  it('a settings save cannot change the auto settings, and a save without them keeps them', async () => {
+    const db = openDb(':memory:')
+    const e = realEngine(db, poolIb())
+    const s = e.getSettings()
+    await e.updateSettings({ ...s, auto: { ...s.auto, on: true, live: true } })
+    expect(e.getSettings().auto).toMatchObject({ on: false, live: false })
+    e.saveSettings({ ...e.getSettings(), auto: { ...s.auto, on: true } })
+    const { auto: _drop, ...rest } = e.getSettings()
+    e.saveSettings(rest)
+    expect(e.getSettings().auto.on).toBe(true)
+  })
+
+  it('Flatten switches the auto-bots off', async () => {
+    const db = openDb(':memory:')
+    const e = realEngine(db, poolIb())
+    e.saveSettings({ ...e.getSettings(), auto: { ...e.getSettings().auto, on: true } })
+    await e.flatten()
+    expect(e.getSettings().auto.on).toBe(false)
   })
 })

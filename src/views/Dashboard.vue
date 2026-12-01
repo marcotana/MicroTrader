@@ -201,7 +201,7 @@ const openCount = computed(() => s.value.ib.positions.filter((p) => p.shares !==
       <h2>Positions</h2>
       <button v-if="s.ib.positions.length && !confirmFlatten" class="btn btn--sm" @click="confirmFlatten = true">Flatten bot positions…</button>
       <span v-else-if="confirmFlatten" class="row">
-        <span class="small">Sell every position the bots opened at market?</span>
+        <span class="small">Sell every position the bots opened at market? Auto-bots are switched off too.</span>
         <button class="btn btn--danger btn--sm" @click="act('/flatten', { confirm: true }).then(() => (confirmFlatten = false))">Sell now</button>
         <button class="btn btn--sm" @click="confirmFlatten = false">Cancel</button>
       </span>

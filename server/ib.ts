@@ -109,6 +109,11 @@ export interface IbState {
   realized: number | null
   positions: IbPosition[]
   orders: IbOrder[]
+  /**
+   * True once TWS has sent the positions and the open orders since this connection was made. Until then an empty list
+   * means "not sent yet", not "none", so nothing that sells or closes trades should act on it.
+   */
+  synced?: boolean
   error: string | null
   updatedAt: number
 }
@@ -140,13 +145,20 @@ const fromIb = (symbol: string | undefined) => (symbol ?? '?').replace(/ /g, '.'
 export function createIb() {
   let api: IBApiNext | null = null
   let subs: Subscription[] = []
-  const state: IbState = { status: 'off', host: '127.0.0.1', port: 7497, account: null, paper: false, netLiq: null, cash: null, dayPnl: null, unrealized: null, realized: null, positions: [], orders: [], error: null, updatedAt: 0 }
+  const state: IbState = { status: 'off', host: '127.0.0.1', port: 7497, account: null, paper: false, netLiq: null, cash: null, dayPnl: null, unrealized: null, realized: null, positions: [], orders: [], synced: false, error: null, updatedAt: 0 }
   const touch = () => (state.updatedAt = Date.now())
   // Positions come from one TWS stream and their prices from another; state.positions joins the two.
   let rawPositions: IbPosition[] = []
   let quotes = new Map<string, Quote>()
+  let gotPositions = false
+  let gotOrders = false
+  const unsync = () => {
+    gotPositions = gotOrders = false
+    state.synced = false
+  }
 
   function disconnect() {
+    unsync()
     subs.forEach((s) => s.unsubscribe())
     subs = []
     rawPositions = []
@@ -175,6 +187,8 @@ export function createIb() {
       }),
       a.connectionState.subscribe((s) => {
         state.status = s === ConnectionState.Connected ? 'connected' : s === ConnectionState.Connecting ? 'connecting' : 'off'
+        // A (re)connection sends positions and orders again; until they arrive the old lists may be wrong.
+        unsync()
         touch()
         if (s === ConnectionState.Connected) void onConnected(a)
       }),
@@ -202,6 +216,8 @@ export function createIb() {
             .filter((p) => p.pos !== 0)
             .map((p) => ({ symbol: fromIb(p.contract.symbol), shares: p.pos, avgCost: p.avgCost ?? 0, marketPrice: null, marketValue: null, unrealized: null }))
           state.positions = pricePositions(rawPositions, quotes)
+          gotPositions = true
+          state.synced = gotOrders
           touch()
         }),
         // Market price, value and unrealised P&L per position: TWS sends them through account updates, about every 3 minutes.
@@ -226,6 +242,8 @@ export function createIb() {
             avgFill: num(o.orderStatus?.avgFillPrice),
             ref: o.order.orderRef ?? '',
           }))
+          gotOrders = true
+          state.synced = gotPositions
           touch()
         }),
       )

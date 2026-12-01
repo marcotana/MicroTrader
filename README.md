@@ -143,19 +143,26 @@ them at a time. The site refuses requests that don't come from this PC (IIS rule
     conditions), the auto limits, no trade already in the symbol, no 15-minute pause after a loss on it, and the fee
     check (spread within the list's limit; profit at the target after IBKR fees and the spread at least the minimum).
     Skipped setups are counted on the Overview.
-  - Orders: a bracket with a limit buy at the ask plus 0.1% or 1 cent, reference `mt:auto:<trade>`. Unfilled after 30 s,
-    it is cancelled; partly filled, the rest is cancelled and the stop and target are resized. A position is sold at
-    market after the hold limit (20 min by default) and at 3:55 pm ET.
+  - Orders: a bracket with a limit buy at the ask plus 0.1% or 1 cent, reference `mt:auto:<trade>`; the fee check and the
+    size use that limit. Unfilled after 30 s, the entry is cancelled, and the trade is settled from the entry's final
+    fill once TWS confirms the cancel: none cancels it; some keeps those shares with the stop and target resized (sold
+    at market when they can't be). A position is sold at market after the hold limit (20 min by default) and at
+    3:55 pm ET; the auto engine alone sends these exits, each once. Nothing is closed until TWS has sent positions and
+    orders after a (re)connect, and an open trade TWS shows no shares for keeps its stop. Exits act only on trades of
+    the connected account. A minute read more than 10 s late, or from before a reconnect, is not traded.
   - Limits (Auto → Limits): money in positions, most in one, risk per trade, daily loss stop, trades an hour and a day,
     open positions, the pause after a loss, the minimum net profit, the hold limit, and the fee plan. When the daily
     loss stop is reached every auto position is sold and the auto-bots stay off until the next day, restarts included.
   - Two pools: approval bots and auto-bots are judged only on their own trades (`trades.mode`). The approval daily
     loss stop, money total, caps, loss rules, wash-sale blocks, trades a day and day-trade count leave auto trades out,
     and the approval daily loss stop now uses the approval trades' own P&L instead of TWS's whole-account figure.
-    Nothing caps the two together. Flatten and the kill switch still cover both.
+    Nothing caps the two together. Flatten and the kill switch still cover both; Flatten and Auto → Stop all also switch
+    the auto-bots off (the daily loss stop pauses them for the day without switching them off). A settings save never
+    changes the auto settings: they change only on the Auto page.
   - Live: auto-bots trade a live account only when live trading is unlocked in Settings, "Let auto-bots trade live" is
     on (type AUTO LIVE), and the account holds at least $25,000 (day-trade rule). A bot can only be switched on for
-    live with a backtest in the last 30 days that made money after fees and 5 paper trading days that made money.
+    live with a backtest in the last 30 days that made money after fees and 5 paper trading days that made money; this
+    is checked again before every live entry.
     Frequent losing trades on a live account create wash sales for tax purposes.
   - Backtest (Auto → Backtest): the last 20 weekdays of 1-minute history from TWS, read 10 s apart (IBKR pacing), with
     the live sizing and fee check, half the list's spread limit as the spread, and the stop assumed when a bar touches
