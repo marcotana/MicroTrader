@@ -66,6 +66,8 @@ const age = (p: Proposal) => Math.round((Date.now() - p.createdAt) / 60000)
 </script>
 
 <template>
+  <div class="split">
+  <div>
   <section class="card stack" aria-labelledby="scan-h">
     <div class="row">
       <h2 id="scan-h">Scanner</h2>
@@ -130,7 +132,9 @@ const age = (p: Proposal) => Math.round((Date.now() - p.createdAt) / 60000)
       </div>
     </article>
   </section>
+  </div>
 
+  <div>
   <section v-if="recent.length" class="card stack" aria-labelledby="recent-h">
     <h2 id="recent-h">Recent decisions</h2>
     <div class="scroll">
@@ -149,6 +153,8 @@ const age = (p: Proposal) => Math.round((Date.now() - p.createdAt) / 60000)
       </table>
     </div>
   </section>
+  </div>
+  </div>
 </template>
 
 <style scoped>

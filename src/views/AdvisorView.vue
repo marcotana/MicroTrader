@@ -69,7 +69,8 @@ const earlier = computed(() => st.value?.history.slice(1) ?? [])
   <div class="stack advisor">
     <p v-if="err" class="note note--bad" role="alert">{{ err }}</p>
     <p v-if="!st && !err" class="muted">Loading…</p>
-    <template v-if="st">
+    <div v-if="st" class="split">
+      <div>
       <section class="card stack" aria-labelledby="ask-h">
         <h2 id="ask-h">AI advisor</h2>
         <p v-if="hasKey" class="small">
@@ -91,7 +92,9 @@ const earlier = computed(() => st.value?.history.slice(1) ?? [])
 
       <p v-if="!latest && !st.running" class="muted small">No advice yet. Ask once the bots have some trades or you have run a few backtests; with little to read, the advisor will say so.</p>
       <AdviceCard v-if="latest" :rec="latest" :decide="decide" />
+      </div>
 
+      <div>
       <section v-if="earlier.length" class="stack">
         <h2>Earlier advice</h2>
         <details v-for="r in earlier" :key="r.id" class="card">
@@ -104,7 +107,8 @@ const earlier = computed(() => st.value?.history.slice(1) ?? [])
         </details>
       </section>
       <p class="small muted">The advisor’s answers are not a promise of profit or investment advice. Backtests are approximations, and past prices don’t predict future ones.</p>
-    </template>
+      </div>
+    </div>
   </div>
 </template>
 

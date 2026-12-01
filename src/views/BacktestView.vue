@@ -39,6 +39,8 @@ async function run(id: string) {
 async function runAll() {
   for (const b of BOTS.value) if (b.enabled) await run(b.id)
 }
+/** Scrolls to a bot's results; a plain #bt- link would change the page's hash, which names the tab. */
+const jump = (id: string) => document.getElementById(`bt-${id}`)?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' })
 const pct = (v: number) => `${Math.round(v * 100)}%`
 const pf = (v: number | null) => (v == null ? '∞' : v.toFixed(2))
 const tone = (v: number) => (v > 0 ? 'gain' : v < 0 ? 'loss' : '')
@@ -53,7 +55,8 @@ const days = (from: number | null, to: number | null) => (from && to ? `${new Da
 </script>
 
 <template>
-  <div class="stack">
+  <div class="split split--narrow-left">
+  <div class="stack setup">
     <p class="small muted">
       Signals at a bar’s close, entry at the next bar’s open, the stop checked before the target inside a bar, and costs on
       both sides (0.05% slippage, IBKR fixed commission $0.005 a share, $1 minimum). Sized by your limits:
@@ -77,6 +80,9 @@ const days = (from: number | null, to: number | null) => (from && to ? `${new Da
     </div>
     <div><button class="btn btn--primary" :disabled="!!running" @click="runAll">{{ running ? 'Running…' : 'Backtest every bot that’s on' }}</button></div>
     <p v-if="error" class="note note--bad" role="alert">{{ error }}</p>
+  </div>
+  <div class="stack">
+    <p v-if="!summary.length && !Object.keys(results).length" class="muted small">No results yet. Pick the periods and run the bots that are on, or run one bot from its card.</p>
     <article v-if="summary.length" class="card stack">
       <h2>Summary</h2>
       <div class="scroll">
@@ -84,7 +90,7 @@ const days = (from: number | null, to: number | null) => (from && to ? `${new Da
           <thead><tr><th>Bot</th><th>Period</th><th>Trades</th><th>Won</th><th>Total</th><th>Per trade</th><th>Worst run</th><th>Verdict</th></tr></thead>
           <tbody>
             <tr v-for="x in summary" :key="x.id">
-              <td><a class="to" :href="`#bt-${x.id}`">{{ x.name }}</a></td>
+              <td><a class="to" :href="`#bt-${x.id}`" @click.prevent="jump(x.id)">{{ x.name }}</a></td>
               <td>{{ PERIOD_LABEL[x.r.period] }}<span v-if="short(x.r)" class="muted"> (got {{ x.r.gotDays }} days)</span></td>
               <td>{{ x.r.overall.trades }}</td>
               <td>{{ x.r.overall.trades ? pct(x.r.overall.winRate) : '–' }}</td>
@@ -154,9 +160,16 @@ const days = (from: number | null, to: number | null) => (from && to ? `${new Da
       </template>
     </article>
   </div>
+  </div>
 </template>
 
 <style scoped>
+@media (min-width: 1024px) {
+  .setup {
+    position: sticky;
+    top: calc(var(--header-h, 0px) + 16px);
+  }
+}
 .head {
   display: flex;
   justify-content: space-between;

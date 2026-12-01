@@ -130,7 +130,8 @@ const openCount = computed(() => s.value.ib.positions.filter((p) => p.shares !==
     <span>{{ waiting }} proposal{{ waiting === 1 ? '' : 's' }} waiting for you.</span>
     <button class="btn btn--primary btn--sm" @click="emit('go', 'proposals')">Open Proposals</button>
   </p>
-  <section class="card stack" aria-labelledby="pnl-h">
+  <div class="dash">
+  <section class="card stack wide" aria-labelledby="pnl-h">
     <div class="row">
       <h2 id="pnl-h">Profit and loss</h2>
       <div class="seg" role="group" aria-label="Time range">
@@ -145,15 +146,7 @@ const openCount = computed(() => s.value.ib.positions.filter((p) => p.shares !==
     </p>
     <p class="small muted">After commissions. A point is saved every 5 minutes while the market is open and once after the close; the right-hand end is now.</p>
   </section>
-  <section class="stack" aria-labelledby="bots-h">
-    <h2 id="bots-h">Bots</h2>
-    <p v-if="!cards.length" class="muted small">No bots yet. Add one on the Bots tab.</p>
-    <div class="botgrid">
-      <BotCard v-for="c in cards" :key="c.id" v-bind="c" :spark="spark(c.id)" />
-    </div>
-  </section>
-  <section class="grid">
-    <div class="card stack">
+    <section class="card stack" aria-label="Connection">
       <h2>Connection</h2>
       <template v-if="s.ib.status === 'off'">
         <p class="small muted">
@@ -177,9 +170,9 @@ const openCount = computed(() => s.value.ib.positions.filter((p) => p.shares !==
         <button class="btn btn--sm" :disabled="busy" @click="act('/disconnect')">Disconnect</button>
       </template>
       <p v-if="s.ib.error" class="note note--warn small">TWS: {{ s.ib.error }}</p>
-    </div>
+    </section>
 
-    <div class="card stack">
+    <section class="card stack" aria-label="Limits">
       <h2>Limits</h2>
       <dl class="kv num">
         <dt>Open positions</dt><dd>{{ usd(exposure, 0) }} of {{ usd(s.settings.limits.maxTotal, 0) }}</dd>
@@ -193,11 +186,17 @@ const openCount = computed(() => s.value.ib.positions.filter((p) => p.shares !==
       <p v-if="s.settings.avoidWashSales" class="small muted">
         Wash-sale blocks: {{ s.limits.wash.length ? s.limits.wash.map((w) => w.symbol).join(', ') : 'none' }}
       </p>
+    </section>
+
+  <section class="stack span-all" aria-labelledby="bots-h">
+    <h2 id="bots-h">Bots</h2>
+    <p v-if="!cards.length" class="muted small">No bots yet. Add one on the Bots tab.</p>
+    <div class="botgrid">
+      <BotCard v-for="c in cards" :key="c.id" v-bind="c" :spark="spark(c.id)" />
     </div>
   </section>
 
-
-  <section class="card stack">
+  <section class="card stack span-all">
     <div class="row">
       <h2>Positions</h2>
       <button v-if="s.ib.positions.length && !confirmFlatten" class="btn btn--sm" @click="confirmFlatten = true">Flatten bot positions…</button>
@@ -233,13 +232,14 @@ const openCount = computed(() => s.value.ib.positions.filter((p) => p.shares !==
       </div>
     </template>
   </section>
+  </div>
 </template>
 
 <style scoped>
 .botgrid {
   display: grid;
   gap: 16px;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
   align-items: start;
 }
 .acct {
@@ -252,10 +252,30 @@ const openCount = computed(() => s.value.ib.positions.filter((p) => p.shares !==
     line-height: 1.9;
   }
 }
-.grid {
+/* Chart, connection and limits side by side on wide screens; bots and positions take full rows under them. */
+.dash {
   display: grid;
   gap: 16px;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  align-items: start;
+}
+.dash > * {
+  min-width: 0;
+}
+@media (min-width: 768px) {
+  .dash {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .wide {
+    grid-column: 1 / -1;
+  }
+}
+@media (min-width: 1280px) {
+  .dash {
+    grid-template-columns: repeat(4, 1fr);
+  }
+  .wide {
+    grid-column: span 2;
+  }
 }
 h2 {
   font-size: 16px;
