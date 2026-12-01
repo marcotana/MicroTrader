@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { app, call, refresh, signed, usd } from './api'
+import { parseHash, toHash, type PageId } from './core/nav'
 import Dashboard from './views/Dashboard.vue'
 import ProposalsView from './views/ProposalsView.vue'
 import BotsView from './views/BotsView.vue'
@@ -22,7 +23,23 @@ const tabs = [
   { id: 'trades', label: 'Trades & log' },
   { id: 'settings', label: 'Settings' },
 ] as const
-const tab = ref<(typeof tabs)[number]['id']>('dash')
+// The page and sub-tab live in the location hash (#settings/rules), so reload and Back return to them.
+const start = parseHash(location.hash)
+const tab = ref<PageId>(start.page)
+const sub = ref<string | null>(start.sub)
+function go(page: PageId, s?: string | null) {
+  const next = parseHash(toHash(page, s ?? null))
+  if (next.page === tab.value && next.sub === sub.value) return
+  tab.value = next.page
+  sub.value = next.sub
+  history.pushState(null, '', toHash(next.page, next.sub))
+}
+const setSub = (s: string) => go(tab.value, s)
+const onPop = () => {
+  const h = parseHash(location.hash)
+  tab.value = h.page
+  sub.value = h.sub
+}
 
 let timer: ReturnType<typeof setInterval> | undefined
 // The header's height, for sticky bars below it (it wraps to more rows on narrow screens).
@@ -35,8 +52,10 @@ onMounted(() => {
   }
   void refresh()
   timer = setInterval(() => void refresh(), 5000)
+  window.addEventListener('popstate', onPop)
 })
 onUnmounted(() => {
+  window.removeEventListener('popstate', onPop)
   clearInterval(timer)
   ro?.disconnect()
 })
@@ -75,7 +94,7 @@ async function act(path: string, body: unknown = {}) {
       </template>
     </div>
     <nav class="tabs" aria-label="Sections">
-      <button v-for="t in tabs" :key="t.id" class="tab" :class="{ 'tab--on': tab === t.id }" :aria-current="tab === t.id ? 'page' : undefined" @click="tab = t.id">
+      <button v-for="t in tabs" :key="t.id" class="tab" :class="{ 'tab--on': tab === t.id }" :aria-current="tab === t.id ? 'page' : undefined" @click="go(t.id)">
         {{ t.label }}<span v-if="t.id === 'proposals' && open" class="count">{{ open }}</span>
       </button>
     </nav>
@@ -85,7 +104,7 @@ async function act(path: string, body: unknown = {}) {
     <p v-if="s?.settings.halted" class="note note--bad">Trading is halted (kill switch). No orders will be sent. Open positions keep their stops.</p>
     <p v-if="!s" class="muted">Loading…</p>
     <template v-else>
-      <Dashboard v-if="tab === 'dash'" :act="act" :busy="busy" @go="tab = $event" />
+      <Dashboard v-if="tab === 'dash'" :act="act" :busy="busy" @go="go($event)" />
       <ProposalsView v-else-if="tab === 'proposals'" :act="act" />
       <BotsView v-else-if="tab === 'bots'" />
       <GroupsView v-else-if="tab === 'groups'" />
@@ -163,8 +182,6 @@ async function act(path: string, body: unknown = {}) {
   font-weight: 600;
 }
 .main {
-  max-width: 1200px;
-  margin: 0 auto;
   padding: 16px 20px 48px;
   display: grid;
   gap: 16px;

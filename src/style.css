@@ -473,3 +473,40 @@ input[type='range'] {
   margin: 0;
   font-weight: 550;
 }
+
+/* ---- page layout: card grids, a full-width row, two columns, and the panels under sub-tabs */
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  gap: 16px;
+  align-items: start;
+}
+.span-all {
+  grid-column: 1 / -1;
+}
+.split {
+  display: grid;
+  gap: 16px;
+  align-items: start;
+}
+.split > * {
+  min-width: 0;
+  display: grid;
+  gap: 16px;
+}
+@media (min-width: 1024px) {
+  .split {
+    grid-template-columns: 1fr 1fr;
+  }
+  .split--narrow-left {
+    grid-template-columns: 1fr 2fr;
+  }
+}
+.panel {
+  display: grid;
+  gap: 16px;
+  padding-top: 4px;
+}
+.card p {
+  max-width: 75ch;
+}
