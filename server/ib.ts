@@ -117,6 +117,22 @@ const num = (v: unknown): number | null => {
   const n = typeof v === 'string' ? Number(v) : typeof v === 'number' ? v : NaN
   return Number.isFinite(n) && Math.abs(n) < 1e300 ? n : null
 }
+/** The real-time bid, ask and last from a market data update. Delayed ticks (66-68) are ignored, as is TWS's -1 for none. */
+export function realtimeQuote(ticks: ReadonlyMap<number, { value?: number }>): { bid: number | null; ask: number | null; last: number | null } {
+  const get = (k: number) => {
+    const v = num(ticks.get(k)?.value)
+    return v != null && v > 0 ? v : null
+  }
+  return { bid: get(1), ask: get(2), last: get(4) }
+}
+const ibError = (e: unknown) => new Error((e as { error?: Error })?.error?.message ?? String(e))
+/** A TWS bar as the app's Bar; times come as epoch seconds (YYYYMMDD for daily bars, taken at 9:30 ET). */
+function fromIbBar(b: { time?: string | number; open?: number; high?: number; low?: number; close?: number; volume?: number }): Bar {
+  const t = String(b.time ?? '')
+  const ms = /^\d{8}$/.test(t) ? Date.parse(`${t.slice(0, 4)}-${t.slice(4, 6)}-${t.slice(6)}T14:30:00Z`) : Number(t) * 1000
+  return { t: ms, o: b.open ?? NaN, h: b.high ?? NaN, l: b.low ?? NaN, c: b.close ?? NaN, v: Math.max(0, b.volume ?? 0) }
+}
+const goodBar = (b: Bar) => Number.isFinite(b.t) && Number.isFinite(b.c)
 /** IBKR writes class shares with a space: BRK.B is "BRK B". */
 const stock = (symbol: string) => new Stock(symbol.replace(/\./g, ' '), 'SMART', 'USD')
 const fromIb = (symbol: string | undefined) => (symbol ?? '?').replace(/ /g, '.')
@@ -238,14 +254,32 @@ export function createIb() {
    */
   async function bars(symbol: string, tf: Timeframe, duration?: string): Promise<Bar[]> {
     const raw = await need().getHistoricalData(stock(symbol), '', duration ?? (tf === '5m' ? '10 D' : '2 Y'), tf === '5m' ? BarSizeSetting.MINUTES_FIVE : BarSizeSetting.DAYS_ONE, WhatToShow.TRADES, 1, 2)
-    return raw
-      .map((b) => {
-        const t = String(b.time ?? '')
-        // Intraday times come as epoch seconds; daily as YYYYMMDD (taken at 9:30 ET, the session's start).
-        const ms = /^\d{8}$/.test(t) ? Date.parse(`${t.slice(0, 4)}-${t.slice(4, 6)}-${t.slice(6)}T14:30:00Z`) : Number(t) * 1000
-        return { t: ms, o: b.open ?? NaN, h: b.high ?? NaN, l: b.low ?? NaN, c: b.close ?? NaN, v: Math.max(0, b.volume ?? 0) }
-      })
-      .filter((b) => Number.isFinite(b.t) && Number.isFinite(b.c))
+    return raw.map(fromIbBar).filter(goodBar)
+  }
+
+  /** The last two hours of 1-minute bars, regular hours only, to start an auto-bot's series. */
+  async function history1m(symbol: string): Promise<Bar[]> {
+    const raw = await need().getHistoricalData(stock(symbol), '', '7200 S', BarSizeSetting.MINUTES_ONE, WhatToShow.TRADES, 1, 2)
+    return raw.map(fromIbBar).filter(goodBar)
+  }
+
+  /**
+   * Real-time 5-second bars and bid/ask/last for one stock, for the auto-bots. Needs a real-time data subscription: with
+   * only delayed data no bars arrive and the quote stays empty. Returns a function that ends both subscriptions.
+   */
+  function stream(symbol: string, on: { bar5: (b: Bar) => void; quote: (q: { bid: number | null; ask: number | null; last: number | null }) => void; error: (e: Error) => void }): () => void {
+    const a = need()
+    const subs: Subscription[] = [
+      a.getRealTimeBars(stock(symbol), WhatToShow.TRADES, true).subscribe({
+        next: (b) => {
+          const bar = fromIbBar(b)
+          if (goodBar(bar)) on.bar5(bar)
+        },
+        error: (e) => on.error(ibError(e)),
+      }),
+      a.getMarketData(stock(symbol), '', false, false).subscribe({ next: (u) => on.quote(realtimeQuote(u.all)), error: (e) => on.error(ibError(e)) }),
+    ]
+    return () => subs.forEach((s) => s.unsubscribe())
   }
 
   /** The last price (real-time or delayed, whichever the account gets). */
@@ -305,7 +339,7 @@ export function createIb() {
         .getMarketScanner({ instrument: Instrument.STK, locationCode: LocationCode.STK_US_MAJOR, scanCode: ScanCode[sub.scanCode], abovePrice: sub.abovePrice, belowPrice: sub.belowPrice, aboveVolume: sub.aboveVolume, numberOfRows: sub.rows })
         .subscribe({
           next: (u) => finish(() => resolve([...u.all.values()].sort((x, y) => x.rank - y.rank).map((r) => fromIb(r.contract.contract.symbol)))),
-          error: (e) => finish(() => reject(new Error((e as { error?: Error })?.error?.message ?? String(e)))),
+          error: (e) => finish(() => reject(ibError(e))),
         })
     })
   }
@@ -324,6 +358,6 @@ export function createIb() {
     )
   }
 
-  return { state, connect, disconnect, bars, price, placeBracket, sellMarket, cancel, cancelAll, scan, executions }
+  return { state, connect, disconnect, bars, history1m, stream, price, placeBracket, sellMarket, cancel, cancelAll, scan, executions }
 }
 export type Ib = ReturnType<typeof createIb>

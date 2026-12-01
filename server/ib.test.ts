@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { bracketOrders, parseExecTime, pricePositions, type IbPosition } from './ib.ts'
+import { bracketOrders, parseExecTime, pricePositions, realtimeQuote, type IbPosition } from './ib.ts'
 
 describe('ib', () => {
   it('parseExecTime reads TWS execution times', () => {
@@ -32,5 +32,17 @@ describe('bracket orders', () => {
     expect(parent).toMatchObject({ action: 'BUY', orderType: 'LMT', lmtPrice: 10.02, transmit: false })
     expect(take).toMatchObject({ action: 'SELL', orderType: 'LMT', lmtPrice: 11, parentId: 100 })
     expect(stop).toMatchObject({ action: 'SELL', orderType: 'TRAIL', auxPrice: 0.5, trailStopPrice: 9.5, parentId: 100, transmit: true })
+  })
+})
+
+describe('TWS: real-time quotes for auto-bots', () => {
+  const ticks = (o: Record<number, number>) => new Map(Object.entries(o).map(([k, v]) => [Number(k), { value: v }]))
+  it('reads bid, ask and last from real-time ticks', () => {
+    expect(realtimeQuote(ticks({ 1: 9.99, 2: 10, 4: 10 }))).toEqual({ bid: 9.99, ask: 10, last: 10 })
+    expect(realtimeQuote(ticks({ 1: 9.99 }))).toEqual({ bid: 9.99, ask: null, last: null })
+  })
+  it('ignores delayed ticks and the -1 TWS sends for no price', () => {
+    expect(realtimeQuote(ticks({ 66: 9.99, 67: 10, 68: 10 }))).toEqual({ bid: null, ask: null, last: null })
+    expect(realtimeQuote(ticks({ 1: -1, 2: 0, 4: 10 }))).toEqual({ bid: null, ask: null, last: 10 })
   })
 })
