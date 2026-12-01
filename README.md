@@ -104,6 +104,10 @@ them at a time. The site refuses requests that don't come from this PC (IIS rule
   pattern-day-trader rule, paper-only unless unlocked, kill switch.
 - `server/engine.ts`: scanner (every 5 minutes in market hours by default, or 10, 15, 30 or 60 as chosen on the Proposals tab, which counts down to the next scan; swing bots after 3:30 pm ET), approvals, trade
   tracking against TWS, intraday exits at 3:55 pm ET, kill switch (cancels unfilled entries, keeps stops), Flatten.
+  Close (Trades tab) sells one trade at market under its own reference, cancelling its orders. A trade sold by hand
+  in TWS is noticed when its shares are gone but its stop and target still work for 15 s: they are cancelled, the
+  trade closes as "Sold in TWS (outside the app)", and the unreferenced sells of that symbol made after it opened are
+  recorded against it (up to its unsold shares), so its P&L counts.
   Swing exits at 3:50 pm ET: a swing trade held since an earlier day is sold at market when its strategy's exit
   rule fires on today's bar, or once it has been held its most days (the same rules the backtest uses). Its stop
   and target are cancelled first. These run whatever the kill switch says, and an exit that didn't fill is sent

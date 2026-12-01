@@ -28,6 +28,7 @@ import { createAdvisor } from './advisor.ts'
  *   POST /api/scan                          scan now (swing bots too)
  *   POST /api/proposals/:id/approve | /reject
  *   POST /api/halt | /api/resume | /api/flatten
+ *   POST /api/trades/:id/close   {confirm: true}: cancels one trade's orders and sells its shares at market
  *   POST /api/backtest  {bot, params?, symbols?}
  *   GET  /api/news                         headlines, scores, the dial and its history, crypto mood
  *   POST /api/news/refresh                 read the feeds now
@@ -197,6 +198,14 @@ export function createApi(root: string) {
       if (b.confirm !== true) return send(res, 400, { error: 'Confirm first' })
       await engine.flatten()
       return send(res, 200, state())
+    }
+    const tc = path.match(/^\/trades\/([0-9a-f-]{36})\/close$/)
+    if (tc && m === 'POST') {
+      if (b.confirm !== true) return send(res, 400, { error: 'Confirm first' })
+      const t = db.activeTrades().find((x) => x.id === tc[1])
+      if (!t) return send(res, 404, { error: 'No open or working trade with that id' })
+      const r = t.mode === 'auto' ? await auto.closeOne(t.id) : await engine.closeOne(t.id)
+      return send(res, 200, { result: r, ...state() })
     }
     if (path === '/backtest' && m === 'POST') return send(res, 200, await runBacktest(b))
     if (path === '/auto' && m === 'PUT') return send(res, 200, { settings: updateAuto(db, ib, engine, b) })

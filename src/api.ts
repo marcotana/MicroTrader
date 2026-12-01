@@ -37,6 +37,8 @@ export interface Trade {
   openedAt: number
   status: string
   exitNote: string | null
+  /** An exit (3:55 pm, a time stop, Close) has been sent */
+  timeExitSent: boolean
   /** Opened by an approved proposal, or by an auto-bot */
   mode: 'approval' | 'auto'
 }

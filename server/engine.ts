@@ -40,7 +40,7 @@ type RuleState = Record<string, { key: string; sold: boolean; logged: boolean; c
 const ruleSig = (r: LossRule) => JSON.stringify({ ...r, on: true })
 import type { Bar, Strategy, Timeframe } from '../src/core/types.ts'
 import type { Db } from './db.ts'
-import type { Bracket, Ib } from './ib.ts'
+import type { Bracket, Ib, IbExecution } from './ib.ts'
 import { downloadIndexGroups } from './indexes.ts'
 import { completed, mergeBars, withDividends, yahooBars, yahooDividends, type Dividend } from './yahoo.ts'
 
@@ -114,6 +114,10 @@ const SCAN_SLOW_MS = 4 * 60_000
 const ENTRY_GRACE_MS = 10 * 60_000
 /** A trade marked cancelled this recently is reopened if its entry turns out to have filled. */
 const REOPEN_WITHIN_MS = 3 * 864e5
+/** An open trade with no shares held while its own stop or target still works this long was sold by hand in TWS. */
+const ORPHAN_MS = 15_000
+/** The exit note of a trade sold by hand in TWS; its unreferenced sell fills are recorded against it. */
+export const SOLD_IN_TWS = 'Sold in TWS (outside the app)'
 const fail = (status: number, message: string) => Object.assign(new Error(message), { status })
 const clamp = (v: unknown, lo: number, hi: number, d: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d)
 
@@ -1019,6 +1023,8 @@ export function createEngine(
   }
 
   const inactiveWarned = new Set<string>()
+  /** Trade id → when it was first seen open with no shares held and its own orders still working. */
+  const orphanSince = new Map<string, number>()
   /**
    * Trades follow TWS: a position means open; no position and no orders left means closed or cancelled.
    * A new entry is not given up just because TWS hasn't listed its orders yet: TWS can hold an order (an order
@@ -1036,6 +1042,20 @@ export function createEngine(
       const held = ib.state.positions.find((p) => p.symbol === t.symbol && p.shares > 0)
       const mine = ib.state.orders.filter((o) => t.orderIds.includes(o.orderId))
       const live = mine.some((o) => !/Filled|Cancel|Inactive/i.test(o.status))
+      // Sold by hand in TWS: the shares are gone but the stop and target still work, and would sell shares that aren't
+      // there. A short wait first, since a filled stop or target can show before its partner's cancel does.
+      if (t.status === 'open' && !held && live && !t.timeExitSent && t.exitNote !== SOLD_IN_TWS) {
+        const since = orphanSince.get(t.id) ?? now
+        orphanSince.set(t.id, since)
+        if (now - since < ORPHAN_MS) continue
+        orphanSince.delete(t.id)
+        const working = mine.filter((o) => !/Filled|Cancel|Inactive/i.test(o.status)).map((o) => o.orderId)
+        cancelAll(working)
+        db.updateTrade(t.id, { exitNote: SOLD_IN_TWS })
+        log('warn', `${t.symbol}: TWS shows no shares but the trade's stop and target were still working, so it was sold outside the app. They were cancelled; the trade closes once TWS confirms, and the sell is recorded against it.`)
+        continue
+      }
+      if (held || !live) orphanSince.delete(t.id)
       if (t.status === 'working' && !held && !live) {
         const entry = mine.find((o) => o.orderId === t.orderIds[0])
         if (entry && /Inactive/i.test(entry.status)) {
@@ -1107,6 +1127,32 @@ export function createEngine(
       const t = m && db.tradeByRef(m[1])
       if (!t) continue
       if (db.addFill({ execId: x.execId, tradeId: t.id, side: x.side, shares: x.shares, price: x.price, at: x.at, commission: x.commission })) added++
+    }
+    added += recordHandSells(execs)
+    return added
+  }
+
+  /**
+   * Sells made by hand in TWS carry no app reference. For a trade the sync found sold that way, unreferenced sells of
+   * its symbol made after it opened are recorded against it, oldest first, up to the shares it still had.
+   */
+  function recordHandSells(execs: IbExecution[]): number {
+    const trades = db.allTrades().filter((t) => t.exitNote === SOLD_IN_TWS && t.openedAt > Date.now() - REOPEN_WITHIN_MS)
+    if (!trades.length) return 0
+    const fills = db.fillsFor(trades.map((t) => t.id))
+    const loose = execs.filter((x) => x.side === 'SELL' && !APP_REF.test(x.orderRef)).sort((a, b) => a.at - b.at)
+    let added = 0
+    for (const t of trades) {
+      const r = tradeResult(fills.get(t.id) ?? [])
+      let left = (r.bought || t.shares) - r.sold
+      for (const x of loose) {
+        if (left <= 0) break
+        if (x.symbol !== t.symbol || x.at < t.openedAt || x.shares > left) continue
+        if (db.addFill({ execId: x.execId, tradeId: t.id, side: 'SELL', shares: x.shares, price: x.price, at: x.at, commission: x.commission })) {
+          added++
+          left -= x.shares
+        }
+      }
     }
     return added
   }
@@ -1295,6 +1341,28 @@ export function createEngine(
     for (const s of await sellTrades(db.activeTrades(), { who: 'Flatten', cancelIdle: true })) log('order', `Flatten: sold ${s} at market`)
   }
 
+  /**
+   * Closes one approval trade from the app: cancels its orders and sells the shares it holds at market under its own
+   * reference, so the sell is recorded against it.
+   */
+  async function closeOne(id: string): Promise<{ sold: number }> {
+    if (ib.state.status !== 'connected') throw fail(409, 'Not connected to TWS')
+    if (ib.state.synced === false) throw fail(409, 'TWS has not sent positions and orders yet; try again in a moment')
+    const t = db.activeTrades('approval').find((x) => x.id === id)
+    if (!t) throw fail(404, 'No open or working trade with that id')
+    const n = sharesToSell([t]).get(t.id) ?? 0
+    cancelAll(t.orderIds)
+    db.updateTrade(t.id, { timeExitSent: true, exitSentAt: Date.now(), exitNote: 'Closed from the app' })
+    if (n > 0)
+      try {
+        await ib.sellMarket(t.symbol, n, `${refOf(t)}:close`)
+      } catch (e) {
+        throw fail(502, `Selling ${t.symbol} failed (${(e as Error).message}). Its stop and target are cancelled: sell it in TWS.`)
+      }
+    log('order', `Closed from the app: ${t.symbol}${n > 0 ? `, sold ${n} at market` : ', orders cancelled (no shares held)'}`)
+    return { sold: n }
+  }
+
   /** Rebuilds every daily group from the TWS scanner; a group keeps its last list when the scanner can't answer. */
   async function rebuildDaily(now = Date.now()) {
     const clock = marketClock(now)
@@ -1421,6 +1489,6 @@ export function createEngine(
   /** When the scanner next runs on its own, epoch ms; null while it is off or trading is halted. */
   const nextScan = (now = Date.now()) => (settings.scanner && !settings.halted ? nextScanAt(now, settings.scanEveryMin, lastScanSlot) : null)
 
-  return { nextScan, poolDayPnl, timeExits, watchedSymbols, historyBars, reversalExits, rebuildTop, checkRules, updateSettings, limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
+  return { closeOne, nextScan, poolDayPnl, timeExits, watchedSymbols, historyBars, reversalExits, rebuildTop, checkRules, updateSettings, limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
 }
 export type Engine = ReturnType<typeof createEngine>

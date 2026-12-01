@@ -495,3 +495,24 @@ describe('auto engine: final review fixes', () => {
     expect(s.ib.sold).toEqual([])
   })
 })
+
+describe('auto engine: closing one trade', () => {
+  it('sells one auto trade at market under its own reference', async () => {
+    const s = setup()
+    const t = autoTrade(s.db, { symbol: 'BBB' })
+    autoTrade(s.db, { symbol: 'CCC', orderIds: [71, 72, 73] })
+    ;(s.ib.state as { positions: unknown[] }).positions = [held('BBB', 100), held('CCC', 100)]
+    expect(await s.auto.closeOne(t.id)).toEqual({ sold: 100 })
+    expect(s.ib.sold).toEqual([['BBB', 100, `mt:auto:${t.id.slice(0, 8)}:close`]])
+    expect(s.ib.cancelled).toEqual([91, 92, 93])
+  })
+
+  it('with nothing held it cancels the orders; an unknown trade is refused', async () => {
+    const s = setup()
+    const t = autoTrade(s.db, { symbol: 'BBB' })
+    expect(await s.auto.closeOne(t.id)).toEqual({ sold: 0 })
+    expect(s.ib.cancelled).toEqual([91, 92, 93])
+    expect(s.db.activeTrades('auto')[0]).toMatchObject({ exitNote: 'Closed from the app' })
+    await expect(s.auto.closeOne('nope')).rejects.toThrow(/No open or working trade/)
+  })
+})

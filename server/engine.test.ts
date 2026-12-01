@@ -1323,4 +1323,70 @@ describe('engine: approval and auto pools', () => {
     await e.flatten()
     expect(e.getSettings().auto.on).toBe(false)
   })
+
+  const order = (orderId: number, status = 'Submitted', action = 'SELL') => ({ orderId, parentId: 5, symbol: 'AAA', action, type: 'STP', qty: 100, limit: null, stop: 9, status, filled: 0, avgFill: null, ref: '' })
+  const approvalTrade = (db: ReturnType<typeof openDb>, o: Partial<TradeRow> = {}) => add(db, { status: 'open', mode: 'approval', bot: 'orb', strategy: 'orb', orderIds: [5, 6, 7], ...o }, [['BUY', 100, 10, Date.now() - 120e3]])
+  function withCancels(ib: Ib) {
+    const cancelled: number[] = []
+    ;(ib as unknown as { cancel: (id: number) => void }).cancel = (id) => void cancelled.push(id)
+    return cancelled
+  }
+
+  it('a trade sold by hand in TWS: its stop and target are cancelled and it closes as sold in TWS', () => {
+    const db = openDb(':memory:')
+    const t = approvalTrade(db)
+    const ib = poolIb([])
+    const cancelled = withCancels(ib)
+    ;(ib.state as { orders: unknown[] }).orders = [order(6), order(7)]
+    const e = realEngine(db, ib)
+    const now = Date.now()
+    e.syncTrades(now)
+    expect(cancelled).toEqual([]) // a moment's gap between the position and the orders is normal
+    e.syncTrades(now + 16_000)
+    expect(cancelled).toEqual([6, 7])
+    expect(db.activeTrades()[0]).toMatchObject({ id: t.id, status: 'open', exitNote: expect.stringMatching(/Sold in TWS/) })
+    ;(ib.state as { orders: unknown[] }).orders = [order(6, 'Cancelled'), order(7, 'Cancelled')]
+    e.syncTrades(now + 18_000)
+    expect(db.listTrades().find((x) => x.id === t.id)).toMatchObject({ status: 'closed', exitNote: expect.stringMatching(/Sold in TWS/) })
+  })
+
+  it('a trade still held, or being closed by the app, is not taken for one sold by hand', () => {
+    const db = openDb(':memory:')
+    approvalTrade(db)
+    approvalTrade(db, { symbol: 'BBB', orderIds: [15, 16, 17], timeExitSent: true })
+    const ib = poolIb([pos('AAA', 100, 10)])
+    const cancelled = withCancels(ib)
+    ;(ib.state as { orders: unknown[] }).orders = [order(6), order(7), { ...order(16), symbol: 'BBB' }]
+    const e = realEngine(db, ib)
+    e.syncTrades(Date.now())
+    e.syncTrades(Date.now() + 60_000)
+    expect(cancelled).toEqual([])
+  })
+
+  it('a sell made by hand in TWS is recorded against the trade it closed', async () => {
+    const db = openDb(':memory:')
+    const t = approvalTrade(db, { status: 'closed', exitNote: 'Sold in TWS (outside the app)', closedAt: Date.now() - 30e3 })
+    const ib = poolIb()
+    const at = Date.now() - 60e3
+    ;(ib as unknown as { executions: () => Promise<IbExecution[]> }).executions = async () => [
+      { execId: 'm1', orderRef: '', symbol: 'AAA', side: 'SELL', shares: 100, price: 11, at, commission: 1 },
+      { execId: 'm2', orderRef: '', symbol: 'ZZZ', side: 'SELL', shares: 100, price: 11, at, commission: 1 },
+      { execId: 'm0', orderRef: '', symbol: 'AAA', side: 'SELL', shares: 50, price: 9, at: t.openedAt - 60e3, commission: 1 },
+    ]
+    await realEngine(db, ib).recordFills()
+    expect(db.fillsFor([t.id]).get(t.id)?.map((f) => f.execId).sort()).toEqual(['m1', `${t.id}BUY${t.openedAt}`].sort())
+  })
+
+  it('closes one approval trade from the app: cancels its orders and sells it under its own reference', async () => {
+    const db = openDb(':memory:')
+    const t = approvalTrade(db)
+    approvalTrade(db, { symbol: 'BBB', orderIds: [15, 16, 17] })
+    const ib = poolIb([pos('AAA', 100, 10), pos('BBB', 100, 10)])
+    const cancelled = withCancels(ib)
+    const r = await realEngine(db, ib).closeOne(t.id)
+    expect(r).toEqual({ sold: 100 })
+    expect(ib.sold).toEqual([['AAA', 100, `mt:${t.id.slice(0, 8)}:close`]])
+    expect(cancelled).toEqual([5, 6, 7])
+    expect(db.activeTrades().find((x) => x.id === t.id)).toMatchObject({ timeExitSent: true, exitNote: 'Closed from the app' })
+  })
 })

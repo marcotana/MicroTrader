@@ -126,6 +126,26 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     for (const t of active()) if (await closeTrade(t, why)) sold++
     return sold
   }
+  /**
+   * Closes one auto trade from the app: its orders are cancelled and its shares sold at market under its own reference.
+   * With no shares held the orders are just cancelled (a sell made in TWS, say).
+   */
+  async function closeOne(id: string): Promise<{ sold: number }> {
+    const fail = (status: number, msg: string) => Object.assign(new Error(msg), { status })
+    if (ib.state.status !== 'connected') throw fail(409, 'Not connected to TWS')
+    if (ib.state.synced === false) throw fail(409, 'TWS has not sent positions and orders yet; try again in a moment')
+    const t = active().find((x) => x.id === id)
+    if (!t) throw fail(404, 'No open or working trade with that id')
+    const why = 'Closed from the app'
+    const n = Math.min(heldShares(t.symbol), t.shares)
+    if (n <= 0) {
+      cancelAll(t.orderIds)
+      db.updateTrade(t.id, { timeExitSent: true, exitNote: why })
+      note(`${tag()} ${t.symbol}: ${why}; no shares held, orders cancelled`)
+      return { sold: 0 }
+    }
+    return { sold: (await closeTrade(t, why)) ? n : 0 }
+  }
   /** Stop all from the Auto tab: switches the auto-bots off, then sells everything they hold. */
   async function haltAll(why: string): Promise<number> {
     const s = engine.getSettings()
@@ -465,7 +485,7 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     }
   }
 
-  return { tick, onBar5, onQuote, stopAll, haltAll, status, backtest, backtestProgress: () => backtesting && { ...backtesting } }
+  return { tick, onBar5, onQuote, stopAll, haltAll, closeOne, status, backtest, backtestProgress: () => backtesting && { ...backtesting } }
 }
 export type Auto = ReturnType<typeof createAuto>
 
