@@ -143,6 +143,13 @@ describe('the bots and the backtester', () => {
     expect(defaultSettings().bots.orb).toMatchObject({ groups: [MY_WATCHLIST], extra: [], exclude: [] })
   })
 
+  it('scans every 5 minutes unless another listed interval is chosen', () => {
+    expect(defaultSettings().scanEveryMin).toBe(5)
+    expect(cleanSettings({ scanEveryMin: 15 }).scanEveryMin).toBe(15)
+    expect(cleanSettings({ scanEveryMin: 7 }).scanEveryMin).toBe(5)
+    expect(cleanSettings({ scanEveryMin: '30' }).scanEveryMin).toBe(5)
+  })
+
   it('migrates the old watchlist into My watchlist without changing what bots watch', () => {
     const old = { watchlist: ['SOUN', 'RXRX', 'IONQ'], bots: { orb: { enabled: true, symbols: ['IONQ', 'SOUN', 'RXRX'] }, rsi2: { enabled: false, symbols: ['SOUN'] } } }
     const { raw, watchlist } = migrateLegacy(old)

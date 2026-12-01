@@ -93,7 +93,7 @@ export interface AppState {
   settings: Settings
   ib: IbView
   clock: { open: boolean; label: string; day: string }
-  scanner: { lastScan: number; scanning: boolean; lastError: string | null; sources: Record<string, string> }
+  scanner: { lastScan: number; scanning: boolean; lastError: string | null; sources: Record<string, string>; nextScan: number | null }
   /** Today's swing shortlists (bots watching more than 40 symbols), or null before the first one */
   shortlist: { day: string; byBot: Record<string, { from: number; key: string; symbols: string[] }> } | null
   proposals: Proposal[]

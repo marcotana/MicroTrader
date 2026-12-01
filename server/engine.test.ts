@@ -5,7 +5,7 @@ import { NO_CAPS, type BotSettings, type LossRule } from '../src/core/settings.t
 import type { DailyScan, Group } from '../src/core/groups.ts'
 import type { Bar, Timeframe } from '../src/core/types.ts'
 import { openDb, type TradeRow } from './db.ts'
-import { bracketRequest, createEngine as realEngine, marketClock } from './engine.ts'
+import { bracketRequest, createEngine as realEngine, marketClock, nextScanAt, scanSlot } from './engine.ts'
 import type { Ib, IbExecution } from './ib.ts'
 
 /** The engine with the original 30 and 40 symbol limits, which most tests here were written against. */
@@ -1137,5 +1137,36 @@ describe('engine: review fixes', () => {
     await e.historyBars('AAA', '1d', 730)
     await e.historyBars('AAA', '1d', 1825)
     expect(ranges).toEqual(['5y', '10y'])
+  })
+})
+
+describe('engine: when the next scan runs', () => {
+  // December: New York is UTC-5. 2026-12-01 is a Tuesday.
+  const at = (iso: string) => Date.parse(iso)
+  const key = (now: number, every: number, slot: number) => `${marketClock(now).day}:${every}:${slot}`
+
+  it('counts slots from the 9:30 open', () => {
+    expect(scanSlot(9 * 60 + 30, 15)).toBe(0)
+    expect(scanSlot(10 * 60 + 7, 15)).toBe(2)
+    expect(scanSlot(15 * 60 + 30, 60)).toBe(6)
+  })
+
+  it('is the next slot 15 seconds in, once this one has run', () => {
+    const now = at('2026-12-01T15:07:30Z') // 10:07:30 am ET
+    expect(nextScanAt(now, 15, key(now, 15, 2))).toBe(at('2026-12-01T15:15:15Z'))
+    expect(nextScanAt(now, 5, key(now, 5, 7))).toBe(at('2026-12-01T15:10:15Z'))
+  })
+
+  it('is this slot when it has not run yet', () => {
+    const now = at('2026-12-01T15:00:05Z') // 10:00:05 am ET
+    expect(nextScanAt(now, 15, key(now, 15, 1))).toBe(at('2026-12-01T15:00:15Z'))
+  })
+
+  it('is the next open when no slot is left today, skipping the weekend', () => {
+    const late = at('2026-12-01T20:40:00Z') // 3:40 pm ET, hourly
+    expect(nextScanAt(late, 60, key(late, 60, 6))).toBe(at('2026-12-02T14:30:15Z'))
+    expect(nextScanAt(at('2026-12-01T13:00:00Z'), 5, '')).toBe(at('2026-12-01T14:30:15Z')) // 8 am, same day
+    expect(nextScanAt(at('2026-12-04T22:00:00Z'), 5, '')).toBe(at('2026-12-07T14:30:15Z')) // Friday evening
+    expect(nextScanAt(at('2026-12-05T15:00:00Z'), 5, '')).toBe(at('2026-12-07T14:30:15Z')) // Saturday
   })
 })

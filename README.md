@@ -99,7 +99,7 @@ them at a time. The site refuses requests that don't come from this PC (IIS rule
   trades a day", a trade cancelled before any of it filled doesn't count), proposal age (swing proposals expire at 3:58 pm ET) and
   price drift, one trade per symbol, the
   pattern-day-trader rule, paper-only unless unlocked, kill switch.
-- `server/engine.ts`: scanner (every 5 minutes in market hours; swing bots after 3:30 pm ET), approvals, trade
+- `server/engine.ts`: scanner (every 5 minutes in market hours by default, or 10, 15, 30 or 60 as chosen on the Proposals tab, which counts down to the next scan; swing bots after 3:30 pm ET), approvals, trade
   tracking against TWS, intraday exits at 3:55 pm ET, kill switch (cancels unfilled entries, keeps stops), Flatten.
   Swing exits at 3:50 pm ET: a swing trade held since an earlier day is sold at market when its strategy's exit
   rule fires on today's bar, or once it has been held its most days (the same rules the backtest uses). Its stop

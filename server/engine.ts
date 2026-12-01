@@ -64,6 +64,28 @@ export function marketClock(now = Date.now()): MarketClock {
   const label = `${((hh + 11) % 12) + 1}:${String(e.min % 60).padStart(2, '0')} ${hh < 12 ? 'am' : 'pm'} ET`
   return { open, min: e.min, day: e.day, label }
 }
+/** The scan slot a minute of the ET day falls in, counted from the 9:30 open in steps of `every` minutes. */
+export const scanSlot = (min: number, every: number) => Math.floor((min - OPEN_MIN) / every)
+/** A slot's key as the tick records it once scanned: the day, the interval and the slot. */
+const slotKey = (day: string, every: number, slot: number) => `${day}:${every}:${slot}`
+/**
+ * When the scanner next runs, epoch ms: 15 seconds into the next slot (this one when it hasn't run yet, `done` being
+ * the last scanned slot's key), or into the next weekday's open when no slot is left today. Holidays aren't known.
+ */
+export function nextScanAt(now: number, every: number, done: string): number {
+  const c = marketClock(now)
+  const at = (days: number, min: number) => now - (now % 60_000) + (days * 1440 + min - c.min) * 60_000 + 15_000
+  if (c.open) {
+    const slot = scanSlot(c.min, every)
+    if (slotKey(c.day, every, slot) !== done) return at(0, OPEN_MIN + slot * every)
+    const next = OPEN_MIN + (slot + 1) * every
+    if (next < CLOSE_MIN) return at(0, next)
+  }
+  const dow = et(now).dow
+  let days = dow >= 1 && dow <= 5 && c.min < OPEN_MIN ? 0 : 1
+  while ((dow + days) % 7 === 0 || (dow + days) % 7 === 6) days++
+  return at(days, OPEN_MIN)
+}
 const TIME_EXIT_MIN = 15 * 60 + 55
 /** Swing trades whose exit rule fired, or that reached their holding limit, are sold from 3:50 pm ET. */
 const SWING_EXIT_MIN = 15 * 60 + 50
@@ -1308,11 +1330,12 @@ export function createEngine(
     }
   }
 
-  let lastSlot = -1
+  /** The key of the last slot the scanner ran in (see nextScanAt). */
+  let lastScanSlot = ''
   let lastExitSlot = -1
   let dailyDone = ''
   let indexTried = ''
-  /** Every 20 s: expire stale proposals, follow TWS, time exits, and scan just after each 5-minute bar closes. */
+  /** Every 20 s: expire stale proposals, follow TWS, time exits, and scan just after a bar closes, at the chosen interval. */
   let fillsReadAt = 0
   async function tick() {
     db.expireProposals(Date.now())
@@ -1342,8 +1365,9 @@ export function createEngine(
       dailyDone = `${clock.day}:${dueDaily}`
       await rebuildDaily().catch((e) => log('error', `Daily lists failed: ${(e as Error).message}`))
     }
-    if (settings.scanner && !settings.halted && clock.open && slot !== lastSlot && secs >= 15) {
-      lastSlot = slot
+    const scanKey = slotKey(clock.day, settings.scanEveryMin, scanSlot(clock.min, settings.scanEveryMin))
+    if (settings.scanner && !settings.halted && clock.open && scanKey !== lastScanSlot && secs >= 15) {
+      lastScanSlot = scanKey
       await scan().catch((e) => log('error', `Scan failed: ${(e as Error).message}`))
     }
     // Like the other exits, "Sell when the setup fails" runs whatever the scanner and kill switch say.
@@ -1358,7 +1382,9 @@ export function createEngine(
     if (timer) clearInterval(timer)
     timer = null
   }
+  /** When the scanner next runs on its own, epoch ms; null while it is off or trading is halted. */
+  const nextScan = (now = Date.now()) => (settings.scanner && !settings.halted ? nextScanAt(now, settings.scanEveryMin, lastScanSlot) : null)
 
-  return { watchedSymbols, historyBars, reversalExits, rebuildTop, checkRules, updateSettings, limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
+  return { nextScan, watchedSymbols, historyBars, reversalExits, rebuildTop, checkRules, updateSettings, limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
 }
 export type Engine = ReturnType<typeof createEngine>

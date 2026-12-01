@@ -70,6 +70,8 @@ export interface Settings {
   halted: boolean
   /** Scan the watchlist during market hours */
   scanner: boolean
+  /** Minutes between scans while the market is open, one of SCAN_EVERY */
+  scanEveryMin: number
   /** The entry limit is placed this far above the proposal's price, percent, so it fills in a moving market */
   entryBufferPct: number
   /** Most symbols all intraday bots together read every 5 minutes, and all swing bots together near the close */
@@ -97,6 +99,8 @@ export const STARTER_BOTS: Record<string, Pick<BotSettings, 'groups'>> = {
   trend200: { groups: ['sp500'] },
   dividend: { groups: ['sp500'] },
 }
+/** The scan intervals offered, in minutes: whole 5-minute bars, so each scan reads a bar that just closed. */
+export const SCAN_EVERY = [5, 10, 15, 30, 60]
 /** Most bots kept; past this, the newest are dropped. */
 export const MAX_BOTS = 30
 const BOT_ID = /^[a-z0-9-]{1,40}$/
@@ -122,6 +126,7 @@ export function defaultSettings(): Settings {
     liveUnlocked: false,
     halted: false,
     scanner: false,
+    scanEveryMin: 5,
     entryBufferPct: 0.2,
     scanLimits: { ...DEFAULT_SCAN_LIMITS },
     lossRules: [],
@@ -234,6 +239,7 @@ export function cleanSettings(raw: unknown, knownGroups?: ReadonlySet<string>): 
     liveUnlocked: r.liveUnlocked === true,
     halted: r.halted === true,
     scanner: r.scanner === true,
+    scanEveryMin: SCAN_EVERY.includes(r.scanEveryMin as number) ? (r.scanEveryMin as number) : d.scanEveryMin,
     entryBufferPct: clamp(r.entryBufferPct, 0, 2, d.entryBufferPct),
     scanLimits: {
       intraday: Math.round(clamp(r.scanLimits?.intraday, INTRADAY_BUDGET, MAX_SCAN_LIMIT, d.scanLimits.intraday)),

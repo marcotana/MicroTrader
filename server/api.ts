@@ -71,7 +71,7 @@ export function createApi(root: string) {
       settings: engine.getSettings(),
       ib: ib.state,
       clock: marketClock(),
-      scanner: engine.status,
+      scanner: { ...engine.status, nextScan: engine.nextScan() },
       shortlist: engine.shortlist(),
       proposals: db.listProposals(),
       trades: db.listTrades(),

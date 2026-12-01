@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { app, call, time, usd, type AppState, type Proposal } from '../api'
-import { botName } from '../core/settings'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { app, call, refresh, time, usd, type AppState, type Proposal } from '../api'
+import { SCAN_EVERY, botName } from '../core/settings'
 
 const props = defineProps<{ act: (path: string, body?: unknown) => Promise<void> }>()
 const s = computed(() => app.state!)
@@ -23,9 +23,32 @@ async function approve(p: Proposal) {
   }
 }
 const reject = (p: Proposal) => props.act(`/proposals/${p.id}/reject`)
-async function setScanner(on: boolean) {
-  app.state = { ...s.value, ...(await call<Pick<AppState, 'settings'>>('PUT', '/settings', { settings: { ...s.value.settings, scanner: on } })) }
+const saveError = ref<string | null>(null)
+async function saveScanner(change: Partial<AppState['settings']>) {
+  saveError.value = null
+  try {
+    app.state = { ...s.value, ...(await call<Pick<AppState, 'settings'>>('PUT', '/settings', { settings: { ...s.value.settings, ...change } })) }
+    await refresh() // the next scan time comes with the full state
+  } catch (e) {
+    saveError.value = (e as Error).message
+  }
 }
+
+// The countdown ticks each second between the 5-second state refreshes.
+const now = ref(Date.now())
+let clock: ReturnType<typeof setInterval> | undefined
+onMounted(() => (clock = setInterval(() => (now.value = Date.now()), 1000)))
+onUnmounted(() => clearInterval(clock))
+const every = computed(() => s.value.settings.scanEveryMin)
+const left = computed(() => (s.value.scanner.nextScan == null ? null : Math.max(0, s.value.scanner.nextScan - now.value)))
+/** Within this interval: the bar fills as the scan nears. Further off (market closed), only the time is shown. */
+const soon = computed(() => left.value != null && left.value <= every.value * 60_000)
+const clockText = computed(() => {
+  const ms = left.value ?? 0
+  const sec = Math.ceil(ms / 1000)
+  return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`
+})
+const filled = computed(() => (soon.value ? 100 - (left.value! / (every.value * 60_000)) * 100 : 0))
 const scanMsg = ref<string | null>(null)
 async function scanNow() {
   scanMsg.value = 'Scanning…'
@@ -48,14 +71,34 @@ const age = (p: Proposal) => Math.round((Date.now() - p.createdAt) / 60000)
       <h2 id="scan-h">Scanner</h2>
       <button class="btn" :disabled="s.scanner.scanning" @click="scanNow">{{ s.scanner.scanning ? 'Scanning…' : 'Scan now' }}</button>
     </div>
-    <label class="toggle">
-      <input type="checkbox" :checked="s.settings.scanner" :disabled="s.settings.halted" @change="setScanner(($event.target as HTMLInputElement).checked)" />
-      <span>Scan every 5 minutes while the market is open</span>
-    </label>
+    <div class="controls">
+      <label class="toggle">
+        <input type="checkbox" :checked="s.settings.scanner" :disabled="s.settings.halted" @change="saveScanner({ scanner: ($event.target as HTMLInputElement).checked })" />
+        <span>Scan on its own while the market is open</span>
+      </label>
+      <label class="every">
+        <span>Every</span>
+        <select :value="every" @change="saveScanner({ scanEveryMin: Number(($event.target as HTMLSelectElement).value) })">
+          <option v-for="m in SCAN_EVERY" :key="m" :value="m">{{ m === 60 ? '1 hour' : `${m} minutes` }}</option>
+        </select>
+      </label>
+    </div>
+    <div v-if="s.scanner.scanning" class="next" role="status"><span class="next__label">Scanning now…</span></div>
+    <div v-else-if="left != null" class="next">
+      <span class="next__label">
+        <template v-if="left === 0">Next scan any moment</template>
+        <template v-else-if="soon">Next scan in <strong class="num" role="timer" :aria-label="`${clockText} until the next scan`">{{ clockText }}</strong></template>
+        <template v-else>Next scan {{ time(s.scanner.nextScan!) }}, at the open</template>
+      </span>
+      <div v-if="soon" class="bar" aria-hidden="true"><div class="bar__fill" :style="{ transform: `scaleX(${filled / 100})` }" /></div>
+    </div>
+    <p v-else class="small muted">{{ s.settings.halted ? 'Trading is halted, so the scanner is off.' : 'The scanner is off: turn it on, or press Scan now.' }}</p>
     <p class="small muted">
-      Intraday bots read each 5-minute bar as it closes; swing bots read the day after 3:30 pm ET.
+      Intraday bots read the 5-minute bar that just closed<template v-if="every > 5">, so with scans {{ every === 60 ? 'an hour' : `${every} minutes` }} apart they miss setups on the bars in between</template>; swing bots read the day after 3:30 pm ET.
+      Stops and targets wait in TWS, and the app's own exits still check every 5 minutes, whatever the interval.
       <template v-if="s.scanner.lastScan"> Last scan {{ time(s.scanner.lastScan) }}.</template>
     </p>
+    <p v-if="saveError" class="note note--bad small" role="alert">{{ saveError }}</p>
     <p v-if="scanMsg" class="small" role="status">{{ scanMsg }}</p>
     <p v-if="s.scanner.lastError" class="note note--warn small">{{ s.scanner.lastError }}</p>
   </section>
@@ -130,6 +173,45 @@ h3 {
 .toggle input {
   width: 20px;
   height: 20px;
+}
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 24px;
+}
+.every {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+}
+.every select {
+  min-height: var(--tap);
+}
+.next {
+  display: grid;
+  gap: 6px;
+}
+.next__label {
+  font-size: 14px;
+}
+.bar {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+.bar__fill {
+  height: 100%;
+  background: var(--accent);
+  transform-origin: left;
+  transition: transform 1s linear;
+}
+@media (prefers-reduced-motion: reduce) {
+  .bar__fill {
+    transition: none;
+  }
 }
 .proposal {
   border-left: 4px solid var(--primary);
