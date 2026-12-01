@@ -35,3 +35,34 @@ describe('dividends', () => {
     expect(urls[1]).toMatch(/interval=5m&range=60d/)
   })
 })
+
+describe('a stock with less history than asked for', () => {
+  const body = { chart: { result: [{ timestamp: [1], indicators: { quote: [{ open: [1], high: [1], low: [1], close: [1], volume: [1] }] } }] } }
+  /** Yahoo refuses (422) any range longer than the stock has traded, as it did for VYLR, listed a month before. */
+  const listedFor = (ok: string[]) => {
+    const urls: string[] = []
+    const f = (async (u: string) => {
+      urls.push(u)
+      const range = /range=(\w+)/.exec(u)![1]
+      return ok.includes(range) ? new Response(JSON.stringify(body)) : new Response('', { status: 422 })
+    }) as unknown as typeof fetch
+    return { f, urls }
+  }
+
+  it('asks again for a shorter stretch when Yahoo answers 422', async () => {
+    const { f, urls } = listedFor(['1mo', '5d'])
+    expect(await yahooBars('VYLR', '5m', f)).toHaveLength(1)
+    expect(urls.map((u) => /range=(\w+)/.exec(u)![1])).toEqual(['60d', '1mo'])
+    const d = listedFor(['6mo', '1mo'])
+    expect(await yahooBars('VYLR', '1d', d.f)).toHaveLength(1)
+    expect(d.urls.map((u) => /range=(\w+)/.exec(u)![1])).toEqual(['2y', '1y', '6mo'])
+  })
+
+  it('still fails with the status when no stretch works, or on another error', async () => {
+    await expect(yahooBars('NOPE', '5m', listedFor([]).f)).rejects.toThrow('Yahoo answered 422 for NOPE')
+    const urls: string[] = []
+    const f = (async (u: string) => (urls.push(u), new Response('', { status: 429 }))) as unknown as typeof fetch
+    await expect(yahooBars('AAA', '5m', f)).rejects.toThrow('Yahoo answered 429 for AAA')
+    expect(urls).toHaveLength(1)
+  })
+})

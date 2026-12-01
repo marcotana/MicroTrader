@@ -56,13 +56,23 @@ export async function yahooDividends(symbol: string, f: typeof fetch = fetch): P
 /** Yahoo writes class shares with a dash: BRK.B is BRK-B. */
 export const yahooSymbol = (s: string) => s.replace(/\./g, '-')
 
+/** Yahoo's spans, longest first: on a 422 (the stock hasn't traded that long, a new listing) the next shorter one is tried. */
+const SPANS: Record<Timeframe, string[]> = { '5m': ['60d', '1mo', '5d'], '1d': ['10y', '5y', '2y', '1y', '6mo', '3mo', '1mo'] }
+
 /** `range` is Yahoo's span (60d at most for 5-minute bars; 2y by default for daily, 5y for long backtests). */
 export async function yahooBars(symbol: string, tf: Timeframe, f: typeof fetch = fetch, range?: string): Promise<Bar[]> {
-  const q = tf === '5m' ? `interval=5m&range=${range ?? '60d'}` : `interval=1d&range=${range ?? '2y'}&events=div`
-  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol(symbol))}?${q}&includePrePost=false`
-  const res = await f(url, { headers: { 'User-Agent': 'Mozilla/5.0 (local research tool)' }, signal: AbortSignal.timeout(20_000) })
-  if (!res.ok) throw new Error(`Yahoo answered ${res.status} for ${symbol}`)
-  const j = (await res.json()) as Chart
+  const first = range ?? (tf === '5m' ? '60d' : '2y')
+  const at = SPANS[tf].indexOf(first)
+  const spans = at < 0 ? [first] : SPANS[tf].slice(at)
+  let res: Response | undefined
+  for (const span of spans) {
+    const q = tf === '5m' ? `interval=5m&range=${span}` : `interval=1d&range=${span}&events=div`
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol(symbol))}?${q}&includePrePost=false`
+    res = await f(url, { headers: { 'User-Agent': 'Mozilla/5.0 (local research tool)' }, signal: AbortSignal.timeout(20_000) })
+    if (res.status !== 422) break
+  }
+  if (!res!.ok) throw new Error(`Yahoo answered ${res!.status} for ${symbol}`)
+  const j = (await res!.json()) as Chart
   const r = j.chart?.result?.[0]
   if (!r?.timestamp) throw new Error(j.chart?.error?.description ?? `No bars for ${symbol}`)
   const q0 = r.indicators?.quote?.[0] ?? {}
