@@ -216,12 +216,14 @@ Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Pr
 & $start -Port $BackendPort -StopOnly
 $startedAt = (Get-Date).AddSeconds(-2)
 Start-ScheduledTask -TaskName $taskName
-$deadline = (Get-Date).AddSeconds(60)
+# The task can take most of a minute on a busy machine before node even starts, then up to 20 s more for the port.
+$waitSeconds = 180
+$deadline = (Get-Date).AddSeconds($waitSeconds)
 do {
     Start-Sleep -Seconds 1
     $info = Get-ScheduledTaskInfo -TaskName $taskName
     $state = (Get-ScheduledTask -TaskName $taskName).State
-    if ((Get-Date) -gt $deadline) { throw "The '$taskName' task didn't finish within 60 seconds (state: $state)." }
+    if ((Get-Date) -gt $deadline) { throw "The '$taskName' task didn't finish within $waitSeconds seconds (state: $state). Check data\logs\backend.log: the server may still be starting." }
 } while ($state -eq "Running" -or $info.LastRunTime -lt $startedAt)
 if ($info.LastTaskResult -ne 0) {
     $errLog = Join-Path $root "data\logs\backend.err.log"
