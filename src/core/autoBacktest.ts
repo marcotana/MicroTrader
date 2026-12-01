@@ -1,4 +1,4 @@
-import { AUTO_FROM_MIN, AUTO_SPREAD_MAX, AUTO_UNTIL_MIN, entryCheck, roundTrip, type AutoListId, type AutoSettings } from './auto'
+import { AUTO_FROM_MIN, AUTO_UNTIL_MIN, spreadMax, entryCheck, roundTrip, type AutoListId, type AutoSettings } from './auto'
 import type { AutoStrategy } from './autoStrategies'
 import { et } from './indicators'
 import type { Bar } from './types'
@@ -33,7 +33,7 @@ export function backtestAuto(barsByDay: Bar[][], s: AutoStrategy, p: Record<stri
       if (min < AUTO_FROM_MIN || min >= AUTO_UNTIL_MIN) continue
       const sig = s.evaluate(bars, i, params)
       if (!sig) continue
-      const half = (bars[i].c * AUTO_SPREAD_MAX[list]) / 4
+      const half = (bars[i].c * spreadMax(list, bars[i].c)) / 4
       const buy = bars[i].c + half
       const check = entryCheck({ ...sig, bid: bars[i].c - half, ask: buy, list }, a.limits.maxTotal, a, 1)
       if (!check.ok) continue

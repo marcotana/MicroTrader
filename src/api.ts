@@ -122,6 +122,8 @@ export interface AutoStatus {
   today: { trades: number; lastHour: number; pnl: number; open: number; inPositions: number }
   dayTrades: { used: number; left: number } | null
   feed: { at: number; msg: string }[]
+  /** Today's scanner lists as built, and every list as the auto-bots trade it (pins added, blocks removed) */
+  lists: { scanned: Record<'a-penny' | 'a-mid', string[]>; traded: Record<'a-penny' | 'a-mid' | 'a-mine', string[]> }
 }
 export interface AutoBacktestRow {
   bot: string

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { autoBlocks, autoGate, cleanAuto, defaultAuto, entryCheck, liveReady, roundTrip, sideFee } from './auto'
+import { autoBlocks, autoGate, cleanAuto, defaultAuto, effectiveLists, entryCheck, liveReady, roundTrip, sideFee, spreadMax } from './auto'
 import { cleanSettings } from './settings'
 
 describe('auto-bots: fees', () => {
@@ -98,5 +98,38 @@ describe('auto-bots: settings', () => {
     expect(Object.keys(a.bots)).toEqual([id])
     expect(a.bots[id].enabled).toBe(true)
     expect(a.bots[id].params.rr).toBeLessThanOrEqual(5)
+  })
+})
+
+describe('auto-bots: lists you edit', () => {
+  it('cleans pins, blocks and your own list: upper case, valid symbols, no repeats, at most 20', () => {
+    const many = Array.from({ length: 30 }, (_, i) => `S${String.fromCharCode(65 + (i % 26))}${i >= 26 ? 'X' : ''}`)
+    const a = cleanAuto({ lists: { mine: [' sofi', 'SOFI', 'bad 1', 'PLTR'], pin: { 'a-penny': ['open'], 'a-mid': many, 'zzz': ['X'] }, block: { 'a-mid': ['hood'] } } })
+    expect(a.lists.mine).toEqual(['SOFI', 'PLTR'])
+    expect(a.lists.pin).toEqual({ 'a-penny': ['OPEN'], 'a-mid': many.slice(0, 20) })
+    expect(a.lists.block).toEqual({ 'a-penny': [], 'a-mid': ['HOOD'] })
+    expect(cleanAuto({}).lists).toEqual({ mine: [], pin: { 'a-penny': [], 'a-mid': [] }, block: { 'a-penny': [], 'a-mid': [] } })
+  })
+
+  it('a bot can point at your own list; an unknown list is dropped', () => {
+    const d = defaultAuto()
+    const id = 'a-microbreakout-mid'
+    expect(cleanAuto({ ...d, bots: { [id]: { ...d.bots[id], list: 'a-mine' } } }).bots[id].list).toBe('a-mine')
+    expect(cleanAuto({ ...d, bots: { [id]: { ...d.bots[id], list: 'nope' } } }).bots[id]).toBeUndefined()
+  })
+
+  it('pins come first, blocks are removed (a block beats a pin), your list is your list', () => {
+    const lists = { mine: ['SOFI'], pin: { 'a-penny': ['OPEN', 'BAD'], 'a-mid': [] }, block: { 'a-penny': ['BAD', 'XYZ'], 'a-mid': ['HOOD'] } }
+    expect(effectiveLists({ 'a-penny': ['XYZ', 'ABC', 'OPEN'], 'a-mid': ['HOOD', 'RIOT'] }, lists)).toEqual({ 'a-penny': ['OPEN', 'ABC'], 'a-mid': ['RIOT'], 'a-mine': ['SOFI'] })
+    expect(effectiveLists({}, lists)).toEqual({ 'a-penny': ['OPEN'], 'a-mid': [], 'a-mine': ['SOFI'] })
+  })
+
+  it("your list's spread limit follows the price: the $1 to $5 rule under $5, the $10 to $30 rule from $5", () => {
+    expect(spreadMax('a-mine', 3)).toBe(spreadMax('a-penny', 3))
+    expect(spreadMax('a-mine', 50)).toBe(spreadMax('a-mid', 50))
+    expect(spreadMax('a-penny', 50)).toBe(0.01)
+    const a = defaultAuto()
+    // A 0.5% spread on a $20 stock is too wide on your list, as on the $10 to $30 list.
+    expect(entryCheck({ entry: 20, stop: 19.9, target: 20.5, bid: 19.9, ask: 20, list: 'a-mine' }, 5000, a, 1).reason).toBe('spread')
   })
 })

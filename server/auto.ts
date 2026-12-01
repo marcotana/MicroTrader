@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { AUTO_LISTS, autoBlocks, autoGate, entryCheck, liveReady, type AutoListId, type AutoSettings, type AutoState } from '../src/core/auto.ts'
+import { ALL_AUTO_LISTS, AUTO_LISTS, autoBlocks, autoGate, effectiveLists, entryCheck, liveReady, type AutoListId, type AutoSettings, type AutoState, type ScannerListId } from '../src/core/auto.ts'
 import { backtestAuto } from '../src/core/autoBacktest.ts'
 import { MinuteBars } from '../src/core/autoBars.ts'
 import { autoStrategy } from '../src/core/autoStrategies.ts'
@@ -21,6 +21,8 @@ export interface AutoStatus {
   today: { trades: number; lastHour: number; pnl: number; open: number; inPositions: number }
   dayTrades: { used: number; left: number } | null
   feed: { at: number; msg: string }[]
+  /** Today's scanner lists as built, and every list as the auto-bots trade it (pins added, blocks removed) */
+  lists: { scanned: Record<ScannerListId, string[]>; traded: Record<AutoListId, string[]> }
 }
 
 /** Most symbols streamed at once: 20 real-time bar streams plus 20 quote lines stay inside IBKR's default 100 lines. */
@@ -166,12 +168,18 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     if (q.bid != null || q.ask != null) realtimeAt = now()
   }
 
-  /** Held and working auto symbols first, then today's lists, at most 20; list symbols only while auto-bots are on. */
+  /** Today's lists as traded: the scanner's, with your pins and blocks, and your own list. */
+  const listsOn = (day: string) => effectiveLists(db.autoListsOn(day), engine.getSettings().auto.lists)
+  /**
+   * Held and working auto symbols first, then the lists the switched-on bots trade, at most 20; list symbols only
+   * while auto-bots are on.
+   */
   function wanted(day: string, on: boolean): string[] {
     const out = [...new Set(active().map((t) => t.symbol))]
     if (on) {
-      const lists = db.autoListsOn(day)
-      for (const l of AUTO_LISTS) for (const s of lists[l] ?? []) if (!out.includes(s)) out.push(s)
+      const lists = listsOn(day)
+      const used = new Set(Object.values(engine.getSettings().auto.bots).filter((b) => b.enabled).map((b) => b.list))
+      for (const l of ALL_AUTO_LISTS) if (used.has(l)) for (const s of lists[l]) if (!out.includes(s)) out.push(s)
     }
     const held = new Set(active().map((t) => t.symbol)).size
     return out.slice(0, Math.max(MAX_STREAMS, held))
@@ -255,11 +263,11 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     const a = s.auto
     const bars = series.get(symbol)?.bars() ?? []
     if (!bars.length || bars[bars.length - 1].t !== minute) return
-    const lists = db.autoListsOn(marketClock(t).day)
+    const lists = listsOn(marketClock(t).day)
     const live = !ib.state.paper
     const busy = () => new Set([...db.activeTrades().map((x) => x.symbol), ...ib.state.positions.filter((p) => p.shares > 0).map((p) => p.symbol), ...ib.state.orders.filter((o) => !/Filled|Cancel/i.test(o.status)).map((o) => o.symbol)])
     for (const [botId, bot] of Object.entries(a.bots)) {
-      if (!bot.enabled || !(lists[bot.list] ?? []).includes(symbol)) continue
+      if (!bot.enabled || !lists[bot.list].includes(symbol)) continue
       // Readiness is checked at each entry too: a backtest goes stale, and a paper result can turn.
       const notReady = live ? liveReason(db, botId, t) : null
       if (notReady) {
@@ -400,13 +408,17 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
 
     const gate = autoGate({ paper: ib.state.paper, liveUnlocked: s.liveUnlocked, autoLive: a.live, netLiq: ib.state.netLiq, halted: s.halted, connected, realtime: t - realtimeAt < REALTIME_MS, etMin: min, weekday: dow >= 1 && dow <= 5 })
     // With no symbols streamed no quote can arrive, so "no real-time data" would blame the wrong thing.
-    const nothing = a.on && !subs.size && !gate?.startsWith('Trading is halted') && !!gate?.includes('real-time')
+    const onlyData = !gate || gate.includes('real-time')
+    const noBots = a.on && !Object.values(a.bots).some((b) => b.enabled)
+    const nothing = a.on && !subs.size
     gateReason =
       stoppedOn() === clock.day
         ? `The auto daily loss stop (${money(a.limits.dailyLoss)}) was reached: auto-bots are off until tomorrow.`
-        : nothing
-          ? "Nothing to watch: today's auto lists are empty. The TWS scanner builds them at 9:35 and 10:30 am ET, or as soon as TWS connects after that; Groups → Daily lists → Rebuild now builds them now."
-          : gate
+        : onlyData && noBots
+          ? 'No auto-bot is switched on: switch one on under Auto → Bots.'
+          : onlyData && nothing
+            ? "Nothing to watch: today's auto lists are empty for the bots that are on. The TWS scanner builds its lists at 9:35 and 10:30 am ET, or as soon as TWS connects after that (Groups → Daily lists → Rebuild now builds them now); your own list and pins are under Auto → Lists."
+            : gate
     const due = [...pending].filter(([, m]) => t >= m + 60_000 + READ_AFTER_MS)
     for (const [symbol] of due) pending.delete(symbol)
     if (!a.on || gateReason) return
@@ -435,13 +447,16 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
       const { dow } = et(t)
       if (dow >= 1 && dow <= 5) days.push(marketClock(t).day)
     }
+    // Your own list has no history: today's is used for every day. A scanner list uses each day's saved list (today's
+    // when none was saved), with today's pins and blocks.
+    const edit = (saved: string[] | undefined) => effectiveLists(bot.list === 'a-mine' ? {} : { [bot.list]: saved }, a.lists)[bot.list]
     const fallbackList = db.autoListsOn(today)[bot.list] ?? engine.groupMap().get(bot.list)?.symbols ?? []
     let fallbackDays = 0
     const listOn = new Map<string, string[]>()
     for (const d of days) {
       const saved = db.autoListsOn(d)[bot.list]
-      if (!saved) fallbackDays++
-      listOn.set(d, saved ?? fallbackList)
+      if (!saved && bot.list !== 'a-mine') fallbackDays++
+      listOn.set(d, edit(saved ?? fallbackList))
     }
     const symbols = [...new Set([...listOn.values()].flat())]
     backtesting = { bot: botId, done: 0, total: symbols.length * 4 }
@@ -489,6 +504,7 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
       today: { trades: c.tradesToday, lastHour: c.tradesLastHour, pnl: engine.poolDayPnl('auto', t), open: c.open, inPositions: Math.round(c.inPositions) },
       dayTrades: live ? { used, left: Math.max(0, 3 - used) } : null,
       feed: [...feed],
+      lists: { scanned: Object.fromEntries(AUTO_LISTS.map((l) => [l, db.autoListsOn(marketClock(t).day)[l] ?? []])) as Record<ScannerListId, string[]>, traded: listsOn(marketClock(t).day) },
     }
   }
 
@@ -530,7 +546,12 @@ export function updateAuto(db: Db, ib: Ib, engine: AutoEngine, b: Record<string,
     limits: { ...cur.limits, ...obj(b.limits) },
     fees: { ...cur.fees, ...obj(b.fees) },
     bots: Object.fromEntries(Object.entries(cur.bots).map(([id, bot]) => [id, { ...bot, ...obj(bots[id]), params: { ...bot.params, ...obj(obj(bots[id]).params) } }])),
+    lists: { ...cur.lists, ...obj(b.lists), pin: { ...cur.lists.pin, ...obj(obj(b.lists).pin) }, block: { ...cur.lists.block, ...obj(obj(b.lists).block) } },
   }
+  // A bot's backtest and paper record belong to its list, so the list changes only while the bot is off.
+  for (const [id, bot] of Object.entries(next.bots))
+    if (!ALL_AUTO_LISTS.includes(bot.list)) throw bad(`No such list: ${String(bot.list)}`)
+    else if (bot.list !== cur.bots[id].list && (cur.bots[id].enabled || bot.enabled === true)) throw bad(`Switch ${cur.bots[id].name} off before changing its list`)
   if (onLive(ib, cur))
     for (const [id, bot] of Object.entries(next.bots))
       if (bot.enabled === true && !cur.bots[id].enabled) {

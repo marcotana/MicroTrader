@@ -2,7 +2,7 @@
 // The auto-bots: what they are doing now, their cards, their own limits and fees, and 1-minute backtests.
 import { computed, reactive, ref } from 'vue'
 import { app, call, refresh, signed, time, usd } from '../api'
-import { AUTO_LIMIT_RANGES, AUTO_LIST_LABEL, autoStrategyInfo, type AutoLimits } from '../core/auto'
+import { ALL_AUTO_LISTS, AUTO_LIMIT_RANGES, AUTO_LIST_LABEL, AUTO_LIST_MAX, AUTO_LISTS, autoStrategyInfo, type AutoLimits, type AutoListId } from '../core/auto'
 import CapBar from '../components/CapBar.vue'
 import SubTabs from '../components/SubTabs.vue'
 
@@ -14,6 +14,7 @@ const st = computed(() => s.value.auto)
 const SUBS = [
   { id: 'overview', label: 'Overview' },
   { id: 'bots', label: 'Bots' },
+  { id: 'lists', label: 'Lists' },
   { id: 'limits', label: 'Limits' },
   { id: 'backtest', label: 'Backtest' },
 ]
@@ -72,7 +73,41 @@ async function saveBot(id: string, enabled: boolean) {
     busy.value = false
   }
 }
+async function setBotList(id: string, list: AutoListId) {
+  busy.value = true
+  delete botMsg[id]
+  try {
+    await call('PUT', '/auto', { bots: { [id]: { list } } })
+    await refresh()
+    botMsg[id] = { text: `Now trades ${AUTO_LIST_LABEL[list]}. Its backtest was run on its old list: run it again.`, bad: false }
+  } catch (e) {
+    botMsg[id] = { text: (e as Error).message, bad: true }
+  } finally {
+    busy.value = false
+  }
+}
 const bt = (id: string) => s.value.autoBacktests[id]
+
+// ---- Lists: your own list, and pins and blocks on the scanner lists, typed as symbols separated by commas or spaces.
+const joined = (v: string[]) => v.join(', ')
+const listText = reactive({
+  mine: joined(a.value.lists.mine),
+  pin: Object.fromEntries(AUTO_LISTS.map((l) => [l, joined(a.value.lists.pin[l])])) as Record<string, string>,
+  block: Object.fromEntries(AUTO_LISTS.map((l) => [l, joined(a.value.lists.block[l])])) as Record<string, string>,
+})
+const parse = (t: string) => t.split(/[\s,;]+/).map((x) => x.trim().toUpperCase()).filter(Boolean)
+const usedBy = (l: AutoListId) => Object.values(a.value.bots).filter((b) => b.list === l)
+async function saveLists() {
+  const per = (k: 'pin' | 'block') => Object.fromEntries(AUTO_LISTS.map((l) => [l, parse(listText[k][l])]))
+  if (await send('PUT', '/auto', { lists: { mine: parse(listText.mine), pin: per('pin'), block: per('block') } }, 'Lists saved. They apply from the next minute.')) {
+    // Show what was kept after cleaning (bad symbols dropped, at most 20).
+    listText.mine = joined(a.value.lists.mine)
+    for (const l of AUTO_LISTS) {
+      listText.pin[l] = joined(a.value.lists.pin[l])
+      listText.block[l] = joined(a.value.lists.block[l])
+    }
+  }
+}
 const winRate = (r: { trades: number; wins: number }) => (r.trades ? `${Math.round((r.wins / r.trades) * 100)}%` : '–')
 
 // ---- Limits
@@ -181,7 +216,13 @@ const runBacktest = (id: string) => send('POST', `/auto/backtest/${id}`, {}, `Ba
           </div>
           <span class="status" :class="{ 'status--running': b.enabled }"><i></i>{{ b.enabled ? 'On' : 'Off' }}</span>
         </header>
-        <p class="small">List: <strong>{{ AUTO_LIST_LABEL[b.list] }}</strong><span v-if="b.sizeMult !== 1"> · size × {{ b.sizeMult }}</span></p>
+        <label class="field">
+          <span class="small"><strong>List</strong><span v-if="b.sizeMult !== 1" class="muted"> · size × {{ b.sizeMult }}</span></span>
+          <select :value="b.list" :disabled="busy || b.enabled" @change="setBotList(String(id), ($event.target as HTMLSelectElement).value as AutoListId)">
+            <option v-for="l in ALL_AUTO_LISTS" :key="l" :value="l">{{ AUTO_LIST_LABEL[l] }}</option>
+          </select>
+          <span v-if="b.enabled" class="small muted">Switch the bot off to change its list.</span>
+        </label>
         <div class="fields">
           <label v-for="p in autoStrategyInfo(b.strategy)?.params ?? []" :key="p.key" class="field">
             <span class="small"><strong>{{ p.label }}</strong></span>
@@ -201,6 +242,41 @@ const runBacktest = (id: string) => send('POST', `/auto/backtest/${id}`, {}, `Ba
         <p v-if="botMsg[String(id)]" class="note small" :class="{ 'note--bad': botMsg[String(id)].bad }" role="status">{{ botMsg[String(id)].text }}</p>
       </article>
     </div>
+  </div>
+
+  <div v-show="props.sub === 'lists'" v-bind="panel('lists')" class="panel stack">
+    <h2 class="sr-only">Lists</h2>
+    <p class="small muted">
+      The two scanner lists are rebuilt from the TWS scanner at 9:35 and 10:30 am ET. Pinned stocks are always on a list,
+      first; blocked ones never are, even when pinned. Your auto list is yours alone: point any bot at it under Bots. Up to
+      {{ AUTO_LIST_MAX }} stocks in each box; at most 20 stocks are watched in all.
+    </p>
+    <div class="grid">
+      <section v-for="l in AUTO_LISTS" :key="l" class="card stack">
+        <h3>{{ AUTO_LIST_LABEL[l] }}</h3>
+        <p class="small"><span class="muted">From the scanner today:</span> {{ st.lists.scanned[l].length ? st.lists.scanned[l].join(', ') : 'not built yet' }}</p>
+        <label class="field">
+          <span class="small"><strong>Always include</strong></span>
+          <input v-model="listText.pin[l]" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. SOFI, PLTR" />
+        </label>
+        <label class="field">
+          <span class="small"><strong>Never include</strong></span>
+          <input v-model="listText.block[l]" type="text" autocomplete="off" spellcheck="false" />
+        </label>
+        <p class="small"><span class="muted">Traded today:</span> {{ st.lists.traded[l].length ? st.lists.traded[l].join(', ') : 'nothing' }}</p>
+        <p class="small muted">Bots on it: {{ usedBy(l).map((b) => b.name).join('; ') || 'none' }}</p>
+      </section>
+      <section class="card stack">
+        <h3>{{ AUTO_LIST_LABEL['a-mine'] }}</h3>
+        <label class="field">
+          <span class="small"><strong>Stocks</strong></span>
+          <input v-model="listText.mine" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. SOFI, PLTR, RIVN" />
+          <span class="small muted">The spread limit follows the price: 1% under $5, 0.15% from $5.</span>
+        </label>
+        <p class="small muted">Bots on it: {{ usedBy('a-mine').map((b) => b.name).join('; ') || 'none yet: point one at it under Bots' }}</p>
+      </section>
+    </div>
+    <div><button class="btn btn--primary" :disabled="busy" @click="saveLists">Save lists</button></div>
   </div>
 
   <div v-show="props.sub === 'limits'" v-bind="panel('limits')" class="panel grid">

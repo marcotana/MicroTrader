@@ -4,15 +4,23 @@
  * Shared by the server and the page: settings and their cleaning, the fee model, the check before each entry, the
  * limits, and the gate that decides whether they may trade at all.
  */
+import { cleanSymbols } from './groups'
 import type { BotParam } from './types'
 
 export type AutoStrategyId = 'vwapReclaim' | 'microBreakout' | 'dipUptrend'
-/** The two daily lists auto-bots trade, rebuilt from the TWS scanner: busy $1 to $5 stocks and busy $10 to $30 stocks. */
-export type AutoListId = 'a-penny' | 'a-mid'
-export const AUTO_LISTS: AutoListId[] = ['a-penny', 'a-mid']
-export const AUTO_LIST_LABEL: Record<AutoListId, string> = { 'a-penny': 'busy $1 to $5', 'a-mid': 'busy $10 to $30' }
-/** Widest spread an entry accepts, as a share of the mid price. */
-export const AUTO_SPREAD_MAX: Record<AutoListId, number> = { 'a-penny': 0.01, 'a-mid': 0.0015 }
+/** The two daily lists rebuilt from the TWS scanner: busy $1 to $5 stocks and busy $10 to $30 stocks. */
+export type ScannerListId = 'a-penny' | 'a-mid'
+export const AUTO_LISTS: ScannerListId[] = ['a-penny', 'a-mid']
+/** The lists an auto-bot can trade: the two scanner lists, and your own auto list. */
+export type AutoListId = ScannerListId | 'a-mine'
+export const ALL_AUTO_LISTS: AutoListId[] = [...AUTO_LISTS, 'a-mine']
+export const AUTO_LIST_LABEL: Record<AutoListId, string> = { 'a-penny': 'busy $1 to $5', 'a-mid': 'busy $10 to $30', 'a-mine': 'your auto list' }
+/** Widest spread an entry accepts on a scanner list, as a share of the mid price. */
+export const AUTO_SPREAD_MAX: Record<ScannerListId, number> = { 'a-penny': 0.01, 'a-mid': 0.0015 }
+/** The widest spread for a list; your own list takes the $1 to $5 limit under $5 and the $10 to $30 limit from $5. */
+export const spreadMax = (list: AutoListId, price: number) => AUTO_SPREAD_MAX[list === 'a-mine' ? (price < 5 ? 'a-penny' : 'a-mid') : list]
+/** Most symbols in your auto list, and pinned or blocked on one scanner list. */
+export const AUTO_LIST_MAX = 20
 
 export interface AutoStrategyInfo {
   id: AutoStrategyId
@@ -78,6 +86,12 @@ export interface AutoFees {
   /** Exchange and regulatory fees on top, per share per side */
   extraPerShare: number
 }
+/** Your changes to the lists: your own auto list, and symbols always added to (pin) or kept off (block) a scanner list. */
+export interface AutoLists {
+  mine: string[]
+  pin: Record<ScannerListId, string[]>
+  block: Record<ScannerListId, string[]>
+}
 export interface AutoSettings {
   on: boolean
   /** Auto-bots may trade a live account (also needs the general live unlock) */
@@ -85,6 +99,7 @@ export interface AutoSettings {
   fees: AutoFees
   limits: AutoLimits
   bots: Record<string, AutoBot>
+  lists: AutoLists
 }
 
 const LIMIT_RANGES: Record<keyof AutoLimits, [number, number, number, boolean]> = {
@@ -107,7 +122,7 @@ export function defaultAuto(): AutoSettings {
     for (const list of AUTO_LISTS)
       bots[`a-${s.id.toLowerCase()}-${list === 'a-penny' ? 'penny' : 'mid'}`] = { name: `${s.name}, ${AUTO_LIST_LABEL[list]}`, strategy: s.id, list, enabled: false, params: { ...s.defaults }, sizeMult: list === 'a-penny' ? 0.5 : 1 }
   const limits = Object.fromEntries(Object.entries(LIMIT_RANGES).map(([k, r]) => [k, r[2]])) as unknown as AutoLimits
-  return { on: false, live: false, fees: { plan: 'fixed', extraPerShare: 0.002 }, limits, bots }
+  return { on: false, live: false, fees: { plan: 'fixed', extraPerShare: 0.002 }, limits, bots, lists: { mine: [], pin: { 'a-penny': [], 'a-mid': [] }, block: { 'a-penny': [], 'a-mid': [] } } }
 }
 
 const clamp = (v: unknown, lo: number, hi: number, d: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d)
@@ -131,7 +146,7 @@ export function cleanAuto(raw: unknown): AutoSettings {
     for (const [id, v] of Object.entries(r.bots as Record<string, unknown>)) {
       const b = (v && typeof v === 'object' ? v : {}) as Partial<Record<keyof AutoBot, unknown>>
       const info = autoStrategyInfo(String(b.strategy))
-      if (!BOT_ID.test(id) || !info || !AUTO_LISTS.includes(b.list as AutoListId)) continue
+      if (!BOT_ID.test(id) || !info || !ALL_AUTO_LISTS.includes(b.list as AutoListId)) continue
       const params = (b.params && typeof b.params === 'object' ? b.params : {}) as Record<string, unknown>
       bots[id] = {
         name: typeof b.name === 'string' && b.name.trim() ? b.name.trim().slice(0, 60) : info.name,
@@ -149,7 +164,25 @@ export function cleanAuto(raw: unknown): AutoSettings {
     fees: { plan: f.plan === 'tiered' ? 'tiered' : 'fixed', extraPerShare: clamp(f.extraPerShare, 0, 0.05, d.fees.extraPerShare) },
     limits,
     bots,
+    lists: cleanLists(r.lists),
   }
+}
+
+const obj = (v: unknown) => (v && typeof v === 'object' ? (v as Record<string, unknown>) : {})
+function cleanLists(raw: unknown): AutoLists {
+  const r = obj(raw)
+  const per = (v: unknown) => Object.fromEntries(AUTO_LISTS.map((l) => [l, cleanSymbols(obj(v)[l], AUTO_LIST_MAX)])) as Record<ScannerListId, string[]>
+  return { mine: cleanSymbols(r.mine, AUTO_LIST_MAX), pin: per(r.pin), block: per(r.block) }
+}
+
+/** Today's lists as the auto-bots trade them: on a scanner list pins first, then the scanner's stocks; blocks removed. */
+export function effectiveLists(saved: Record<string, string[] | undefined>, l: AutoLists): Record<AutoListId, string[]> {
+  const out = { 'a-mine': [...l.mine] } as Record<AutoListId, string[]>
+  for (const list of AUTO_LISTS) {
+    const blocked = new Set(l.block[list])
+    out[list] = [...new Set([...l.pin[list], ...(saved[list] ?? [])])].filter((s) => !blocked.has(s))
+  }
+  return out
 }
 
 const cents = (v: number) => Math.round(v * 100) / 100
@@ -177,7 +210,7 @@ export interface EntryCheck {
 export function entryCheck(s: { entry: number; stop: number; target: number; bid: number; ask: number; list: AutoListId }, room: number, a: AutoSettings, sizeMult: number): EntryCheck {
   const mid = (s.bid + s.ask) / 2
   const spread = s.ask - s.bid
-  if (!(s.bid > 0 && s.ask >= s.bid) || spread / mid > AUTO_SPREAD_MAX[s.list] + 1e-12) return { ok: false, reason: 'spread', shares: 0, net: 0 }
+  if (!(s.bid > 0 && s.ask >= s.bid) || spread / mid > spreadMax(s.list, mid) + 1e-12) return { ok: false, reason: 'spread', shares: 0, net: 0 }
   const risk = s.entry - s.stop
   const shares = risk > 0 ? Math.floor(Math.min((a.limits.riskPerTrade * sizeMult) / risk, a.limits.maxPosition / s.ask, room / s.ask) + 1e-9) : 0
   if (shares < 1) return { ok: false, reason: 'size', shares: 0, net: 0 }

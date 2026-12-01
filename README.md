@@ -143,6 +143,10 @@ them at a time. The site refuses requests that don't come from this PC (IIS rule
     read 2 s after each minute closes; the last 2 hours of 1-minute history start each symbol. Real-time market data
     in TWS is required: on delayed data they never trade.
   - Strategies (long only): VWAP reclaim, micro breakout, dip in an uptrend; each on each list, six bots, all off.
+  - Lists (Auto → Lists): per scanner list, stocks always included (first) and never included (a block beats a pin),
+    and your own auto list. Any bot can be pointed at any list while it's off; only lists an enabled bot uses are
+    streamed. On your list the spread limit follows the price (1% under $5, 0.15% from $5). Backtests use today's
+    pins and blocks, and today's version of your list for every day.
   - Before every entry: the gate (not halted, TWS connected, real-time data, 9:35 am to 3:45 pm ET, paper or the live
     conditions), the auto limits, no trade already in the symbol, no 15-minute pause after a loss on it, and the fee
     check (spread within the list's limit; profit at the target after IBKR fees and the spread at least the minimum).

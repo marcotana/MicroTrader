@@ -525,3 +525,54 @@ describe('auto engine: nothing to watch', () => {
     expect(s.auto.status().reason).not.toMatch(/real-time/)
   })
 })
+
+describe('auto engine: lists you edit', () => {
+  it('a pinned symbol is streamed and traded; a blocked one is neither', async () => {
+    const s = setup({ lists: { 'a-mid': ['AAA', 'BBB'] }, tweak: (x) => void ((x.auto.lists.pin['a-mid'] = ['PPP']), (x.auto.lists.block['a-mid'] = ['BBB'])) })
+    await s.auto.tick()
+    expect(s.ib.streamed).toEqual(['PPP', 'AAA'])
+    breakout(s, 'PPP')
+    await s.auto.tick()
+    expect(s.ib.sent.map((b) => b.symbol)).toEqual(['PPP'])
+  })
+
+  it('a bot pointed at your own list streams and trades it, and only lists an enabled bot uses are streamed', async () => {
+    const s = setup({ lists: { 'a-mid': ['AAA'] }, tweak: (x) => void ((x.auto.bots[MID].list = 'a-mine'), (x.auto.lists.mine = ['MMM'])) })
+    await s.auto.tick()
+    expect(s.ib.streamed).toEqual(['MMM'])
+    breakout(s, 'MMM')
+    await s.auto.tick()
+    expect(s.ib.sent.map((b) => b.symbol)).toEqual(['MMM'])
+  })
+
+  it('with no auto-bot switched on, it says so', async () => {
+    const s = setup({ bots: [] })
+    await s.auto.tick()
+    expect(s.auto.status().reason).toMatch(/No auto-bot is switched on/)
+  })
+
+  it('status shows the scanner lists and the lists as traded', async () => {
+    const s = setup({ lists: { 'a-mid': ['AAA', 'BBB'] }, tweak: (x) => void (x.auto.lists.block['a-mid'] = ['BBB']) })
+    expect(s.auto.status().lists).toEqual({ scanned: { 'a-penny': [], 'a-mid': ['AAA', 'BBB'] }, traded: { 'a-penny': [], 'a-mid': ['AAA'], 'a-mine': [] } })
+  })
+})
+
+describe('auto API: lists', () => {
+  const engineOf = (s: ReturnType<typeof setup>) => ({ getSettings: s.settings, saveSettings: (x: unknown) => { const v = cleanSettings(x); Object.assign(s.settings(), v); return v }, poolDayPnl: () => 0, groupMap: () => new Map() })
+
+  it('PUT /api/auto saves your list, pins and blocks, cleaned', () => {
+    const s = setup()
+    const next = updateAuto(s.db, s.ib, engineOf(s), { lists: { mine: ['sofi'], pin: { 'a-penny': ['open'] } } }, ET(10))
+    expect(next.auto.lists).toEqual({ mine: ['SOFI'], pin: { 'a-penny': ['OPEN'], 'a-mid': [] }, block: { 'a-penny': [], 'a-mid': [] } })
+  })
+
+  it("a bot's list changes only while the bot is off", () => {
+    const s = setup()
+    const e = engineOf(s)
+    expect(() => updateAuto(s.db, s.ib, e, { bots: { [MID]: { list: 'a-mine' } } }, ET(10))).toThrow(/Switch .* off/)
+    updateAuto(s.db, s.ib, e, { bots: { [MID]: { enabled: false } } }, ET(10))
+    expect(updateAuto(s.db, s.ib, e, { bots: { [MID]: { list: 'a-mine' } } }, ET(10)).auto.bots[MID].list).toBe('a-mine')
+    expect(() => updateAuto(s.db, s.ib, e, { bots: { [MID]: { list: 'nope' } } }, ET(10))).toThrow(/No such list/)
+    expect(s.settings().auto.bots[MID]).toBeDefined()
+  })
+})

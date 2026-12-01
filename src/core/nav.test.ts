@@ -17,6 +17,7 @@ describe('hash navigation', () => {
   it('the Auto page and its sub-tabs', () => {
     expect(parseHash('#auto')).toEqual({ page: 'auto', sub: 'overview' })
     expect(parseHash('#auto/backtest')).toEqual({ page: 'auto', sub: 'backtest' })
+    expect(parseHash('#auto/lists')).toEqual({ page: 'auto', sub: 'lists' })
   })
 
   it('writes what it reads', () => {
