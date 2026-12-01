@@ -5,7 +5,7 @@ import { BACKTEST_DEFAULTS, INTRADAY_PERIODS, PERIOD_DAYS, SWING_PERIODS, period
 import { STRATEGIES, strategyById } from '../src/core/strategies.ts'
 import { RANGES, rangeStart, type Range } from '../src/core/pnl.ts'
 import { openDb } from './db.ts'
-import { createAuto } from './auto.ts'
+import { createAuto, setAutoLive, updateAuto } from './auto.ts'
 import { createEngine, marketClock } from './engine.ts'
 import { createIb } from './ib.ts'
 import { createNews, type News } from './news.ts'
@@ -91,6 +91,13 @@ export function createApi(root: string) {
       pnl: engine.pnl(),
       limits: engine.limitsView(),
       news: news!.summary(),
+      auto: auto.status(),
+      autoPnl: engine.pnl(undefined, 'auto'),
+      autoBacktests: Object.fromEntries(Object.keys(engine.getSettings().auto.bots).flatMap((id) => {
+        const r = db.autoBacktest(id)
+        return r ? [[id, r]] : []
+      })),
+      autoBacktesting: auto.backtestProgress(),
     }
   }
 
@@ -192,6 +199,24 @@ export function createApi(root: string) {
       return send(res, 200, state())
     }
     if (path === '/backtest' && m === 'POST') return send(res, 200, await runBacktest(b))
+    if (path === '/auto' && m === 'PUT') return send(res, 200, { settings: updateAuto(db, ib, engine, b) })
+    if (path === '/auto/live' && m === 'POST') {
+      setAutoLive(db, ib, engine, b)
+      return send(res, 200, state())
+    }
+    if (path === '/auto/stop-all' && m === 'POST') {
+      if (b.confirm !== true) return send(res, 400, { error: 'Confirm first' })
+      await auto.stopAll('Stopped from the Auto tab')
+      return send(res, 200, state())
+    }
+    const ab = path.match(/^\/auto\/backtest\/([a-z0-9-]{1,40})$/)
+    if (ab && m === 'POST') {
+      // It takes minutes (IBKR pacing), so it runs on; the page follows it through autoBacktesting in the state.
+      if (auto.backtestProgress()) return send(res, 409, { error: 'A backtest is already running' })
+      if (!engine.getSettings().auto.bots[ab[1]]) return send(res, 400, { error: 'Unknown auto-bot' })
+      void auto.backtest(ab[1]).catch((e) => db.log('error', `Auto backtest: ${(e as Error).message}`))
+      return send(res, 200, state())
+    }
     if (path === '/advisor' && m === 'GET') return send(res, 200, advisor.status())
     if (path === '/advisor/keys' && m === 'PUT') return send(res, 200, advisor.setKey(b.provider, b.key))
     if (path === '/advisor/prefs' && m === 'PUT') return send(res, 200, advisor.setPrefs(b))

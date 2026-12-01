@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto'
-import { AUTO_LISTS, autoBlocks, autoGate, entryCheck, type AutoListId, type AutoState } from '../src/core/auto.ts'
+import { AUTO_LISTS, autoBlocks, autoGate, entryCheck, liveReady, type AutoListId, type AutoSettings, type AutoState } from '../src/core/auto.ts'
 import { backtestAuto } from '../src/core/autoBacktest.ts'
 import { MinuteBars } from '../src/core/autoBars.ts'
 import { autoStrategy } from '../src/core/autoStrategies.ts'
 import { et } from '../src/core/indicators.ts'
 import { tradeResult } from '../src/core/pnl.ts'
+import type { Settings } from '../src/core/settings.ts'
 import type { Bar } from '../src/core/types.ts'
 import type { AutoBacktestRow, Db, TradeRow } from './db.ts'
 import { marketClock, type Engine } from './engine.ts'
@@ -292,7 +293,7 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     }
 
     const gate = autoGate({ paper: ib.state.paper, liveUnlocked: s.liveUnlocked, autoLive: a.live, netLiq: ib.state.netLiq, halted: s.halted, connected, realtime: t - realtimeAt < REALTIME_MS, etMin: min, weekday: dow >= 1 && dow <= 5 })
-    gateReason = !a.on ? null : stoppedOn() === clock.day ? `The auto daily loss stop (${money(a.limits.dailyLoss)}) was reached: auto-bots are off until tomorrow.` : gate
+    gateReason = stoppedOn() === clock.day ? `The auto daily loss stop (${money(a.limits.dailyLoss)}) was reached: auto-bots are off until tomorrow.` : gate
     const due = [...pending].filter(([, m]) => t >= m + 60_000 + READ_AFTER_MS)
     for (const [symbol] of due) pending.delete(symbol)
     if (!a.on || gateReason) return
@@ -369,7 +370,7 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     const used = live ? db.dayTradesSince(new Date(t - 7 * 864e5).toISOString().slice(0, 10)) + db.dayTradesSince(new Date(t - 7 * 864e5).toISOString().slice(0, 10), 'auto') : 0
     return {
       state: !s.auto.on ? 'off' : gateReason ? 'paused' : 'running',
-      reason: s.auto.on ? gateReason : null,
+      reason: gateReason,
       symbols: [...subs.keys()],
       skipped: { ...skipped },
       today: { trades: c.tradesToday, lastHour: c.tradesLastHour, pnl: engine.poolDayPnl('auto', t), open: c.open, inPositions: Math.round(c.inPositions) },
@@ -381,3 +382,65 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
   return { tick, onBar5, onQuote, stopAll, status, backtest, backtestProgress: () => backtesting && { ...backtesting } }
 }
 export type Auto = ReturnType<typeof createAuto>
+
+type AutoEngine = Pick<Engine, 'getSettings' | 'saveSettings'>
+const bad = (msg: string) => Object.assign(new Error(msg), { status: 400 })
+const obj = (v: unknown) => (v && typeof v === 'object' ? (v as Record<string, unknown>) : {})
+
+/** What a bot has done on paper: the days it traded and its realized result after commissions. IBKR paper accounts start with DU. */
+function paperRecord(db: Db, botId: string): { paperDays: number; paperNet: number } {
+  const trades = db.allTrades().filter((t) => t.mode === 'auto' && t.bot === botId && t.account.startsWith('DU'))
+  const fills = db.fillsFor(trades.map((t) => t.id))
+  let paperNet = 0
+  for (const t of trades) paperNet += tradeResult(fills.get(t.id) ?? []).realized ?? 0
+  return { paperDays: new Set(trades.map((t) => t.day)).size, paperNet }
+}
+/** Why a bot may not trade the live account yet, or null. */
+function liveReason(db: Db, botId: string, now: number): string | null {
+  const bt = db.autoBacktest(botId)
+  return liveReady({ backtest: bt ? { at: bt.at, net: bt.net } : null, ...paperRecord(db, botId) }, now)
+}
+const onLive = (ib: Ib, a: AutoSettings) => !ib.state.paper && a.live
+
+/**
+ * PUT /api/auto: the on switch, limits, fees and bots, cleaned like all settings. The live flag changes only through
+ * setAutoLive. On a live account a bot can only be switched on once it is ready (see liveReady); the reason is returned.
+ */
+export function updateAuto(db: Db, ib: Ib, engine: AutoEngine, b: Record<string, unknown>, now = Date.now()): Settings {
+  const s = engine.getSettings()
+  const cur = s.auto
+  const bots = obj(b.bots)
+  const next = {
+    ...cur,
+    on: typeof b.on === 'boolean' ? b.on : cur.on,
+    live: cur.live,
+    limits: { ...cur.limits, ...obj(b.limits) },
+    fees: { ...cur.fees, ...obj(b.fees) },
+    bots: Object.fromEntries(Object.entries(cur.bots).map(([id, bot]) => [id, { ...bot, ...obj(bots[id]), params: { ...bot.params, ...obj(obj(bots[id]).params) } }])),
+  }
+  if (onLive(ib, cur))
+    for (const [id, bot] of Object.entries(next.bots))
+      if (bot.enabled === true && !cur.bots[id].enabled) {
+        const why = liveReason(db, id, now)
+        if (why) throw bad(`${cur.bots[id].name}: ${why}`)
+      }
+  return engine.saveSettings({ ...s, auto: next })
+}
+
+/**
+ * POST /api/auto/live: lets auto-bots trade a live account (it also needs the general live unlock and $25,000). Turning
+ * it on needs the typed confirmation, and every enabled bot must be ready.
+ */
+export function setAutoLive(db: Db, _ib: Ib, engine: AutoEngine, b: Record<string, unknown>, now = Date.now()): Settings {
+  const s = engine.getSettings()
+  const on = b.on === true
+  if (on && b.confirm !== 'AUTO LIVE') throw bad('Type AUTO LIVE to let auto-bots trade the live account')
+  if (on)
+    for (const [id, bot] of Object.entries(s.auto.bots))
+      if (bot.enabled) {
+        const why = liveReason(db, id, now)
+        if (why) throw bad(`${bot.name}: ${why}`)
+      }
+  db.log('warn', on ? 'Auto-bots may trade LIVE' : 'Auto-bots: live trading off')
+  return engine.saveSettings({ ...s, auto: { ...s.auto, live: on } })
+}

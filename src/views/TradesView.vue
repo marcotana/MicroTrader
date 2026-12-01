@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { app, signed, time, usd } from '../api'
 import { botName } from '../core/settings'
 import SubTabs from '../components/SubTabs.vue'
@@ -11,7 +11,12 @@ const subTabs = computed(() => [
   { id: 'trades', label: 'Bot trades', count: s.value.trades.length },
   { id: 'log', label: 'Activity log' },
 ])
-const res = (id: string) => s.value.pnl.trades[id]
+/** Which pool's trades are listed: approval bots, auto-bots, or both. */
+const mode = ref<'all' | 'approval' | 'auto'>('all')
+const MODES = [{ id: 'all', label: 'All' }, { id: 'approval', label: 'Approval' }, { id: 'auto', label: 'Auto' }] as const
+const shown = computed(() => (mode.value === 'all' ? s.value.trades : s.value.trades.filter((t) => t.mode === mode.value)))
+const botLabel = (t: { bot: string; strategy: string; mode: string }) => (t.mode === 'auto' ? (s.value.settings.auto.bots[t.bot]?.name ?? t.bot) : botName(s.value.settings, t.bot, t.strategy))
+const res = (id: string) => s.value.pnl.trades[id] ?? s.value.autoPnl.trades[id]
 /** A closed trade's P&L, or why there is none. */
 function pnlOf(t: { id: string; status: string }): { text: string; cls: string } {
   const r = res(t.id)
@@ -25,13 +30,17 @@ function pnlOf(t: { id: string; status: string }): { text: string; cls: string }
   <SubTabs :tabs="subTabs" :model-value="props.sub" label="Trades and log" @update:model-value="emit('sub', $event)" />
   <section v-show="props.sub === 'trades'" id="panel-trades" class="card stack" role="tabpanel" aria-labelledby="tab-trades">
     <h2 class="sr-only">Bot trades</h2>
-    <p v-if="!s.trades.length" class="muted small">No trades yet. Approved proposals appear here, and follow TWS: working → open → closed.</p>
+    <div class="seg" role="group" aria-label="Which trades">
+      <button v-for="m in MODES" :key="m.id" type="button" :aria-pressed="mode === m.id" @click="mode = m.id">{{ m.label }}</button>
+    </div>
+    <p v-if="!s.trades.length" class="muted small">No trades yet. Approved proposals and auto-bot orders appear here, and follow TWS: working → open → closed.</p>
+    <p v-else-if="!shown.length" class="muted small">No {{ mode }} trades in this list. <button type="button" class="linkbtn" @click="mode = 'all'">Show all</button></p>
     <div v-else class="scroll">
       <table class="num">
         <thead><tr><th>Opened</th><th>Symbol</th><th>Bot</th><th>Shares</th><th>Limit</th><th>Stop</th><th>Target</th><th>Entry</th><th>Exit</th><th>P&amp;L</th><th>Status</th><th>Note</th></tr></thead>
         <tbody>
-          <tr v-for="t in s.trades" :key="t.id">
-            <td>{{ time(t.openedAt) }}</td><td>{{ t.symbol }}</td><td>{{ botName(s.settings, t.bot, t.strategy) }}</td><td>{{ t.shares }}</td>
+          <tr v-for="t in shown" :key="t.id">
+            <td>{{ time(t.openedAt) }}</td><td>{{ t.symbol }}</td><td>{{ botLabel(t) }}<span v-if="t.mode === 'auto'" class="tag">auto</span></td><td>{{ t.shares }}</td>
             <td>{{ usd(t.limit) }}</td><td>{{ usd(t.stop) }}</td><td>{{ usd(t.target) }}</td>
             <td>{{ usd(res(t.id)?.entryPrice) }}</td><td>{{ usd(res(t.id)?.exitPrice) }}</td><td :class="pnlOf(t).cls">{{ pnlOf(t).text }}</td><td>{{ t.status }}</td><td class="muted">{{ t.exitNote }}</td>
           </tr>
@@ -53,6 +62,23 @@ function pnlOf(t: { id: string; status: string }): { text: string; cls: string }
 <style scoped>
 h2 {
   font-size: 16px;
+}
+.tag {
+  margin-left: 6px;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--sunken);
+  color: var(--text-2);
+}
+.linkbtn {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--primary);
+  text-decoration: underline;
+  cursor: pointer;
+  font: inherit;
 }
 .log {
   list-style: none;

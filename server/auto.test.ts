@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { cleanSettings, type Settings } from '../src/core/settings.ts'
 import type { Bar } from '../src/core/types.ts'
-import { createAuto } from './auto.ts'
+import { createAuto, setAutoLive, updateAuto } from './auto.ts'
 import { openDb, type TradeRow } from './db.ts'
 import type { Bracket, Ib } from './ib.ts'
 
@@ -105,6 +105,13 @@ describe('auto engine: entries', () => {
     await s.auto.tick()
     expect(s.ib.sent).toEqual([])
     expect(s.auto.status().state).toBe('off')
+  })
+
+  it('off and not connected says why', async () => {
+    const s = setup({ on: false })
+    ;(s.ib.state as { status: string }).status = 'off'
+    await s.auto.tick()
+    expect(s.auto.status()).toMatchObject({ state: 'off', reason: 'Not connected to TWS.' })
   })
 
   it('nothing is sent when the gate fails: live, delayed data, after 3:45, kill switch', async () => {
@@ -336,5 +343,48 @@ describe('auto engine: backtest', () => {
     await expect(s.auto.backtest(MID)).rejects.toThrow(/already running/)
     release()
     await first
+  })
+})
+
+describe('auto API', () => {
+  const engineOf = (s: ReturnType<typeof setup>) => ({ getSettings: s.settings, saveSettings: (x: unknown) => { const v = cleanSettings(x); Object.assign(s.settings(), v); return v }, poolDayPnl: () => 0, groupMap: () => new Map() })
+
+  it('PUT /api/auto clamps values and ignores the live flag', () => {
+    const s = setup({ on: false })
+    const next = updateAuto(s.db, s.ib, engineOf(s), { on: true, live: true, limits: { maxOpen: 99, minNet: 0.01 }, fees: { plan: 'tiered' }, bots: { [MID]: { enabled: false, params: { rr: 99 } } } }, ET(10))
+    expect(next.auto.on).toBe(true)
+    expect(next.auto.live).toBe(false)
+    expect(next.auto.limits).toMatchObject({ maxOpen: 10, minNet: 0.5, maxTotal: 5000 })
+    expect(next.auto.fees.plan).toBe('tiered')
+    expect(next.auto.bots[MID]).toMatchObject({ enabled: false, params: { rr: 5, range: 15 } })
+  })
+
+  it('POST /api/auto/live needs the exact confirmation', () => {
+    const s = setup()
+    expect(() => setAutoLive(s.db, s.ib, engineOf(s), { on: true, confirm: 'auto live' }, ET(10))).toThrow(/AUTO LIVE/)
+    expect(s.settings().auto.live).toBe(false)
+    try {
+      setAutoLive(s.db, s.ib, engineOf(s), { on: true }, ET(10))
+    } catch (e) {
+      expect((e as { status?: number }).status).toBe(400)
+    }
+    expect(setAutoLive(s.db, s.ib, engineOf(s), { on: false }, ET(10)).auto.live).toBe(false)
+  })
+
+  it('on a live account a bot switch needs a backtest and paper days, and says what is missing', () => {
+    const s = setup({ bots: [], tweak: (x) => void (x.auto.live = true) })
+    ;(s.ib.state as { paper: boolean }).paper = false
+    const e = engineOf(s)
+    let err: unknown
+    try {
+      updateAuto(s.db, s.ib, e, { bots: { [MID]: { enabled: true } } }, ET(10))
+    } catch (x) {
+      err = x
+    }
+    expect(err).toMatchObject({ status: 400, message: expect.stringMatching(/backtest/) })
+    expect(s.settings().auto.bots[MID].enabled).toBe(false)
+    // On paper the same switch is fine.
+    ;(s.ib.state as { paper: boolean }).paper = true
+    expect(updateAuto(s.db, s.ib, e, { bots: { [MID]: { enabled: true } } }, ET(10)).auto.bots[MID].enabled).toBe(true)
   })
 })

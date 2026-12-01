@@ -37,6 +37,8 @@ export interface Trade {
   openedAt: number
   status: string
   exitNote: string | null
+  /** Opened by an approved proposal, or by an auto-bot */
+  mode: 'approval' | 'auto'
 }
 export interface IbView {
   status: 'off' | 'connecting' | 'connected'
@@ -103,6 +105,33 @@ export interface AppState {
   limits: LimitsView
   /** The dial, what the news suggests and the market score (details: GET /news) */
   news: { outlook: OutlookState; suggested: Outlook; score: number }
+  auto: AutoStatus
+  /** Each auto-bot's P&L, like `pnl` for the approval bots */
+  autoPnl: PnlView
+  autoBacktests: Record<string, AutoBacktestRow>
+  /** The auto backtest running now, if any */
+  autoBacktesting: { bot: string; done: number; total: number } | null
+}
+export interface AutoStatus {
+  state: 'running' | 'paused' | 'off'
+  reason: string | null
+  symbols: string[]
+  skipped: Record<'fees' | 'spread' | 'size' | 'limits', number>
+  today: { trades: number; lastHour: number; pnl: number; open: number; inPositions: number }
+  dayTrades: { used: number; left: number } | null
+  feed: { at: number; msg: string }[]
+}
+export interface AutoBacktestRow {
+  bot: string
+  at: number
+  net: number
+  gross: number
+  fees: number
+  trades: number
+  wins: number
+  worstDay: number
+  /** Days with no saved list, replayed on today's list */
+  fallbackDays: number
 }
 export interface OutlookState {
   level: Outlook

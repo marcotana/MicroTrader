@@ -14,8 +14,9 @@ describe('hash navigation', () => {
     expect(parseHash('#settings/nope')).toEqual({ page: 'settings', sub: 'limits' })
   })
 
-  it('a page with no view yet is not a destination', () => {
-    expect(parseHash('#auto')).toEqual({ page: 'dash', sub: null })
+  it('the Auto page and its sub-tabs', () => {
+    expect(parseHash('#auto')).toEqual({ page: 'auto', sub: 'overview' })
+    expect(parseHash('#auto/backtest')).toEqual({ page: 'auto', sub: 'backtest' })
   })
 
   it('writes what it reads', () => {

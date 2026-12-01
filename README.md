@@ -4,6 +4,9 @@ Local-only trading bots for an Interactive Brokers account, through Trader Works
 you pick for them and **propose** bracket orders (a limit buy with a stop and a target attached); nothing is bought until you press
 Approve. Paper account first: orders to a live account are blocked until you unlock it in Settings.
 
+Separately, **auto-bots** (the Auto tab) make small, frequent trades on 1-minute bars without asking, within limits of
+their own. They are off at first and trade paper only unless you allow live twice (see Auto-bots below).
+
 ## Run
 
 ```
@@ -122,11 +125,41 @@ them at a time. The site refuses requests that don't come from this PC (IIS rule
   - Bots: Intraday, Swing, New bot.
   - Groups: Your groups, Daily lists, Most traded, Index lists.
   - News: Outlook, Headlines, Skipped for bad news.
-  - Trades & log: Bot trades, Activity log.
+  - Auto: Overview, Bots, Limits, Backtest.
+  - Trades & log: Bot trades (filter: All, Approval, Auto), Activity log.
   - Settings: Limits and caps, Loss rules, News rules, Scanning, Connection and live, AI advisor.
 
   The page and sub-tab are kept in the address (`#settings/rules`, see `src/core/nav.ts`), so reload, Back and
   bookmarks return to them.
+- Auto-bots (`src/core/auto.ts`, `autoBars.ts`, `autoStrategies.ts`, `autoBacktest.ts`, `server/auto.ts`, Auto tab):
+  - What they trade: two daily lists rebuilt from the TWS scanner with the other daily lists (9:35 and 10:30 am ET):
+    "Auto: busy $1 to $5" and "Auto: busy $10 to $30" (Groups → Daily lists, filters editable). Each day's lists are
+    saved, so backtests replay what was really on them.
+  - Data: real-time 5-second bars and bid/ask for up to 20 symbols (held ones first), built into 1-minute bars and
+    read 2 s after each minute closes; the last 2 hours of 1-minute history start each symbol. Real-time market data
+    in TWS is required: on delayed data they never trade.
+  - Strategies (long only): VWAP reclaim, micro breakout, dip in an uptrend; each on each list, six bots, all off.
+  - Before every entry: the gate (not halted, TWS connected, real-time data, 9:35 am to 3:45 pm ET, paper or the live
+    conditions), the auto limits, no trade already in the symbol, no 15-minute pause after a loss on it, and the fee
+    check (spread within the list's limit; profit at the target after IBKR fees and the spread at least the minimum).
+    Skipped setups are counted on the Overview.
+  - Orders: a bracket with a limit buy at the ask plus 0.1% or 1 cent, reference `mt:auto:<trade>`. Unfilled after 30 s,
+    it is cancelled; partly filled, the rest is cancelled and the stop and target are resized. A position is sold at
+    market after the hold limit (20 min by default) and at 3:55 pm ET.
+  - Limits (Auto → Limits): money in positions, most in one, risk per trade, daily loss stop, trades an hour and a day,
+    open positions, the pause after a loss, the minimum net profit, the hold limit, and the fee plan. When the daily
+    loss stop is reached every auto position is sold and the auto-bots stay off until the next day, restarts included.
+  - Two pools: approval bots and auto-bots are judged only on their own trades (`trades.mode`). The approval daily
+    loss stop, money total, caps, loss rules, wash-sale blocks, trades a day and day-trade count leave auto trades out,
+    and the approval daily loss stop now uses the approval trades' own P&L instead of TWS's whole-account figure.
+    Nothing caps the two together. Flatten and the kill switch still cover both.
+  - Live: auto-bots trade a live account only when live trading is unlocked in Settings, "Let auto-bots trade live" is
+    on (type AUTO LIVE), and the account holds at least $25,000 (day-trade rule). A bot can only be switched on for
+    live with a backtest in the last 30 days that made money after fees and 5 paper trading days that made money.
+    Frequent losing trades on a live account create wash sales for tax purposes.
+  - Backtest (Auto → Backtest): the last 20 weekdays of 1-minute history from TWS, read 10 s apart (IBKR pacing), with
+    the live sizing and fee check, half the list's spread limit as the spread, and the stop assumed when a bar touches
+    both stop and target.
 - News (`src/core/news.ts`, `server/news.ts`, News tab): every 15 minutes on weekdays from 7 am to 4:30 pm ET the
   app reads Yahoo Finance's free headline feed for the market (S&P 500, Dow, Nasdaq), the market movers (Settings),
   every held stock and the stocks the bots watch (40 a round, in turn), plus the crypto mood (alternative.me Fear &

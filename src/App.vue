@@ -4,6 +4,7 @@ import { app, call, refresh, signed, usd } from './api'
 import { parseHash, toHash, type PageId } from './core/nav'
 import Dashboard from './views/Dashboard.vue'
 import ProposalsView from './views/ProposalsView.vue'
+import AutoView from './views/AutoView.vue'
 import BotsView from './views/BotsView.vue'
 import GroupsView from './views/GroupsView.vue'
 import BacktestView from './views/BacktestView.vue'
@@ -15,6 +16,7 @@ import SettingsView from './views/SettingsView.vue'
 const tabs = [
   { id: 'dash', label: 'Dashboard' },
   { id: 'proposals', label: 'Proposals' },
+  { id: 'auto', label: 'Auto' },
   { id: 'bots', label: 'Bots' },
   { id: 'groups', label: 'Groups' },
   { id: 'backtest', label: 'Backtest' },
@@ -106,6 +108,7 @@ async function act(path: string, body: unknown = {}) {
     <template v-else>
       <Dashboard v-if="tab === 'dash'" :act="act" :busy="busy" @go="go($event)" />
       <ProposalsView v-else-if="tab === 'proposals'" :act="act" />
+      <AutoView v-else-if="tab === 'auto'" :sub="sub!" @sub="setSub" />
       <BotsView v-else-if="tab === 'bots'" :sub="sub!" @sub="setSub" />
       <GroupsView v-else-if="tab === 'groups'" :sub="sub!" @sub="setSub" />
       <BacktestView v-else-if="tab === 'backtest'" />
