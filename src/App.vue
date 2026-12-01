@@ -112,7 +112,7 @@ async function act(path: string, body: unknown = {}) {
       <NewsView v-else-if="tab === 'news'" :sub="sub!" @sub="setSub" />
       <AdvisorView v-else-if="tab === 'advisor'" />
       <TradesView v-else-if="tab === 'trades'" :sub="sub!" @sub="setSub" />
-      <SettingsView v-else :act="act" :sub="sub!" @sub="setSub" />
+      <SettingsView v-else-if="tab === 'settings'" :act="act" :sub="sub!" @sub="setSub" />
     </template>
     <p class="muted small foot">
       Local only (this PC). Bots propose; nothing is bought without your approval. Not investment advice: backtests and paper results don't guarantee future results.

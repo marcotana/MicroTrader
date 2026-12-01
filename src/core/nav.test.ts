@@ -14,6 +14,10 @@ describe('hash navigation', () => {
     expect(parseHash('#settings/nope')).toEqual({ page: 'settings', sub: 'limits' })
   })
 
+  it('a page with no view yet is not a destination', () => {
+    expect(parseHash('#auto')).toEqual({ page: 'dash', sub: null })
+  })
+
   it('writes what it reads', () => {
     expect(toHash('news', 'headlines')).toBe('#news/headlines')
     expect(toHash('dash', null)).toBe('#dash')

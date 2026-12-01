@@ -2,7 +2,6 @@
 export const PAGES = {
   dash: [],
   proposals: [],
-  auto: ['overview', 'bots', 'limits', 'backtest'],
   bots: ['intraday', 'swing', 'new'],
   groups: ['mine', 'daily', 'top', 'index'],
   backtest: [],
