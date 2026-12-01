@@ -405,7 +405,7 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
       stoppedOn() === clock.day
         ? `The auto daily loss stop (${money(a.limits.dailyLoss)}) was reached: auto-bots are off until tomorrow.`
         : nothing
-          ? "Nothing to watch: today's auto lists are empty. The TWS scanner builds them at 9:35 and 10:30 am ET, or as soon as TWS connects after that; Groups → Refresh builds one now."
+          ? "Nothing to watch: today's auto lists are empty. The TWS scanner builds them at 9:35 and 10:30 am ET, or as soon as TWS connects after that; Groups → Daily lists → Rebuild now builds them now."
           : gate
     const due = [...pending].filter(([, m]) => t >= m + 60_000 + READ_AFTER_MS)
     for (const [symbol] of due) pending.delete(symbol)
