@@ -1027,6 +1027,8 @@ export function createEngine(
     let closed = 0
     reopenFilled(now)
     for (const t of db.activeTrades()) {
+      // The auto engine follows its own entries (filled, partly filled or cancelled after 30 s).
+      if (t.mode === 'auto' && t.status === 'working') continue
       const held = ib.state.positions.find((p) => p.symbol === t.symbol && p.shares > 0)
       const mine = ib.state.orders.filter((o) => t.orderIds.includes(o.orderId))
       const live = mine.some((o) => !/Filled|Cancel|Inactive/i.test(o.status))

@@ -1271,6 +1271,13 @@ describe('engine: approval and auto pools', () => {
     expect(db.fillsFor([t.id]).get(t.id)?.[0].execId).toBe('z1')
   })
 
+  it('leaves working auto entries to the auto engine: no 10-minute grace, no cancel', () => {
+    const db = openDb(':memory:')
+    const t = add(db, { status: 'working', orderIds: [5, 6, 7], openedAt: Date.now() - 11 * 60_000 }, [])
+    realEngine(db, poolIb()).syncTrades()
+    expect(db.activeTrades('auto').map((x) => [x.id, x.status])).toEqual([[t.id, 'working']])
+  })
+
   it('the 3:55 exit sells an open auto trade', async () => {
     const db = openDb(':memory:')
     const t = add(db, { status: 'open', style: 'swing' }, [['BUY', 100, 10, T(15, 0)]])

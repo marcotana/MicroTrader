@@ -18,6 +18,7 @@ function fakeTws() {
   const cancelled: number[] = []
   const streamed: string[] = []
   const unsubscribed: string[] = []
+  const modified: [number[], number][] = []
   let next = 1
   const ib = {
     state: { status: 'connected', account: 'DU1', paper: true, positions: [] as unknown[], orders: [] as unknown[], netLiq: 50_000, dayPnl: 0 },
@@ -26,8 +27,9 @@ function fakeTws() {
     placeBracket: async (b: Bracket) => (sent.push(b), [next++, next++, next++]),
     sellMarket: async (s: string, n: number, ref: string) => (sold.push([s, n, ref]), next++),
     cancel: (id: number) => void cancelled.push(id),
+    modifyChildren: async (ids: number[], shares: number) => void modified.push([ids, shares]),
   }
-  return Object.assign(ib as unknown as Ib, { sent, sold, cancelled, streamed, unsubscribed })
+  return Object.assign(ib as unknown as Ib, { sent, sold, cancelled, streamed, unsubscribed, modified })
 }
 
 function setup(o: { bots?: string[]; on?: boolean; tweak?: (s: Settings) => void; dayPnl?: number; lists?: Record<string, string[]> } = {}) {
@@ -266,5 +268,45 @@ describe('auto engine: streams', () => {
     autoTrade(s.db, { symbol: 'BBB' })
     await s.auto.tick()
     expect(s.ib.streamed).toEqual(['BBB'])
+  })
+})
+
+describe('auto engine: entry follow-up', () => {
+  const entry = (filled: number, status = 'Submitted') => ({ orderId: 91, parentId: 0, symbol: 'BBB', action: 'BUY', type: 'LMT', qty: 100, limit: 10, stop: null, status, filled, avgFill: filled ? 10 : null, ref: 'mt:auto:x' })
+
+  it('an unfilled auto entry is cancelled after 30 s', async () => {
+    const s = setup()
+    const t = autoTrade(s.db, { symbol: 'BBB', status: 'working', openedAt: ET(10) })
+    ;(s.ib.state as { orders: unknown[] }).orders = [entry(0)]
+    s.clock.t = ET(10, 0, 20)
+    await s.auto.tick()
+    expect(s.ib.cancelled).toEqual([])
+    s.clock.t = ET(10, 0, 31)
+    await s.auto.tick()
+    expect(s.ib.cancelled).toEqual([91])
+    expect(s.db.listTrades().find((x) => x.id === t.id)).toMatchObject({ status: 'cancelled', exitNote: 'Entry not filled in 30 s' })
+  })
+
+  it('a partly filled entry keeps its filled shares', async () => {
+    const s = setup()
+    const t = autoTrade(s.db, { symbol: 'BBB', status: 'working', openedAt: ET(10) })
+    ;(s.ib.state as { orders: unknown[] }).orders = [entry(40)]
+    ;(s.ib.state as { positions: unknown[] }).positions = [held('BBB', 40)]
+    s.clock.t = ET(10, 0, 31)
+    await s.auto.tick()
+    expect(s.ib.cancelled).toEqual([91])
+    expect(s.ib.modified).toEqual([[[91, 92, 93], 40]])
+    expect(s.db.listTrades().find((x) => x.id === t.id)).toMatchObject({ status: 'open', shares: 40 })
+  })
+
+  it('a filled entry opens its trade', async () => {
+    const s = setup()
+    const t = autoTrade(s.db, { symbol: 'BBB', status: 'working', openedAt: ET(10) })
+    ;(s.ib.state as { orders: unknown[] }).orders = [entry(100, 'Filled')]
+    ;(s.ib.state as { positions: unknown[] }).positions = [held('BBB', 100)]
+    s.clock.t = ET(10, 0, 5)
+    await s.auto.tick()
+    expect(s.ib.cancelled).toEqual([])
+    expect(s.db.listTrades().find((x) => x.id === t.id)).toMatchObject({ status: 'open', shares: 100 })
   })
 })

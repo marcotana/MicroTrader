@@ -305,7 +305,24 @@ export function createIb() {
     a.placeOrder(id, stock(b.symbol), parent)
     a.placeOrder(id + 1, stock(b.symbol), take)
     a.placeOrder(id + 2, stock(b.symbol), stopO)
+    placed.set(id + 1, { symbol: b.symbol, order: take })
+    placed.set(id + 2, { symbol: b.symbol, order: stopO })
     return [id, id + 1, id + 2]
+  }
+  /** Exit orders placed in this session, kept so their size can be changed later. */
+  const placed = new Map<number, { symbol: string; order: Order }>()
+  /**
+   * Resizes a bracket's stop and target to `shares`, for an entry that filled only partly: each child is placed again
+   * under its own id with the new quantity, which TWS treats as a change to that order.
+   */
+  async function modifyChildren(orderIds: number[], shares: number): Promise<void> {
+    const a = need()
+    for (const id of orderIds.slice(1)) {
+      const p = placed.get(id)
+      if (!p) throw new Error(`Order ${id} was placed before the app restarted; resize it in TWS`)
+      p.order = { ...p.order, totalQuantity: shares, transmit: true }
+      a.placeOrder(id, stock(p.symbol), p.order)
+    }
   }
 
   /** Market sell (time exits and Flatten). */
@@ -358,6 +375,6 @@ export function createIb() {
     )
   }
 
-  return { state, connect, disconnect, bars, history1m, stream, price, placeBracket, sellMarket, cancel, cancelAll, scan, executions }
+  return { state, connect, disconnect, bars, history1m, stream, price, placeBracket, modifyChildren, sellMarket, cancel, cancelAll, scan, executions }
 }
 export type Ib = ReturnType<typeof createIb>

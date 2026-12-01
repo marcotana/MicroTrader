@@ -28,6 +28,8 @@ const READ_AFTER_MS = 2_000
 /** Real-time data counts as flowing while a real bid or ask arrived within this long. */
 const REALTIME_MS = 30_000
 const CLOSE_ALL_MIN = 15 * 60 + 55
+/** An auto entry not filled within this long is cancelled; unlike approval trades there is no grace period. */
+const ENTRY_WAIT_MS = 30_000
 const FEED_MAX = 50
 const STOPPED_KEY = 'autoStoppedOn'
 
@@ -222,6 +224,37 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     }
   }
 
+  /**
+   * Working auto entries: filled ones become open; after 30 s an unfilled one is cancelled, and a partly filled one keeps
+   * what it bought, with its stop and target resized to match.
+   */
+  async function followEntries(t: number) {
+    for (const x of active()) {
+      if (x.status !== 'working') continue
+      const entry = ib.state.orders.find((o) => o.orderId === x.orderIds[0])
+      const filled = Math.min(x.shares, Math.max(entry?.filled ?? 0, heldShares(x.symbol)))
+      if (filled >= x.shares) {
+        db.updateTrade(x.id, { status: 'open' })
+        note(`${tag()} ${x.symbol}: bought ${filled}`)
+        continue
+      }
+      if (t - x.openedAt < ENTRY_WAIT_MS) continue
+      cancelAll([x.orderIds[0]])
+      if (filled > 0) {
+        db.updateTrade(x.id, { status: 'open', shares: filled })
+        try {
+          await ib.modifyChildren(x.orderIds, filled)
+          note(`${tag()} ${x.symbol}: ${filled} of ${x.shares} filled in 30 s; the rest cancelled, stop and target resized`)
+        } catch (e) {
+          note(`${x.symbol}: ${filled} of ${x.shares} filled, but the stop and target couldn't be resized (${(e as Error).message})`, 'error')
+        }
+      } else {
+        db.updateTrade(x.id, { status: 'cancelled', closedAt: t, exitNote: 'Entry not filled in 30 s' })
+        note(`${tag()} ${x.symbol}: entry not filled in 30 s; cancelled`)
+      }
+    }
+  }
+
   // ---- The loop
   let wasConnected = false
   async function tick() {
@@ -244,6 +277,7 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     wasConnected = true
     syncStreams(wanted(clock.day, a.on))
 
+    await followEntries(t)
     // Exits run whatever the switches say: they close trades already made.
     if (stoppedOn() !== clock.day && engine.poolDayPnl('auto', t) <= -a.limits.dailyLoss) {
       db.putSetting(STOPPED_KEY, clock.day)
