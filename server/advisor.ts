@@ -9,33 +9,19 @@ import type { Db } from './db.ts'
 import type { Engine } from './engine.ts'
 import type { News } from './news.ts'
 import { loadBotData, runOn, type BotData } from './backtests.ts'
+import { DEFAULT_MODEL, PROVIDERS, PROVIDER_INFO, isProvider, type ModelOption, type Provider } from '../src/core/aiProviders.ts'
+
+export { PROVIDERS, type ModelOption, type Provider }
 
 /**
- * The AI advisor: the owner's key for Claude or GitHub Models (kept in the database under its own key, never sent to
+ * The AI advisor: the owner's key for Claude or another AI service (kept in the database under its own key, never sent to
  * the page or written to the log), one question at a time in the background, every suggestion checked like a manual
  * change and, where it changes how a bot trades, backtested on a stretch the model was not shown. Nothing changes
  * until the owner presses Apply.
  */
 
-export type Provider = 'claude' | 'github'
-export const PROVIDERS: Provider[] = ['claude', 'github']
-export interface ModelOption {
-  id: string
-  name: string
-  note: string
-}
-export const CLAUDE_MODELS: ModelOption[] = [
-  { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', note: 'strong analysis at a moderate price (default)' },
-  { id: 'claude-fable-5-2', name: 'Claude Fable 5.2', note: 'the most capable; about twice the price of Opus' },
-  { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', note: 'faster; about half the price of Opus' },
-  { id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', note: 'fastest and cheapest; the least thorough' },
-]
-export const GITHUB_MODELS: ModelOption[] = [
-  { id: 'openai/gpt-4.1', name: 'OpenAI GPT-4.1', note: 'default' },
-  { id: 'openai/gpt-4.1-mini', name: 'OpenAI GPT-4.1 mini', note: 'faster, cheaper' },
-  { id: 'openai/gpt-4o', name: 'OpenAI GPT-4o', note: '' },
-]
-const DEFAULT_MODEL: Record<Provider, string> = { claude: CLAUDE_MODELS[0].id, github: GITHUB_MODELS[0].id }
+export const CLAUDE_MODELS = PROVIDER_INFO.claude.models
+export const GITHUB_MODELS = PROVIDER_INFO.github.models
 /** Models whose refusals Anthropic can re-run on a fallback model (server-side fallbacks). */
 const FALLBACK_MODELS = new Set(['claude-opus-5-5', 'claude-opus-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-sonnet-5-5'])
 
@@ -131,14 +117,32 @@ export async function askClaude(r: AskRequest): Promise<AskReply> {
   }
 }
 
-const GH_HEADERS = (key: string) => ({ Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' })
+type Compat = Exclude<Provider, 'claude'>
+/** Where each OpenAI-style service takes chat requests and lists its models, and any headers of its own. */
+const COMPAT: Record<Compat, { chat: string; models: string; headers?: Record<string, string> }> = {
+  openai: { chat: 'https://api.openai.com/v1/chat/completions', models: 'https://api.openai.com/v1/models' },
+  gemini: { chat: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', models: 'https://generativelanguage.googleapis.com/v1beta/openai/models' },
+  xai: { chat: 'https://api.x.ai/v1/chat/completions', models: 'https://api.x.ai/v1/models' },
+  mistral: { chat: 'https://api.mistral.ai/v1/chat/completions', models: 'https://api.mistral.ai/v1/models' },
+  deepseek: { chat: 'https://api.deepseek.com/chat/completions', models: 'https://api.deepseek.com/models' },
+  groq: { chat: 'https://api.groq.com/openai/v1/chat/completions', models: 'https://api.groq.com/openai/v1/models' },
+  openrouter: { chat: 'https://openrouter.ai/api/v1/chat/completions', models: 'https://openrouter.ai/api/v1/models', headers: { 'X-Title': 'Microtrader' } },
+  github: {
+    chat: 'https://models.github.ai/inference/chat/completions',
+    models: 'https://models.github.ai/catalog/models',
+    headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
+  },
+}
+const compatOf = (p: Provider) => COMPAT[(p === 'claude' ? 'github' : p) as Compat]
+const HEADERS = (p: Provider, key: string) => ({ Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', ...compatOf(p).headers })
 
-/** Asks GitHub Models (OpenAI-compatible) with the owner's token; plain JSON when the model can't take a schema. */
-export async function askGithub(r: AskRequest, f: typeof fetch = fetch): Promise<AskReply> {
+/** Asks an OpenAI-style service (every one but Claude) with the owner's key; plain JSON when the model can't take a schema. */
+export async function askCompat(r: AskRequest, f: typeof fetch = fetch): Promise<AskReply> {
+  const { name, keyName } = PROVIDER_INFO[r.provider]
   const post = (withSchema: boolean) =>
-    f('https://models.github.ai/inference/chat/completions', {
+    f(compatOf(r.provider).chat, {
       method: 'POST',
-      headers: GH_HEADERS(r.key),
+      headers: HEADERS(r.provider, r.key),
       signal: r.signal ? AbortSignal.any([r.signal, AbortSignal.timeout(8 * 60_000)]) : AbortSignal.timeout(8 * 60_000),
       body: JSON.stringify({
         model: r.model,
@@ -154,13 +158,16 @@ export async function askGithub(r: AskRequest, f: typeof fetch = fetch): Promise
     res = await post(true)
     if (res.status === 400 || res.status === 422) res = await post(false)
   } catch (e) {
-    // Not the error's own message: it can quote the request headers, token included.
-    throw userError(`Couldn't reach GitHub Models: ${(e as Error).name === 'TimeoutError' ? 'it took too long' : `an unexpected ${(e as Error)?.name ?? 'error'}; check the connection and the token`}.`, 502)
+    // Not the error's own message: it can quote the request headers, key included.
+    throw userError(`Couldn't reach ${name}: ${(e as Error).name === 'TimeoutError' ? 'it took too long' : `an unexpected ${(e as Error)?.name ?? 'error'}; check the connection and the key`}.`, 502)
   }
-  if (res.status === 401 || res.status === 403) throw userError('GitHub refused the token. It needs the "Models" read permission; check it in Settings → AI advisor.')
-  if (res.status === 404) throw userError(`GitHub Models doesn't know the model ${r.model}. Pick another in Settings.`)
-  if (res.status === 429) throw userError("GitHub Models' rate limit was reached. Wait and ask again.", 429)
-  if (!res.ok) throw userError(`GitHub Models answered with an error (HTTP ${res.status}).`, 502)
+  if (res.status === 401 || res.status === 403) {
+    throw userError(r.provider === 'github' ? 'GitHub refused the token. It needs the "Models" read permission; check it in Settings → AI advisor.' : `${name} refused the ${keyName}. Check it in Settings → AI advisor.`)
+  }
+  if (res.status === 402) throw userError(`${name} says the account has no credit left. Add some there, or pick another service.`, 402)
+  if (res.status === 404) throw userError(`${name} doesn't know the model ${r.model}. Pick another in Settings.`)
+  if (res.status === 429) throw userError(`${name}'s rate limit was reached. Wait and ask again.`, 429)
+  if (!res.ok) throw userError(`${name} answered with an error (HTTP ${res.status}).`, 502)
   const body = (await res.json()) as { model?: string; choices?: { message?: { content?: string }; finish_reason?: string }[]; usage?: { prompt_tokens?: number; completion_tokens?: number } }
   const c = body.choices?.[0]
   if (c?.finish_reason === 'length') throw userError('The answer was cut off at the length limit. Ask again.', 502)
@@ -168,20 +175,33 @@ export async function askGithub(r: AskRequest, f: typeof fetch = fetch): Promise
   if (!text) throw userError('The AI sent back an empty answer. Ask again.', 502)
   return { text, model: body.model ?? r.model, inputTokens: body.usage?.prompt_tokens ?? 0, outputTokens: body.usage?.completion_tokens ?? 0 }
 }
+/** GitHub Models, kept by its own name. */
+export const askGithub = (r: AskRequest, f: typeof fetch = fetch) => askCompat({ ...r, provider: 'github' }, f)
 
-/** The models a provider offers this key, newest first; null when the list can't be read. */
+/** Models in a service's list that can't answer a chat: embeddings, speech, images, moderation. */
+const NOT_CHAT = /embed|whisper|tts|audio|transcri|dall-e|image|imagen|veo|moderation|realtime|guard|rerank|ocr/i
+
+/** The models a provider offers this key, as it lists them; null when the list can't be read. */
 export async function listModels(provider: Provider, key: string, f: typeof fetch = fetch): Promise<ModelOption[] | null> {
+  const known = PROVIDER_INFO[provider].models
+  const note = (id: string) => known.find((k) => k.id === id)?.note ?? ''
   try {
     if (provider === 'claude') {
       const client = new Anthropic({ apiKey: key, maxRetries: 1, timeout: 20_000 })
       const out: ModelOption[] = []
-      for await (const m of client.models.list({ limit: 100 })) out.push({ id: m.id, name: m.display_name, note: CLAUDE_MODELS.find((k) => k.id === m.id)?.note ?? '' })
+      for await (const m of client.models.list({ limit: 100 })) out.push({ id: m.id, name: m.display_name, note: note(m.id) })
       return out.length ? out : null
     }
-    const res = await f('https://models.github.ai/catalog/models', { headers: GH_HEADERS(key), signal: AbortSignal.timeout(20_000) })
+    const res = await f(compatOf(provider).models, { headers: HEADERS(provider, key), signal: AbortSignal.timeout(20_000) })
     if (!res.ok) return null
-    const list = (await res.json()) as { id?: string; name?: string; summary?: string }[]
-    const out = list.filter((m) => typeof m.id === 'string').map((m) => ({ id: m.id!, name: m.name ?? m.id!, note: GITHUB_MODELS.find((k) => k.id === m.id)?.note ?? '' }))
+    // GitHub sends a plain array; the others an OpenAI-style { data: [...] }.
+    const raw = (await res.json()) as { data?: unknown } | unknown[]
+    const list = (Array.isArray(raw) ? raw : Array.isArray(raw.data) ? raw.data : []) as { id?: unknown; name?: unknown; display_name?: unknown }[]
+    const out = list
+      .filter((m): m is { id: string; name?: unknown; display_name?: unknown } => typeof m.id === 'string')
+      .map((m) => ({ ...m, id: m.id.replace(/^models\//, '') }))
+      .filter((m) => !NOT_CHAT.test(m.id))
+      .map((m) => ({ id: m.id, name: typeof m.name === 'string' ? m.name : typeof m.display_name === 'string' ? m.display_name : m.id, note: note(m.id) }))
     return out.length ? out : null
   } catch {
     return null
@@ -215,13 +235,13 @@ export function createAdvisor(
   const keys = (): Partial<Record<Provider, string>> => db.getSetting<Partial<Record<Provider, string>>>('advisorKeys') ?? {}
   const prefs = (): { provider: Provider; model: Record<Provider, string> } => {
     const p = db.getSetting<{ provider?: Provider; model?: Partial<Record<Provider, string>> }>('advisor') ?? {}
-    return { provider: PROVIDERS.includes(p.provider as Provider) ? (p.provider as Provider) : 'claude', model: { ...DEFAULT_MODEL, ...p.model } }
+    return { provider: isProvider(p.provider) ? p.provider : 'claude', model: { ...DEFAULT_MODEL, ...p.model } }
   }
   const job = { running: false, error: null as string | null, startedAt: null as number | null, last: Promise.resolve() as Promise<void> }
 
   const provider = (v: unknown): Provider => {
-    if (!PROVIDERS.includes(v as Provider)) throw userError('Unknown provider')
-    return v as Provider
+    if (!isProvider(v)) throw userError('Unknown provider')
+    return v
   }
 
   function status() {
@@ -229,7 +249,7 @@ export function createAdvisor(
     return {
       provider: prefs().provider,
       model: prefs().model,
-      keys: { claude: !!k.claude, github: !!k.github },
+      keys: Object.fromEntries(PROVIDERS.map((p) => [p, !!k[p]])) as Record<Provider, boolean>,
       running: job.running,
       startedAt: job.startedAt,
       error: job.error,
@@ -248,7 +268,7 @@ export function createAdvisor(
       k[which] = v
     }
     db.putSetting('advisorKeys', k)
-    db.log('info', `AI advisor: ${which === 'claude' ? 'Anthropic key' : 'GitHub token'} ${k[which] ? 'saved' : 'removed'}`)
+    db.log('info', `AI advisor: ${PROVIDER_INFO[which].keyName} ${k[which] ? 'saved' : 'removed'}`)
     return status()
   }
 
@@ -264,7 +284,7 @@ export function createAdvisor(
     const which = provider(p)
     const key = keys()[which]
     const live = key ? await (opts.models ?? listModels)(which, key) : null
-    return { provider: which, live: !!live, models: live ?? (which === 'claude' ? CLAUDE_MODELS : GITHUB_MODELS) }
+    return { provider: which, live: !!live, models: live ?? PROVIDER_INFO[which].models }
   }
 
   // ---- What the model is given
@@ -395,7 +415,7 @@ export function createAdvisor(
     const now = Date.now()
     const s = engine.getSettings()
     const { ctx, evidence, shownFrom } = context(s, now)
-    const reply = await (opts.ask ?? ((r: AskRequest) => (r.provider === 'claude' ? askClaude(r) : askGithub(r))))({ provider: p, model, key, system: INSTRUCTIONS, prompt: buildPrompt(ctx), signal })
+    const reply = await (opts.ask ?? ((r: AskRequest) => (r.provider === 'claude' ? askClaude(r) : askCompat(r))))({ provider: p, model, key, system: INSTRUCTIONS, prompt: buildPrompt(ctx), signal })
     signal.throwIfAborted()
     const answer = parseAdvice(extractJson(reply.text))
     const groups = new Set(engine.groupMap().keys())
@@ -431,7 +451,7 @@ export function createAdvisor(
     if (b.provider != null || b.model != null) setPrefs(b)
     const p = prefs()
     const key = keys()[p.provider]
-    if (!key) throw userError(`There is no ${p.provider === 'claude' ? 'Anthropic key' : 'GitHub token'} yet. Add one in Settings → AI advisor.`)
+    if (!key) throw userError(`There is no ${PROVIDER_INFO[p.provider].keyName} yet. Add one in Settings → AI advisor.`)
     if (job.running) throw userError('The advisor is already working on an answer.', 409)
     job.running = true
     job.error = null

@@ -3,21 +3,18 @@
 // back to the page: it only learns whether one is set.
 import { onMounted, ref, watch } from 'vue'
 import { call, type AdvisorStatus, type Provider } from '../api'
+import { PROVIDERS, PROVIDER_INFO } from '../core/aiProviders'
 
 const st = ref<AdvisorStatus | null>(null)
 const err = ref<string | null>(null)
 const msg = ref<string | null>(null)
-const draft = ref<Record<Provider, string>>({ claude: '', github: '' })
+const draft = ref(Object.fromEntries(PROVIDERS.map((p) => [p, ''])) as Record<Provider, string>)
 const models = ref<{ id: string; name: string; note: string }[]>([])
 const live = ref(false)
 const busy = ref(false)
 
-const NAMES: Record<Provider, string> = { claude: 'Claude (Anthropic)', github: 'GitHub Models' }
-const KEY_NAME: Record<Provider, string> = { claude: 'Anthropic API key', github: 'GitHub token' }
-const WHERE: Record<Provider, { url: string; text: string }> = {
-  claude: { url: 'https://console.anthropic.com/settings/keys', text: 'Create one at console.anthropic.com → API keys. Usage is billed to that account.' },
-  github: { url: 'https://github.com/settings/personal-access-tokens', text: 'Create a fine-grained token at github.com with the “Models” read permission.' },
-}
+const NAMES = (p: Provider) => PROVIDER_INFO[p].name
+const KEY_NAME = (p: Provider) => PROVIDER_INFO[p].keyName
 
 async function loadModels(p: Provider) {
   try {
@@ -55,16 +52,16 @@ async function run(f: () => Promise<AdvisorStatus>, ok: string) {
     busy.value = false
   }
 }
-const setProvider = (provider: Provider) => run(() => call('PUT', '/advisor/prefs', { provider }), `Using ${NAMES[provider]}.`)
+const setProvider = (provider: Provider) => run(() => call('PUT', '/advisor/prefs', { provider }), `Using ${NAMES(provider)}.`)
 const setModel = (model: string) => run(() => call('PUT', '/advisor/prefs', { provider: st.value!.provider, model }), 'Model saved.')
 async function saveKey(p: Provider) {
-  await run(() => call('PUT', '/advisor/keys', { provider: p, key: draft.value[p].trim() }), `${KEY_NAME[p]} saved.`)
+  await run(() => call('PUT', '/advisor/keys', { provider: p, key: draft.value[p].trim() }), `${KEY_NAME(p)} saved.`)
   if (!err.value) {
     draft.value[p] = ''
     if (st.value?.provider === p) void loadModels(p)
   }
 }
-const removeKey = (p: Provider) => run(() => call('PUT', '/advisor/keys', { provider: p, key: '' }), `${KEY_NAME[p]} removed.`)
+const removeKey = (p: Provider) => run(() => call('PUT', '/advisor/keys', { provider: p, key: '' }), `${KEY_NAME(p)} removed.`)
 </script>
 
 <template>
@@ -73,19 +70,22 @@ const removeKey = (p: Provider) => run(() => call('PUT', '/advisor/keys', { prov
     <p class="small muted">Your own key, saved on this PC only and sent only to the provider you pick. The page never sees it again after you save it.</p>
     <p v-if="!st && !err" class="small muted">Loading…</p>
     <template v-if="st">
-      <div class="seg" role="group" aria-label="Provider">
-        <button v-for="p in (['claude', 'github'] as Provider[])" :key="p" :aria-pressed="st.provider === p" :disabled="busy" @click="setProvider(p)">{{ NAMES[p] }}</button>
-      </div>
-      <div v-for="p in (['claude', 'github'] as Provider[])" v-show="st.provider === p" :key="p" class="stack">
+      <label class="field">
+        <span class="small"><strong>AI service</strong> <span class="muted">(the one the Advisor asks)</span></span>
+        <select :value="st.provider" :disabled="busy" @change="setProvider(($event.target as HTMLSelectElement).value as Provider)">
+          <option v-for="p in PROVIDERS" :key="p" :value="p">{{ NAMES(p) }}{{ st.keys[p] ? ' · key saved' : '' }}</option>
+        </select>
+      </label>
+      <div v-for="p in PROVIDERS" v-show="st.provider === p" :key="p" class="stack">
         <div class="key">
           <label class="field">
-            <span class="small"><strong>{{ KEY_NAME[p] }}</strong> <span :class="st.keys[p] ? 'gain' : 'muted'">{{ st.keys[p] ? '· saved' : '· not set' }}</span></span>
+            <span class="small"><strong>{{ KEY_NAME(p) }}</strong> <span :class="st.keys[p] ? 'gain' : 'muted'">{{ st.keys[p] ? '· saved' : '· not set' }}</span></span>
             <input v-model="draft[p]" type="password" autocomplete="off" spellcheck="false" :placeholder="st.keys[p] ? 'Paste a new one to replace it' : 'Paste it here'" />
           </label>
           <button class="btn btn--sm btn--primary" :disabled="busy || !draft[p].trim()" @click="saveKey(p)">Save key</button>
           <button v-if="st.keys[p]" class="btn btn--sm" :disabled="busy" @click="removeKey(p)">Remove</button>
         </div>
-        <p class="small muted">{{ WHERE[p].text }} <a :href="WHERE[p].url" target="_blank" rel="noopener noreferrer">Open the page</a></p>
+        <p class="small muted">{{ PROVIDER_INFO[p].keyHelp }} <a :href="PROVIDER_INFO[p].keyUrl" target="_blank" rel="noopener noreferrer">Open the page</a></p>
         <label class="field">
           <span class="small"><strong>Model</strong> <span class="muted">{{ live ? '(from your account)' : '(built-in list; save a key to see your account’s)' }}</span></span>
           <select :value="st.model[p]" :disabled="busy" @change="setModel(($event.target as HTMLSelectElement).value)">
@@ -113,6 +113,9 @@ const removeKey = (p: Provider) => run(() => call('PUT', '/advisor/keys', { prov
 .field {
   display: grid;
   gap: 4px;
+}
+.field select {
+  max-width: 480px;
 }
 a {
   color: var(--text-1);

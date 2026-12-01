@@ -199,8 +199,11 @@ them at a time. The site refuses requests that don't come from this PC (IIS rule
   (market-wide headlines of the last day plus the crypto mood) suggests a level; you set it. With "Move toward
   caution on its own" ticked, the app lowers the dial when the news suggests a more careful level, and logs why. It
   never raises the dial by itself. Backtests ignore news.
-- AI advisor (`src/core/advice.ts`, `server/advisor.ts`, Advisor tab): with your own Anthropic API key or GitHub
-  token (Settings → AI advisor; kept in the database on this PC, never sent back to the page or logged), it reads
+- AI advisor (`src/core/advice.ts`, `server/advisor.ts`, Advisor tab): with your own key for one of Claude
+  (Anthropic), OpenAI, Google Gemini, xAI, Mistral, DeepSeek, Groq, OpenRouter or GitHub Models (Settings → AI
+  advisor; `src/core/aiProviders.ts` lists them; Claude goes through Anthropic's SDK, the others through their
+  OpenAI-style chat API, with plain JSON when a model can't take the answer's schema; a key is kept in the database
+  on this PC, sent only to its own service, never sent back to the page or logged), it reads
   each bot's settings, its trades and proposals as totals (swing bots: the last 90 days; intraday bots: the last 10, so the stretch they are tested on stays unseen), your recent backtests, the limits, the
   outlook and headlines, and its own earlier advice, then suggests changes: a bot's numbers, risk share, style,
   groups, exits, budget or on/off, or a limit. Each change to how a bot trades is backtested next to the bot as it is

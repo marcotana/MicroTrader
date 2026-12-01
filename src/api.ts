@@ -160,7 +160,8 @@ export interface NewsView {
   history: { at: number; level: Outlook; by: 'owner' | 'app'; score: number | null; note: string | null }[]
   status: { refreshing: boolean; lastRefresh: number; error: string | null; read: number; added: number }
 }
-export type Provider = 'claude' | 'github'
+export type { Provider } from './core/aiProviders'
+import type { Provider } from './core/aiProviders'
 export interface AdviceSuggestion extends Suggestion {
   change: { who: string; what: string; from: string; to: string }
   status: 'open' | 'applied' | 'dismissed' | 'invalid'

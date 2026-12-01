@@ -4,6 +4,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { call, refresh, type AdvisorStatus } from '../api'
 import AdviceCard from '../components/AdviceCard.vue'
+import { PROVIDER_INFO } from '../core/aiProviders'
 
 const st = ref<AdvisorStatus | null>(null)
 const err = ref<string | null>(null)
@@ -30,7 +31,7 @@ onUnmounted(() => {
   clearTimeout(poll)
 })
 
-const NAMES: Record<string, string> = { claude: 'Claude', github: 'GitHub Models' }
+const NAMES = Object.fromEntries(Object.entries(PROVIDER_INFO).map(([k, v]) => [k, v.name])) as Record<string, string>
 const hasKey = computed(() => !!st.value && st.value.keys[st.value.provider])
 const elapsed = computed(() => {
   const t = st.value?.startedAt
@@ -77,7 +78,7 @@ const earlier = computed(() => st.value?.history.slice(1) ?? [])
           Uses {{ NAMES[st.provider] }}, model <code>{{ st.model[st.provider] }}</code>. Change it in Settings → AI advisor.
         </p>
         <p v-else class="note note--warn small">
-          Add your {{ st.provider === 'claude' ? 'Anthropic API key' : 'GitHub token' }} in Settings → AI advisor first. The key stays on this PC and is sent only to {{ NAMES[st.provider] }}.
+          Add your {{ PROVIDER_INFO[st.provider].keyName }} in Settings → AI advisor first. The key stays on this PC and is sent only to {{ NAMES[st.provider] }}.
         </p>
         <p class="small muted">
           The advisor reads each bot’s settings, its trades and proposals, your recent backtests, the limits, the outlook and the day’s headlines, and its own earlier advice.

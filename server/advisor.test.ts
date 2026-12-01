@@ -5,7 +5,7 @@ import { openDb } from './db.ts'
 import { createEngine } from './engine.ts'
 import { createNews } from './news.ts'
 import type { Ib } from './ib.ts'
-import { askClaude, askGithub, createAdvisor, extractJson, type AdviceRecord, type AskReply, type AskRequest } from './advisor.ts'
+import { askClaude, askCompat, askGithub, createAdvisor, listModels, extractJson, type AdviceRecord, type AskReply, type AskRequest } from './advisor.ts'
 
 const KEY = 'sk-ant-test-0123456789abcdef'
 const fakeIb = () => ({ state: { status: 'off', positions: [], orders: [], paper: true }, scan: async () => [], bars: async () => { throw new Error('no TWS') }, price: async () => null }) as unknown as Ib
@@ -42,14 +42,14 @@ async function ask(a: ReturnType<typeof setup>['a']) {
 describe('advisor: keys and models', () => {
   it('never shows a key, only whether one is set', () => {
     const { a, db } = setup()
-    expect(a.setKey('claude', KEY).keys).toEqual({ claude: true, github: false })
+    expect(a.setKey('claude', KEY).keys).toEqual({ claude: true, openai: false, gemini: false, xai: false, mistral: false, deepseek: false, groq: false, openrouter: false, github: false })
     expect(JSON.stringify(a.status())).not.toContain(KEY)
     expect(db.listLog().map((l) => l.msg).join(' ')).not.toContain(KEY)
     expect(a.setKey('claude', '').keys.claude).toBe(false)
     expect(() => a.setKey('claude', 'short')).toThrow('That does not look like a key.')
     expect(() => a.setKey('claude', 'sk-ant-SECRET\u0000xyz-0123456789')).toThrow('That does not look like a key.')
     expect(() => a.setKey('claude', 'sk-ant-café-0123456789')).toThrow('That does not look like a key.')
-    expect(() => a.setKey('openai', KEY)).toThrow('Unknown provider')
+    expect(() => a.setKey('nope', KEY)).toThrow('Unknown provider')
   })
 
   it('uses the built-in model list when the provider list cannot be read', async () => {
@@ -257,5 +257,70 @@ describe('advisor: apply and dismiss', () => {
   it('dismisses', async () => {
     const { a, rec } = await withAnswer([sg({})])
     expect((a.dismiss(rec.id, 0).history as AdviceRecord[])[0].suggestions[0].status).toBe('dismissed')
+  })
+})
+
+describe('advisor: the other AI services', () => {
+  const reply = (content: string, status = 200) => new Response(JSON.stringify({ model: 'm', choices: [{ message: { content }, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 3 } }), { status })
+  const req = (provider: AskRequest['provider'], model: string): AskRequest => ({ provider, model, key: 'k-0123456789abcdef', system: 's', prompt: 'p' })
+
+  it("each asks its own service's chat endpoint with the key as a bearer token, in the answer's schema", async () => {
+    const urls: Record<string, string> = {
+      openai: 'https://api.openai.com/v1/chat/completions',
+      gemini: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+      xai: 'https://api.x.ai/v1/chat/completions',
+      mistral: 'https://api.mistral.ai/v1/chat/completions',
+      deepseek: 'https://api.deepseek.com/chat/completions',
+      groq: 'https://api.groq.com/openai/v1/chat/completions',
+      openrouter: 'https://openrouter.ai/api/v1/chat/completions',
+    }
+    for (const [provider, url] of Object.entries(urls)) {
+      const seen: { url: string; auth: string; body: { model: string; response_format?: { type: string } } }[] = []
+      const f = (async (u: string, init: RequestInit) => {
+        seen.push({ url: u, auth: (init.headers as Record<string, string>).Authorization, body: JSON.parse(String(init.body)) })
+        return reply('{"summary":"ok"}')
+      }) as unknown as typeof fetch
+      const r = await askCompat(req(provider as AskRequest['provider'], 'some-model'), f)
+      expect(seen[0]).toMatchObject({ url, auth: 'Bearer k-0123456789abcdef', body: { model: 'some-model', response_format: { type: 'json_schema' } } })
+      expect(r).toMatchObject({ text: '{"summary":"ok"}', inputTokens: 7, outputTokens: 3 })
+    }
+  })
+
+  it('a service that refuses the schema is asked again for plain JSON', async () => {
+    const bodies: { response_format?: unknown }[] = []
+    const f = (async (_u: string, init: RequestInit) => {
+      bodies.push(JSON.parse(String(init.body)))
+      return bodies.length === 1 ? new Response('{}', { status: 400 }) : reply('{"a":1}')
+    }) as unknown as typeof fetch
+    expect((await askCompat(req('deepseek', 'deepseek-chat'), f)).text).toBe('{"a":1}')
+    expect(bodies[1].response_format).toBeUndefined()
+  })
+
+  it("errors name the service and its key, never the key's value", async () => {
+    const f = (async () => new Response('{}', { status: 401 })) as unknown as typeof fetch
+    const e = await askCompat(req('openai', 'gpt-5'), f).catch((x: Error) => x)
+    expect((e as Error).message).toBe('OpenAI refused the OpenAI API key. Check it in Settings → AI advisor.')
+    const gone = (async () => new Response('{}', { status: 404 })) as unknown as typeof fetch
+    expect(((await askCompat(req('mistral', 'nope'), gone).catch((x: Error) => x)) as Error).message).toBe("Mistral doesn't know the model nope. Pick another in Settings.")
+  })
+
+  it("reads each service's model list: chat models only, without Gemini's models/ prefix", async () => {
+    const f = (async (u: string) => {
+      expect(u).toBe('https://generativelanguage.googleapis.com/v1beta/openai/models')
+      return new Response(JSON.stringify({ data: [{ id: 'models/gemini-2.5-pro' }, { id: 'models/text-embedding-004' }, { id: 'models/gemini-2.5-flash' }] }))
+    }) as unknown as typeof fetch
+    expect((await listModels('gemini', 'k', f))?.map((m) => m.id)).toEqual(['gemini-2.5-pro', 'gemini-2.5-flash'])
+    const oa = (async () => new Response(JSON.stringify({ data: [{ id: 'gpt-5' }, { id: 'whisper-1' }, { id: 'dall-e-3' }, { id: 'tts-1' }, { id: 'omni-moderation-latest' }] }))) as unknown as typeof fetch
+    expect((await listModels('openai', 'k', oa))?.map((m) => m.id)).toEqual(['gpt-5'])
+  })
+
+  it('each service has a built-in model list until a key is saved, and the advisor asks it', async () => {
+    const { a, asked } = setup()
+    for (const p of ['openai', 'gemini', 'xai', 'mistral', 'deepseek', 'groq', 'openrouter']) expect((await a.models(p)).models.length).toBeGreaterThan(0)
+    expect(() => a.start({ provider: 'xai' })).toThrow('There is no xAI API key yet. Add one in Settings → AI advisor.')
+    a.setKey('xai', 'xai-0123456789abcdef')
+    a.start({ provider: 'xai' })
+    await a.job.last
+    expect(asked[0]).toMatchObject({ provider: 'xai', key: 'xai-0123456789abcdef' })
   })
 })
