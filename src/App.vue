@@ -107,11 +107,11 @@ async function act(path: string, body: unknown = {}) {
       <Dashboard v-if="tab === 'dash'" :act="act" :busy="busy" @go="go($event)" />
       <ProposalsView v-else-if="tab === 'proposals'" :act="act" />
       <BotsView v-else-if="tab === 'bots'" />
-      <GroupsView v-else-if="tab === 'groups'" />
+      <GroupsView v-else-if="tab === 'groups'" :sub="sub!" @sub="setSub" />
       <BacktestView v-else-if="tab === 'backtest'" />
-      <NewsView v-else-if="tab === 'news'" />
+      <NewsView v-else-if="tab === 'news'" :sub="sub!" @sub="setSub" />
       <AdvisorView v-else-if="tab === 'advisor'" />
-      <TradesView v-else-if="tab === 'trades'" />
+      <TradesView v-else-if="tab === 'trades'" :sub="sub!" @sub="setSub" />
       <SettingsView v-else :act="act" />
     </template>
     <p class="muted small foot">

@@ -4,6 +4,10 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { app, call, refresh, time, type NewsView } from '../api'
 import { OUTLOOKS, OUTLOOK_LABEL, type Outlook } from '../core/news'
+import SubTabs from '../components/SubTabs.vue'
+
+const props = defineProps<{ sub: string }>()
+const emit = defineEmits<{ sub: [id: string] }>()
 
 const v = ref<NewsView | null>(null)
 const err = ref<string | null>(null)
@@ -70,6 +74,11 @@ const fng = computed(() => {
   if (n == null) return null
   return { n, word: n < 25 ? 'Extreme fear' : n < 45 ? 'Fear' : n <= 55 ? 'Neutral' : n <= 75 ? 'Greed' : 'Extreme greed' }
 })
+const subTabs = computed(() => [
+  { id: 'outlook', label: 'Outlook' },
+  { id: 'headlines', label: 'Headlines' },
+  { id: 'skipped', label: 'Skipped for bad news', count: v.value?.bad.length ?? 0 },
+])
 const pctTxt = (n: number | null) => (n == null ? '–' : `${n > 0 ? '+' : n < 0 ? '−' : ''}${Math.abs(n).toFixed(1)}%`)
 </script>
 
@@ -78,46 +87,36 @@ const pctTxt = (n: number | null) => (n == null ? '–' : `${n > 0 ? '+' : n < 0
     <p v-if="err" class="note note--bad" role="alert">{{ err }} <button class="btn btn--sm" @click="load">Try again</button></p>
     <p v-if="!v && !err" class="muted">Loading the news…</p>
     <template v-if="v">
-      <section class="card stack" aria-labelledby="dial-h">
-        <div class="head">
-          <h2 id="dial-h">Market outlook</h2>
-          <div class="seg" role="group" aria-label="Set the outlook">
-            <button v-for="l in OUTLOOKS" :key="l" :aria-pressed="v.outlook.level === l" :disabled="busy" @click="setLevel(l)">{{ OUTLOOK_LABEL[l] }}</button>
+      <SubTabs :tabs="subTabs" :model-value="props.sub" label="News sections" @update:model-value="emit('sub', $event)" />
+      <div v-show="props.sub === 'outlook'" id="panel-outlook" class="panel grid" role="tabpanel" aria-labelledby="tab-outlook">
+        <section class="card stack span-all" aria-labelledby="dial-h">
+          <div class="head">
+            <h2 id="dial-h">Market outlook</h2>
+            <div class="seg" role="group" aria-label="Set the outlook">
+              <button v-for="l in OUTLOOKS" :key="l" :aria-pressed="v.outlook.level === l" :disabled="busy" @click="setLevel(l)">{{ OUTLOOK_LABEL[l] }}</button>
+            </div>
           </div>
-        </div>
-        <p>
-          <strong>{{ OUTLOOK_LABEL[v.outlook.level] }}.</strong> {{ effect(v.outlook.level) }}
-          <span class="muted small">
-            <template v-if="v.outlook.at">{{ v.outlook.by === 'app' ? 'Moved by the app' : 'Set by you' }} {{ time(v.outlook.at) }}.</template>
-            <template v-else>The starting level.</template>
-          </span>
-        </p>
-        <div v-if="v.suggested !== v.outlook.level" class="note note--warn suggest">
-          <span>
-            The news suggests <strong>{{ OUTLOOK_LABEL[v.suggested] }}</strong> (market score <span class="num">{{ signedScore(v.score.score) }}</span>).
-            <span class="small">{{ effect(v.suggested) }}</span>
-          </span>
-          <button class="btn btn--sm btn--primary" :disabled="busy" @click="setLevel(v.suggested)">Set to {{ OUTLOOK_LABEL[v.suggested] }}</button>
-        </div>
-        <p class="small muted">
-          Market score <span class="num">{{ signedScore(v.score.score) }}</span>: market-wide headlines of the last day
-          <span class="num">{{ signedScore(v.score.news) }}</span>, crypto mood <span class="num">{{ signedScore(v.score.crypto) }}</span>.
-          Thresholds, weights and “Move toward caution on its own” are in Settings → News rules. The app never raises the dial by itself.
-        </p>
-      </section>
-
-      <div class="cols">
-        <section class="card stack" aria-labelledby="bad-h">
-          <h2 id="bad-h">Skipped for bad news</h2>
-          <p v-if="!v.bad.length" class="small muted">No stock has bad news in the last day. A stock with a headline scoring {{ signedScore(app.state?.settings.news.badScore ?? -3) }} or lower is skipped by every bot for a day.</p>
-          <ul v-else class="plain">
-            <li v-for="b in v.bad" :key="b.symbol">
-              <strong>{{ b.symbol }}</strong> <span class="num loss">{{ signedScore(b.headline.score) }}</span> ·
-              <a :href="b.headline.link" target="_blank" rel="noopener noreferrer">{{ b.headline.title }}</a>
-              <span class="muted small"> · {{ ago(b.headline.at) }}</span>
-            </li>
-          </ul>
+          <p>
+            <strong>{{ OUTLOOK_LABEL[v.outlook.level] }}.</strong> {{ effect(v.outlook.level) }}
+            <span class="muted small">
+              <template v-if="v.outlook.at">{{ v.outlook.by === 'app' ? 'Moved by the app' : 'Set by you' }} {{ time(v.outlook.at) }}.</template>
+              <template v-else>The starting level.</template>
+            </span>
+          </p>
+          <div v-if="v.suggested !== v.outlook.level" class="note note--warn suggest">
+            <span>
+              The news suggests <strong>{{ OUTLOOK_LABEL[v.suggested] }}</strong> (market score <span class="num">{{ signedScore(v.score.score) }}</span>).
+              <span class="small">{{ effect(v.suggested) }}</span>
+            </span>
+            <button class="btn btn--sm btn--primary" :disabled="busy" @click="setLevel(v.suggested)">Set to {{ OUTLOOK_LABEL[v.suggested] }}</button>
+          </div>
+          <p class="small muted">
+            Market score <span class="num">{{ signedScore(v.score.score) }}</span>: market-wide headlines of the last day
+            <span class="num">{{ signedScore(v.score.news) }}</span>, crypto mood <span class="num">{{ signedScore(v.score.crypto) }}</span>.
+            Thresholds, weights and “Move toward caution on its own” are in Settings → News rules. The app never raises the dial by itself.
+          </p>
         </section>
+
         <section class="card stack" aria-labelledby="crypto-h">
           <h2 id="crypto-h">Crypto mood</h2>
           <p v-if="!v.cryptoAt" class="small muted">Not read yet.</p>
@@ -133,57 +132,71 @@ const pctTxt = (n: number | null) => (n == null ? '–' : `${n > 0 ? '+' : n < 0
           </dl>
           <p v-if="v.cryptoAt" class="small muted">From alternative.me and CoinGecko, {{ ago(v.cryptoAt) }}.</p>
         </section>
+        <section class="card stack" aria-labelledby="hist-h">
+          <h2 id="hist-h">Dial history</h2>
+          <p v-if="!v.history.length" class="small muted">The dial hasn’t been changed yet.</p>
+          <ul v-else class="plain small">
+            <li v-for="(h, i) in v.history" :key="i">
+              {{ time(h.at) }}: <strong>{{ OUTLOOK_LABEL[h.level] }}</strong>, {{ h.by === 'app' ? 'by the app' : 'by you' }}<template v-if="h.score != null">, market score {{ signedScore(h.score) }}</template><template v-if="h.note"> ({{ h.note }})</template>
+            </li>
+          </ul>
+        </section>
       </div>
-
-      <section class="card stack" aria-labelledby="hl-h">
-        <div class="head">
-          <h2 id="hl-h">Headlines <span class="muted small">(last 2 days)</span></h2>
-          <button class="btn btn--sm" :disabled="busy || v.status.refreshing" @click="readNow">{{ v.status.refreshing || busy ? 'Reading…' : 'Refresh now' }}</button>
-        </div>
-        <p class="small muted" role="status">
-          <template v-if="v.status.lastRefresh">Read {{ v.status.read }} feeds {{ ago(v.status.lastRefresh) }}, {{ v.status.added }} new headlines.</template>
-          <template v-else>Read every 15 minutes on weekdays from 7 am to 4:30 pm ET: held stocks, the stocks the bots watch (40 a round, in turn), the market and the market movers.</template>
-          <span v-if="v.status.error" class="loss"> {{ v.status.error }}</span>
-        </p>
-        <div class="filters">
-          <div class="seg" role="group" aria-label="Which headlines">
-            <button :aria-pressed="filter === 'scored'" @click="filter = 'scored'">Scored</button>
-            <button :aria-pressed="filter === 'market'" @click="filter = 'market'">Market-wide</button>
-            <button :aria-pressed="filter === 'all'" @click="filter = 'all'">All</button>
+      <div v-show="props.sub === 'headlines'" id="panel-headlines" class="panel" role="tabpanel" aria-labelledby="tab-headlines">
+        <section class="card stack" aria-labelledby="hl-h">
+          <div class="head">
+            <h2 id="hl-h">Headlines <span class="muted small">(last 2 days)</span></h2>
+            <button class="btn btn--sm" :disabled="busy || v.status.refreshing" @click="readNow">{{ v.status.refreshing || busy ? 'Reading…' : 'Refresh now' }}</button>
           </div>
-          <label class="search"><span class="sr">Find a stock or word</span><input v-model="query" type="search" placeholder="Stock or word" spellcheck="false" /></label>
-        </div>
-        <p v-if="!v.headlines.length" class="small">No headlines yet. Press Refresh now, or wait for the next round.</p>
-        <p v-else-if="!shown.length" class="small">
-          No headlines match. <button class="btn btn--sm" @click="(filter = 'all'), (query = '')">Show all</button>
-        </p>
-        <div v-else class="scroll">
-          <table>
-            <thead>
-              <tr><th>When</th><th>Stock</th><th class="r">Score</th><th>Headline</th><th>Rules matched</th></tr>
-            </thead>
-            <tbody>
-              <tr v-for="h in shown" :key="h.id">
-                <td class="small nowrap">{{ time(h.at) }}</td>
-                <td class="nowrap"><strong>{{ h.symbol ?? 'Market' }}</strong><span v-if="h.market && h.symbol" class="pill tiny">market</span></td>
-                <td class="r num" :class="scoreClass(h.score)">{{ signedScore(h.score) }}</td>
-                <td><a :href="h.link" target="_blank" rel="noopener noreferrer">{{ h.title }}</a> <span class="muted small">{{ h.source }}</span></td>
-                <td class="small muted">{{ h.matched.join(' · ') || '–' }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
+          <p class="small muted" role="status">
+            <template v-if="v.status.lastRefresh">Read {{ v.status.read }} feeds {{ ago(v.status.lastRefresh) }}, {{ v.status.added }} new headlines.</template>
+            <template v-else>Read every 15 minutes on weekdays from 7 am to 4:30 pm ET: held stocks, the stocks the bots watch (40 a round, in turn), the market and the market movers.</template>
+            <span v-if="v.status.error" class="loss"> {{ v.status.error }}</span>
+          </p>
+          <div class="filters">
+            <div class="seg" role="group" aria-label="Which headlines">
+              <button :aria-pressed="filter === 'scored'" @click="filter = 'scored'">Scored</button>
+              <button :aria-pressed="filter === 'market'" @click="filter = 'market'">Market-wide</button>
+              <button :aria-pressed="filter === 'all'" @click="filter = 'all'">All</button>
+            </div>
+            <label class="search"><span class="sr">Find a stock or word</span><input v-model="query" type="search" placeholder="Stock or word" spellcheck="false" /></label>
+          </div>
+          <p v-if="!v.headlines.length" class="small">No headlines yet. Press Refresh now, or wait for the next round.</p>
+          <p v-else-if="!shown.length" class="small">
+            No headlines match. <button class="btn btn--sm" @click="(filter = 'all'), (query = '')">Show all</button>
+          </p>
+          <div v-else class="scroll">
+            <table>
+              <thead>
+                <tr><th>When</th><th>Stock</th><th class="r">Score</th><th>Headline</th><th>Rules matched</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="h in shown" :key="h.id">
+                  <td class="small nowrap">{{ time(h.at) }}</td>
+                  <td class="nowrap"><strong>{{ h.symbol ?? 'Market' }}</strong><span v-if="h.market && h.symbol" class="pill tiny">market</span></td>
+                  <td class="r num" :class="scoreClass(h.score)">{{ signedScore(h.score) }}</td>
+                  <td><a :href="h.link" target="_blank" rel="noopener noreferrer">{{ h.title }}</a> <span class="muted small">{{ h.source }}</span></td>
+                  <td class="small muted">{{ h.matched.join(' · ') || '–' }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
 
-      <section class="card stack" aria-labelledby="hist-h">
-        <h2 id="hist-h">Dial history</h2>
-        <p v-if="!v.history.length" class="small muted">The dial hasn’t been changed yet.</p>
-        <ul v-else class="plain small">
-          <li v-for="(h, i) in v.history" :key="i">
-            {{ time(h.at) }}: <strong>{{ OUTLOOK_LABEL[h.level] }}</strong>, {{ h.by === 'app' ? 'by the app' : 'by you' }}<template v-if="h.score != null">, market score {{ signedScore(h.score) }}</template><template v-if="h.note"> ({{ h.note }})</template>
-          </li>
-        </ul>
-      </section>
+      </div>
+      <div v-show="props.sub === 'skipped'" id="panel-skipped" class="panel" role="tabpanel" aria-labelledby="tab-skipped">
+        <section class="card stack" aria-labelledby="bad-h">
+          <h2 id="bad-h">Skipped for bad news</h2>
+          <p v-if="!v.bad.length" class="small muted">No stock has bad news in the last day. A stock with a headline scoring {{ signedScore(app.state?.settings.news.badScore ?? -3) }} or lower is skipped by every bot for a day.</p>
+          <ul v-else class="plain">
+            <li v-for="b in v.bad" :key="b.symbol">
+              <strong>{{ b.symbol }}</strong> <span class="num loss">{{ signedScore(b.headline.score) }}</span> ·
+              <a :href="b.headline.link" target="_blank" rel="noopener noreferrer">{{ b.headline.title }}</a>
+              <span class="muted small"> · {{ ago(b.headline.at) }}</span>
+            </li>
+          </ul>
+        </section>
+      </div>
       <p class="small muted">Headlines are from Yahoo Finance’s free feed and can lag. Backtests ignore news, because there are no past headlines to replay. Not investment advice.</p>
     </template>
   </div>
@@ -204,15 +217,10 @@ const pctTxt = (n: number | null) => (n == null ? '–' : `${n > 0 ? '+' : n < 0
   justify-content: space-between;
   gap: 8px;
 }
-.cols {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-  gap: 16px;
-}
-.cols > .card {
+.grid > .card {
   align-content: start;
 }
-.cols .facts {
+.grid .facts {
   grid-template-columns: max-content 1fr;
   align-items: baseline;
 }

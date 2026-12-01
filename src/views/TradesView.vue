@@ -2,8 +2,15 @@
 import { computed } from 'vue'
 import { app, signed, time, usd } from '../api'
 import { botName } from '../core/settings'
+import SubTabs from '../components/SubTabs.vue'
 
+const props = defineProps<{ sub: string }>()
+const emit = defineEmits<{ sub: [id: string] }>()
 const s = computed(() => app.state!)
+const subTabs = computed(() => [
+  { id: 'trades', label: 'Bot trades', count: s.value.trades.length },
+  { id: 'log', label: 'Activity log' },
+])
 const res = (id: string) => s.value.pnl.trades[id]
 /** A closed trade's P&L, or why there is none. */
 function pnlOf(t: { id: string; status: string }): { text: string; cls: string } {
@@ -15,8 +22,9 @@ function pnlOf(t: { id: string; status: string }): { text: string; cls: string }
 </script>
 
 <template>
-  <section class="card stack">
-    <h2>Bot trades</h2>
+  <SubTabs :tabs="subTabs" :model-value="props.sub" label="Trades and log" @update:model-value="emit('sub', $event)" />
+  <section v-show="props.sub === 'trades'" id="panel-trades" class="card stack" role="tabpanel" aria-labelledby="tab-trades">
+    <h2 class="sr-only">Bot trades</h2>
     <p v-if="!s.trades.length" class="muted small">No trades yet. Approved proposals appear here, and follow TWS: working → open → closed.</p>
     <div v-else class="scroll">
       <table class="num">
@@ -32,8 +40,8 @@ function pnlOf(t: { id: string; status: string }): { text: string; cls: string }
     </div>
     <p class="small muted">Entry and exit are average fill prices from TWS; P&amp;L is after commissions. TWS only reports a day's fills that same day, so a trade that filled while the app was off shows "Fill not recorded" and isn't counted in the results. "Fills incomplete" means the shares sold don't match the shares bought (part of a fill was missed, or a sell filled twice): that trade isn't counted either.</p>
   </section>
-  <section class="card stack">
-    <h2>Activity log</h2>
+  <section v-show="props.sub === 'log'" id="panel-log" class="card stack" role="tabpanel" aria-labelledby="tab-log">
+    <h2 class="sr-only">Activity log</h2>
     <ul class="log small">
       <li v-for="(l, i) in s.log" :key="i" :class="`lv-${l.level}`">
         <span class="muted num">{{ time(l.at) }}</span> <strong>{{ l.level }}</strong> {{ l.msg }}

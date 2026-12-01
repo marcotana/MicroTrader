@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { app, call, loadGroups, time, type Group } from '../api'
+import SubTabs from '../components/SubTabs.vue'
 import { TOP_SIZES, cleanSymbols, type DailyScan, type TopSpec } from '../core/groups'
 
 /**
@@ -8,6 +9,8 @@ import { TOP_SIZES, cleanSymbols, type DailyScan, type TopSpec } from '../core/g
  * daily lists (the TWS scanner's movers, rebuilt after the open) and most-traded lists (an index's top stocks by
  * yesterday's dollar volume, rebuilt each morning). Which groups each bot watches is set on the Bots tab.
  */
+const props = defineProps<{ sub: string }>()
+const emit = defineEmits<{ sub: [id: string] }>()
 const groups = ref<Group[] | null>(null)
 const loadError = ref<string | null>(null)
 const msg = ref<string | null>(null)
@@ -29,6 +32,12 @@ const mine = computed(() => (groups.value ?? []).filter((g) => g.kind === 'custo
 const indexes = computed(() => (groups.value ?? []).filter((g) => g.kind === 'index').sort((a, b) => order(a) - order(b) || a.name.localeCompare(b.name)))
 const dailies = computed(() => (groups.value ?? []).filter((g) => g.kind === 'daily'))
 const tops = computed(() => (groups.value ?? []).filter((g) => g.kind === 'top'))
+const subTabs = computed(() => [
+  { id: 'mine', label: 'Your groups', count: mine.value.length },
+  { id: 'daily', label: 'Daily lists', count: dailies.value.length },
+  { id: 'top', label: 'Most traded', count: tops.value.length },
+  { id: 'index', label: 'Index lists', count: indexes.value.length },
+])
 /** Stocks on a wash-sale block now (only while the setting is on), with when each block ends. */
 const wash = computed(() => (app.state?.settings.avoidWashSales ? app.state.limits.wash : []))
 const blockedIn = (g: Group) => {
@@ -118,10 +127,11 @@ const saveFilters = (g: Group) => run(`f:${g.id}`, () => call('PUT', `/groups/${
     </div>
 
     <template v-else>
+      <SubTabs :tabs="subTabs" :model-value="props.sub" label="Kinds of group" @update:model-value="emit('sub', $event)" />
       <!-- ============================================================ yours -->
-      <section class="stack" aria-labelledby="mine-h">
+      <section v-show="props.sub === 'mine'" id="panel-mine" class="panel" role="tabpanel" aria-labelledby="tab-mine">
         <div class="sec">
-          <h2 id="mine-h">Your groups</h2>
+          <h2 class="sr-only">Your groups</h2>
           <button v-if="!form" class="btn btn--primary" @click="startNew">New group</button>
         </div>
 
@@ -151,6 +161,7 @@ const saveFilters = (g: Group) => run(`f:${g.id}`, () => call('PUT', `/groups/${
         <p v-if="!mine.length && !form" class="card small muted">
           No groups of your own yet. Make one for a theme you follow, or start from an index list and trim it.
         </p>
+        <div class="grid">
         <article v-for="g in mine" :key="g.id" class="card stack tight">
           <div class="sec">
             <h3>{{ g.name }} <span class="muted small num">· {{ g.symbols.length }}</span></h3>
@@ -164,18 +175,20 @@ const saveFilters = (g: Group) => run(`f:${g.id}`, () => call('PUT', `/groups/${
             <span v-for="w in blockedIn(g)" :key="w.symbol" class="pill pill--warn">{{ w.symbol }}: Wash-sale block until {{ day(w.until) }}</span>
           </p>
         </article>
+        </div>
       </section>
 
       <!-- ============================================================ daily -->
-      <section class="stack" aria-labelledby="daily-h">
+      <section v-show="props.sub === 'daily'" id="panel-daily" class="panel" role="tabpanel" aria-labelledby="tab-daily">
         <div class="sec">
-          <h2 id="daily-h">Daily lists</h2>
+          <h2 class="sr-only">Daily lists</h2>
           <button class="btn" :disabled="busy === 'daily'" @click="rebuildDaily">{{ busy === 'daily' ? 'Asking TWS…' : 'Rebuild now' }}</button>
         </div>
         <p class="small muted">
           Today's movers from the TWS market scanner, rebuilt at 9:35 and 10:30 am ET while TWS is connected. Each list counts
           toward the intraday scan limit (Settings) at its size, so a smaller size leaves room for your other groups.
         </p>
+        <div class="grid">
         <article v-for="g in dailies" :key="g.id" class="card stack tight">
           <div class="sec">
             <h3>{{ g.name }} <span class="muted small num">· {{ g.symbols.length }} of {{ g.scan?.rows }}</span></h3>
@@ -197,13 +210,12 @@ const saveFilters = (g: Group) => run(`f:${g.id}`, () => call('PUT', `/groups/${
             </div>
           </details>
         </article>
+        </div>
       </section>
 
       <!-- ============================================================ most traded -->
-      <section class="stack" aria-labelledby="top-h">
-        <div class="sec">
-          <h2 id="top-h">Most traded</h2>
-        </div>
+      <section v-show="props.sub === 'top'" id="panel-top" class="panel" role="tabpanel" aria-labelledby="tab-top">
+        <h2 class="sr-only">Most traded</h2>
         <p class="small muted">
           An index's stocks with the most dollars traded on the last full day, rebuilt each weekday morning from Yahoo.
           They count toward the intraday scan limit at their size.<template v-if="app.state?.settings.avoidWashSales"> Stocks on a wash-sale block are skipped and the next ones take their place.</template>
@@ -224,6 +236,7 @@ const saveFilters = (g: Group) => run(`f:${g.id}`, () => call('PUT', `/groups/${
           <button class="btn btn--primary" type="submit" :disabled="busy === 'top'">{{ busy === 'top' ? 'Adding…' : 'Add a most-traded group' }}</button>
         </form>
         <p v-if="!tops.length" class="small muted">None yet. Add one above, then tick it for a bot on the Bots tab.</p>
+        <div class="grid">
         <article v-for="g in tops" :key="g.id" class="card stack tight">
           <div class="sec">
             <h3>{{ g.name }} <span class="muted small num">· {{ g.symbols.length }} of {{ g.top?.n }}</span></h3>
@@ -239,12 +252,13 @@ const saveFilters = (g: Group) => run(`f:${g.id}`, () => call('PUT', `/groups/${
           </ol>
           <p v-else-if="!g.note" class="small muted">No list yet. It's built each weekday from 6 am ET, or now with Rebuild now.</p>
         </article>
+        </div>
       </section>
 
       <!-- ============================================================ index -->
-      <section class="stack" aria-labelledby="index-h">
+      <section v-show="props.sub === 'index'" id="panel-index" class="panel" role="tabpanel" aria-labelledby="tab-index">
         <div class="sec">
-          <h2 id="index-h">Index lists</h2>
+          <h2 class="sr-only">Index lists</h2>
           <button class="btn" :disabled="busy === 'indexes'" @click="refreshIndexes">{{ busy === 'indexes' ? 'Downloading…' : 'Download again' }}</button>
         </div>
         <p class="small muted">
@@ -391,13 +405,6 @@ summary {
   height: 96px;
   background: var(--sunken);
   border-color: transparent;
-}
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
 }
 @media (max-width: 560px) {
   .item > summary {
