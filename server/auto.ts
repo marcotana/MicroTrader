@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import { AUTO_LISTS, autoBlocks, autoGate, entryCheck, type AutoListId, type AutoState } from '../src/core/auto.ts'
+import { backtestAuto } from '../src/core/autoBacktest.ts'
 import { MinuteBars } from '../src/core/autoBars.ts'
 import { autoStrategy } from '../src/core/autoStrategies.ts'
 import { et } from '../src/core/indicators.ts'
 import { tradeResult } from '../src/core/pnl.ts'
 import type { Bar } from '../src/core/types.ts'
-import type { Db, TradeRow } from './db.ts'
+import type { AutoBacktestRow, Db, TradeRow } from './db.ts'
 import { marketClock, type Engine } from './engine.ts'
 import type { Ib } from './ib.ts'
 
@@ -298,6 +299,68 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     for (const [symbol, m] of due) await enter(symbol, m, t)
   }
 
+  // ---- Backtests
+  let backtesting: { bot: string; done: number; total: number } | null = null
+  /**
+   * Replays a bot over the last 20 weekdays of 1-minute history. Each day uses that day's saved list, or today's when
+   * none was saved (counted as a fallback day). History is asked for one symbol-week at a time, at least 10 s apart,
+   * to stay inside IBKR's pacing limit (60 requests in 10 minutes).
+   */
+  async function backtest(botId: string, o: { wait?: (ms: number) => Promise<void> } = {}): Promise<AutoBacktestRow> {
+    if (backtesting) throw new Error(`A backtest is already running (${backtesting.bot})`)
+    const wait = o.wait ?? ((ms: number) => new Promise<void>((res) => setTimeout(res, ms)))
+    const a = engine.getSettings().auto
+    const bot = a.bots[botId]
+    const strat = bot && autoStrategy(bot.strategy)
+    if (!bot || !strat) throw new Error('No such auto-bot')
+    const t0 = now()
+    const today = marketClock(t0).day
+    const days: string[] = []
+    for (let d = 1; days.length < 20 && d < 60; d++) {
+      const t = t0 - d * 864e5
+      const { dow } = et(t)
+      if (dow >= 1 && dow <= 5) days.push(marketClock(t).day)
+    }
+    const fallbackList = db.autoListsOn(today)[bot.list] ?? engine.groupMap().get(bot.list)?.symbols ?? []
+    let fallbackDays = 0
+    const listOn = new Map<string, string[]>()
+    for (const d of days) {
+      const saved = db.autoListsOn(d)[bot.list]
+      if (!saved) fallbackDays++
+      listOn.set(d, saved ?? fallbackList)
+    }
+    const symbols = [...new Set([...listOn.values()].flat())]
+    backtesting = { bot: botId, done: 0, total: symbols.length * 4 }
+    try {
+      const bySymbolDay = new Map<string, Bar[]>()
+      let first = true
+      for (const sym of symbols)
+        for (let w = 0; w < 4; w++) {
+          if (!first) await wait(10_000)
+          first = false
+          const bars = await ib.history1mWeek(sym, t0 - w * 7 * 864e5).catch(() => [] as Bar[])
+          for (const b of bars) {
+            const key = `${sym}|${marketClock(b.t).day}`
+            if (!bySymbolDay.has(key)) bySymbolDay.set(key, [])
+            bySymbolDay.get(key)!.push(b)
+          }
+          backtesting.done++
+        }
+      const runs: Bar[][] = []
+      for (const d of days) for (const sym of listOn.get(d) ?? []) {
+        const bars = bySymbolDay.get(`${sym}|${d}`)
+        if (bars?.length) runs.push([...new Map(bars.map((b) => [b.t, b])).values()].sort((x, y) => x.t - y.t))
+      }
+      const r = backtestAuto(runs, strat, bot.params, a, bot.list as AutoListId)
+      const row: AutoBacktestRow = { bot: botId, at: now(), net: round2(r.net), gross: round2(r.gross), fees: round2(r.fees), trades: r.trades, wins: r.wins, worstDay: round2(r.worstDay), fallbackDays }
+      db.putAutoBacktest(row)
+      note(`Backtest of ${bot.name}: ${r.trades} trades, ${money(row.net)} after fees over ${days.length} days`, 'info')
+      return row
+    } finally {
+      backtesting = null
+    }
+  }
+
   function status(): AutoStatus {
     const t = now()
     const s = engine.getSettings()
@@ -315,6 +378,6 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     }
   }
 
-  return { tick, onBar5, onQuote, stopAll, status }
+  return { tick, onBar5, onQuote, stopAll, status, backtest, backtestProgress: () => backtesting && { ...backtesting } }
 }
 export type Auto = ReturnType<typeof createAuto>

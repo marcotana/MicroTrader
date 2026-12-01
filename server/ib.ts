@@ -263,6 +263,13 @@ export function createIb() {
     return raw.map(fromIbBar).filter(goodBar)
   }
 
+  /** Five trading days of 1-minute bars (regular hours) ending at `end`, for auto-bot backtests. */
+  async function history1mWeek(symbol: string, end: number): Promise<Bar[]> {
+    const endTime = new Date(end).toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 17)
+    const raw = await need().getHistoricalData(stock(symbol), endTime, '5 D', BarSizeSetting.MINUTES_ONE, WhatToShow.TRADES, 1, 2)
+    return raw.map(fromIbBar).filter(goodBar)
+  }
+
   /**
    * Real-time 5-second bars and bid/ask/last for one stock, for the auto-bots. Needs a real-time data subscription: with
    * only delayed data no bars arrive and the quote stays empty. Returns a function that ends both subscriptions.
@@ -375,6 +382,6 @@ export function createIb() {
     )
   }
 
-  return { state, connect, disconnect, bars, history1m, stream, price, placeBracket, modifyChildren, sellMarket, cancel, cancelAll, scan, executions }
+  return { state, connect, disconnect, bars, history1m, stream, price, placeBracket, modifyChildren, history1mWeek, sellMarket, cancel, cancelAll, scan, executions }
 }
 export type Ib = ReturnType<typeof createIb>

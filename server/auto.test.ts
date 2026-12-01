@@ -310,3 +310,31 @@ describe('auto engine: entry follow-up', () => {
     expect(s.db.listTrades().find((x) => x.id === t.id)).toMatchObject({ status: 'open', shares: 100 })
   })
 })
+
+describe('auto engine: backtest', () => {
+  it('replays 20 weekdays of 1-minute history, one paced request at a time, and stores the result', async () => {
+    const s = setup({ lists: { 'a-mid': ['AAA'] } })
+    s.db.saveAutoList('2026-11-30', 'a-mid', ['BBB'])
+    const asked: [string, number][] = []
+    ;(s.ib as unknown as { history1mWeek: (sym: string, end: number) => Promise<Bar[]> }).history1mWeek = async (sym, end) => (asked.push([sym, end]), [])
+    const waits: number[] = []
+    s.clock.t = ET(17)
+    const r = await s.auto.backtest(MID, { wait: async (ms) => void waits.push(ms) })
+    expect(asked.map((x) => x[0]).sort()).toEqual(['AAA', 'AAA', 'AAA', 'AAA', 'BBB', 'BBB', 'BBB', 'BBB'])
+    expect(waits).toHaveLength(asked.length - 1)
+    expect(waits.every((w) => w >= 10_000)).toBe(true)
+    expect(r).toMatchObject({ bot: MID, trades: 0, net: 0, fallbackDays: 19 }) // only Nov 30 had a saved list
+    expect(s.db.autoBacktest(MID)).toEqual(r)
+  })
+
+  it('one backtest at a time', async () => {
+    const s = setup()
+    ;(s.ib as unknown as { history1mWeek: () => Promise<Bar[]> }).history1mWeek = async () => []
+    let release = () => {}
+    const gate = new Promise<void>((res) => (release = res))
+    const first = s.auto.backtest(MID, { wait: () => gate })
+    await expect(s.auto.backtest(MID)).rejects.toThrow(/already running/)
+    release()
+    await first
+  })
+})
