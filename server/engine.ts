@@ -7,7 +7,7 @@ import { MARKET_SYMBOL, MY_WATCHLIST, START_WATCHLIST, botName, cleanSettings, m
 import { emptyPnl, summarize, tradeResult, type BotPnl, type TradeResult } from '../src/core/pnl.ts'
 import { WINDOW_LABEL, capUses, inMarket, spentSince, washBlocks, windowEnd, windowKey, windowLoss, windowStart, type CapUse, type LimitTrade } from '../src/core/limits.ts'
 import type { LossRule, LossWindow } from '../src/core/settings.ts'
-import type { TradeRow } from './db.ts'
+import type { TradeMode, TradeRow } from './db.ts'
 import { OUTLOOK_LABEL, outlookLimits, type NewsGate } from '../src/core/news.ts'
 
 /** A loss rule as it stands now. */
@@ -167,9 +167,12 @@ export function createEngine(
   // ---- Spending caps and wash-sale blocks
   const usd = (v: number) => `$${Math.round(v).toLocaleString('en-US')}`
   const date = (t: number) => new Date(t).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'America/New_York' })
-  /** The account's trades with their results and TWS prices, for caps, rules and wash-sale blocks. */
-  function limitTrades(account = pnlAccount()): LimitTrade[] {
-    const trades = db.allTrades().filter((t) => !account || t.account === account || t.account === '')
+  /**
+   * The account's trades of one pool with their results and TWS prices, for caps, rules and wash-sale blocks. Approval
+   * trades by default: approval limits, loss rules and wash-sale blocks never count auto-bot trades.
+   */
+  function limitTrades(account = pnlAccount(), mode: TradeMode = 'approval'): LimitTrade[] {
+    const trades = db.allTrades().filter((t) => t.mode === mode && (!account || t.account === account || t.account === ''))
     const fills = db.fillsFor(trades.map((t) => t.id))
     const price = (sym: string) => ib.state.positions.find((p) => p.symbol === sym)?.marketPrice ?? null
     return trades.map((t) => {
@@ -256,7 +259,9 @@ export function createEngine(
     return out
   }
   const accountOk = (t: TradeRow, account = pnlAccount()) => !account || t.account === account || t.account === ''
-  const activeIn = (r: LossRule) => db.activeTrades().filter((t) => accountOk(t) && inScope(r, t))
+  const activeIn = (r: LossRule) => db.activeTrades('approval').filter((t) => accountOk(t) && inScope(r, t))
+  /** A trade's order reference: `mt:` and its id's first 8 characters, with `auto:` between for auto-bot trades. */
+  const refOf = (t: Pick<TradeRow, 'id' | 'mode'>) => `mt:${t.mode === 'auto' ? 'auto:' : ''}${t.id.slice(0, 8)}`
   const cancelAll = (ids: number[]) => {
     for (const id of ids) {
       try {
@@ -303,7 +308,7 @@ export function createEngine(
       }
       cancelAll(t.orderIds)
       try {
-        await ib.sellMarket(t.symbol, n, `mt:${t.id.slice(0, 8)}:close`)
+        await ib.sellMarket(t.symbol, n, `${refOf(t)}:close`)
         sold.push(`${n} ${t.symbol}`)
         if (o.note) db.updateTrade(t.id, { timeExitSent: true, exitSentAt: o.now ?? Date.now(), exitNote: o.note })
       } catch (e) {
@@ -891,11 +896,23 @@ export function createEngine(
     return made
   }
 
-  /** What the guard needs to know about the account right now. */
+  /**
+   * Money in the market for the approval limits: every position except those held only by auto-bot trades, plus working
+   * buys that aren't auto-bot orders. Positions bought outside the app still count.
+   */
   function exposure() {
-    const pos = ib.state.positions.reduce((a, p) => a + Math.abs(p.marketValue ?? p.shares * p.avgCost), 0)
-    const working = ib.state.orders.filter((o) => o.action === 'BUY' && !o.parentId && !/Filled|Cancel/i.test(o.status)).reduce((a, o) => a + (o.qty - o.filled) * (o.limit ?? 0), 0)
+    const active = db.activeTrades()
+    const approvalSyms = new Set(active.filter((t) => t.mode === 'approval').map((t) => t.symbol))
+    const autoOnly = new Set(active.filter((t) => t.mode === 'auto' && !approvalSyms.has(t.symbol)).map((t) => t.symbol))
+    const pos = ib.state.positions.filter((p) => !autoOnly.has(p.symbol)).reduce((a, p) => a + Math.abs(p.marketValue ?? p.shares * p.avgCost), 0)
+    const working = ib.state.orders
+      .filter((o) => o.action === 'BUY' && !o.parentId && !/Filled|Cancel/i.test(o.status) && !String(o.ref ?? '').startsWith('mt:auto:'))
+      .reduce((a, o) => a + (o.qty - o.filled) * (o.limit ?? 0), 0)
     return pos + working
+  }
+  /** One pool's P&L today: trades closed today at their realized result, open ones at the TWS market price. */
+  function poolDayPnl(mode: TradeMode, now = Date.now()): number {
+    return Math.round(windowLoss(limitTrades(pnlAccount(), mode), windowStart('day', now), 'whole', () => null).pnl * 100) / 100
   }
 
   const allBlockedLogged = new Set<string>()
@@ -932,7 +949,7 @@ export function createEngine(
         paper: ib.state.paper,
         liveUnlocked: settings.liveUnlocked,
         halted: settings.halted,
-        dayPnl: ib.state.dayPnl,
+        dayPnl: poolDayPnl('approval', now),
         exposure: exposure(),
         tradesToday: db.tradesOn(clock.day),
         openSymbols,
@@ -1026,7 +1043,7 @@ export function createEngine(
         if (!(entry && /Cancel/i.test(entry.status)) && now - t.openedAt < ENTRY_GRACE_MS) continue
       }
       // A filled swing exit closes its trade even when more shares of the symbol are held (bought outside the app).
-      const exited = t.timeExitSent && ib.state.orders.some((o) => o.ref === `mt:${t.id.slice(0, 8)}:exit` && o.action === 'SELL' && /^Filled/i.test(o.status))
+      const exited = t.timeExitSent && ib.state.orders.some((o) => o.ref === `${refOf(t)}:exit` && o.action === 'SELL' && /^Filled/i.test(o.status))
       if (exited) {
         db.updateTrade(t.id, { status: 'closed', closedAt: Date.now() })
         closed++
@@ -1062,7 +1079,7 @@ export function createEngine(
   }
 
   // ---- Fills and P&L
-  const APP_REF = /^mt:([0-9a-f-]{8})(:exit|:close)?$/
+  const APP_REF = /^mt:(?:auto:)?([0-9a-f-]{8})(:exit|:close)?$/
   let fillsWarnedAt = 0
   /** Stores today's executions of the app's orders (matched to trades by order reference); returns how many were new. */
   async function recordFills(): Promise<number> {
@@ -1093,8 +1110,8 @@ export function createEngine(
    * Each bot's P&L in one account. Trades from before accounts were recorded count for every account. A bot no longer
    * in settings keeps the name it had in the newest saved P&L point.
    */
-  function pnl(account = pnlAccount()): { account: string | null; byBot: Record<string, BotPnl & { name: string }>; total: BotPnl; trades: Record<string, TradeResult> } {
-    const trades = db.allTrades().filter((t) => !account || t.account === account || t.account === '')
+  function pnl(account = pnlAccount(), mode: TradeMode = 'approval'): { account: string | null; byBot: Record<string, BotPnl & { name: string }>; total: BotPnl; trades: Record<string, TradeResult> } {
+    const trades = db.allTrades().filter((t) => t.mode === mode && (!account || t.account === account || t.account === ''))
     const fills = db.fillsFor(trades.map((t) => t.id))
     const results = new Map(trades.map((t) => [t.id, tradeResult(fills.get(t.id) ?? [])]))
     const price = (sym: string) => ib.state.positions.find((p) => p.symbol === sym)?.marketPrice ?? null
@@ -1126,12 +1143,15 @@ export function createEngine(
     db.addPnlPoint(v.account, now, Object.fromEntries(Object.entries(v.byBot).map(([id, b]) => [id, Math.round(b.total * 100) / 100])), Object.fromEntries(Object.entries(v.byBot).map(([id, b]) => [id, b.name])))
   }
 
-  /** 3:55 pm ET: intraday trades are closed at market and their unfilled orders cancelled. Part of the plan you approved. */
-  async function timeExits() {
-    const clock = marketClock()
+  /**
+   * 3:55 pm ET: intraday and auto-bot trades are closed at market and their unfilled orders cancelled. Part of the plan
+   * you approved, or of the auto-bots' rules.
+   */
+  async function timeExits(now = Date.now()) {
+    const clock = marketClock(now)
     if (!clock.open || clock.min < TIME_EXIT_MIN || ib.state.status !== 'connected') return
     for (const t of db.activeTrades()) {
-      if (t.style !== 'intraday' || t.timeExitSent) continue
+      if ((t.style !== 'intraday' && t.mode !== 'auto') || t.timeExitSent) continue
       for (const id of t.orderIds) {
         try {
           ib.cancel(id)
@@ -1140,8 +1160,8 @@ export function createEngine(
         }
       }
       const held = ib.state.positions.find((p) => p.symbol === t.symbol && p.shares > 0)
-      if (held) await ib.sellMarket(t.symbol, Math.min(held.shares, t.shares), `mt:${t.id.slice(0, 8)}:close`)
-      db.updateTrade(t.id, { timeExitSent: true, exitNote: 'Closed at 3:55 pm (intraday)' })
+      if (held) await ib.sellMarket(t.symbol, Math.min(held.shares, t.shares), `${refOf(t)}:close`)
+      db.updateTrade(t.id, { timeExitSent: true, exitNote: `Closed at 3:55 pm (${t.mode === 'auto' ? 'auto-bot' : 'intraday'})` })
       log('order', `3:55 pm exit: ${t.symbol}${held ? `, sold ${Math.min(held.shares, t.shares)} at market` : ', entry cancelled'}`)
     }
   }
@@ -1164,7 +1184,7 @@ export function createEngine(
       for (const t of db.activeTrades()) {
         if (t.style !== 'swing' || t.status !== 'open' || t.day === clock.day) continue
         const held = ib.state.positions.find((p) => p.symbol === t.symbol && p.shares > 0)
-        const ref = `mt:${t.id.slice(0, 8)}:exit`
+        const ref = `${refOf(t)}:exit`
         const key = `${clock.day}:${t.id}`
         if (t.timeExitSent) {
           const selling = ib.state.orders.some((o) => o.symbol === t.symbol && o.action === 'SELL' && !/Filled|Cancel/i.test(o.status))
@@ -1321,7 +1341,7 @@ export function createEngine(
         }
         const held = ib.state.positions.find((p) => p.symbol === t.symbol && p.shares > 0)
         const n = held ? Math.min(held.shares, t.shares) : 0
-        if (n) await ib.sellMarket(t.symbol, n, `mt:${t.id.slice(0, 8)}:exit`)
+        if (n) await ib.sellMarket(t.symbol, n, `${refOf(t)}:exit`)
         db.updateTrade(t.id, { timeExitSent: true, exitNote: why })
         log('order', `${bs.name}: ${t.symbol} ${why.toLowerCase()}; ${n ? `sold ${n} at market` : 'nothing held'}`)
       } catch (e) {
@@ -1385,6 +1405,6 @@ export function createEngine(
   /** When the scanner next runs on its own, epoch ms; null while it is off or trading is halted. */
   const nextScan = (now = Date.now()) => (settings.scanner && !settings.halted ? nextScanAt(now, settings.scanEveryMin, lastScanSlot) : null)
 
-  return { nextScan, watchedSymbols, historyBars, reversalExits, rebuildTop, checkRules, updateSettings, limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
+  return { nextScan, poolDayPnl, timeExits, watchedSymbols, historyBars, reversalExits, rebuildTop, checkRules, updateSettings, limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
 }
 export type Engine = ReturnType<typeof createEngine>

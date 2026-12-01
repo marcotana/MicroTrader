@@ -1170,3 +1170,92 @@ describe('engine: when the next scan runs', () => {
     expect(nextScanAt(at('2026-12-05T15:00:00Z'), 5, '')).toBe(at('2026-12-07T14:30:15Z')) // Saturday
   })
 })
+
+describe('engine: approval and auto pools', () => {
+  let k = 0
+  const tid = () => `${(++k + 0xa00).toString(16).padStart(8, '0')}-0000-4000-8000-000000000000`
+  const T = (h: number, m = 0) => Date.parse(`2026-12-01T${String(h + 5).padStart(2, '0')}:${String(m).padStart(2, '0')}:00Z`)
+  function add(db: ReturnType<typeof openDb>, o: Partial<TradeRow>, fills: ['BUY' | 'SELL', number, number, number][]) {
+    const t: TradeRow = { id: tid(), symbol: 'AAA', bot: 'a-vwapreclaim-mid', strategy: 'vwapReclaim', style: 'intraday', shares: 100, limit: 10, stop: 9, target: 12, orderIds: [], openedAt: fills[0]?.[3] ?? Date.now(), day: marketClock().day, status: 'closed', exitNote: null, closedAt: null, timeExitSent: false, account: '', mode: 'auto', ...o }
+    db.addTrade(t)
+    for (const [side, shares, price, at] of fills) db.addFill({ execId: `${t.id}${side}${at}`, tradeId: t.id, side, shares, price, at, commission: 1 })
+    return t
+  }
+  /** An auto round trip in `symbol` that lost $502 with commissions a minute ago. */
+  const autoLoss = (db: ReturnType<typeof openDb>, symbol = 'AAA') => add(db, { symbol, closedAt: Date.now() - 60e3 }, [['BUY', 100, 10, Date.now() - 120e3], ['SELL', 100, 5, Date.now() - 60e3]])
+  function poolIb(positions: unknown[] = [], dayPnl = 0) {
+    const sold: [string, number, string][] = []
+    const ib = { ...fakeIb({ connected: true }), state: { status: 'connected', account: 'DU1', positions, orders: [], paper: true, dayPnl, netLiq: 50_000 }, price: async () => 20, placeBracket: async () => [1, 2, 3], cancel: () => {}, sellMarket: async (s: string, n: number, ref: string) => (sold.push([s, n, ref]), 1), executions: async () => [] as IbExecution[] }
+    return Object.assign(ib as unknown as Ib, { sold })
+  }
+  const pos = (symbol: string, shares: number, marketPrice: number) => ({ symbol, shares, avgCost: 10, marketPrice, marketValue: shares * marketPrice, unrealized: 0 })
+  function proposal(db: ReturnType<typeof openDb>, symbol = 'BBB') {
+    const id = tid()
+    db.addProposal({ id, createdAt: Date.now(), expiresAt: Date.now() + 600_000, symbol, bot: 'rsi2', strategy: 'rsi2', style: 'swing', barT: 1, entry: 20, stop: 19, target: 22, shares: 5, why: [], source: 'test', status: 'open', note: null, decidedAt: null })
+    return id
+  }
+
+  it("an auto loss of $500 today doesn't trip the approval daily stop", async () => {
+    const db = openDb(':memory:')
+    autoLoss(db)
+    const e = realEngine(db, poolIb([], -502))
+    expect(e.poolDayPnl('auto')).toBe(-502)
+    expect(e.poolDayPnl('approval')).toBe(0)
+    const r = await e.approve(proposal(db))
+    expect(r.blocks.filter((b) => b.includes('daily stop'))).toEqual([])
+  })
+
+  it("an auto position doesn't count toward the approval money total", async () => {
+    const db = openDb(':memory:')
+    add(db, { symbol: 'QQQ', status: 'open' }, [['BUY', 100, 10, Date.now() - 60e3]])
+    const e = realEngine(db, poolIb([pos('QQQ', 10_000, 50)]))
+    const r = await e.approve(proposal(db))
+    expect(r.blocks.filter((b) => b.startsWith('Open positions and orders'))).toEqual([])
+  })
+
+  it("an auto loss doesn't create a wash-sale block", async () => {
+    const db = openDb(':memory:')
+    autoLoss(db, 'BBB')
+    const e = realEngine(db, poolIb())
+    e.saveSettings({ ...e.getSettings(), avoidWashSales: true })
+    expect([...e.blockedSymbols().keys()]).toEqual([])
+    expect((await e.approve(proposal(db))).blocks.some((b) => b.includes('wash sale'))).toBe(false)
+  })
+
+  it("a loss rule over all bots doesn't sell auto positions", async () => {
+    const db = openDb(':memory:')
+    add(db, { symbol: 'BBB', bot: 'rsi2', strategy: 'rsi2', style: 'swing', mode: 'approval', shares: 10, closedAt: T(9, 45) }, [['BUY', 10, 10, T(9, 40)], ['SELL', 10, 4, T(9, 45)]])
+    add(db, { status: 'open' }, [['BUY', 100, 10, T(9, 50)]])
+    const ib = poolIb([pos('AAA', 100, 10)])
+    const e = realEngine(db, ib)
+    e.saveSettings({ ...e.getSettings(), lossRules: [{ id: 'r1', on: true, scope: 'all', target: '', window: 'day', maxLoss: 50, sell: true, count: 'window' }] })
+    const views = await e.checkRules(T(10))
+    expect(views[0].reached).toBe(true)
+    expect(ib.sold).toEqual([])
+  })
+
+  it('Flatten sells auto positions too, with the auto reference', async () => {
+    const db = openDb(':memory:')
+    const t = add(db, { status: 'open' }, [['BUY', 100, 10, Date.now() - 60e3]])
+    const ib = poolIb([pos('AAA', 100, 10)])
+    await realEngine(db, ib).flatten()
+    expect(ib.sold).toEqual([['AAA', 100, `mt:auto:${t.id.slice(0, 8)}:close`]])
+  })
+
+  it('fills with an auto reference are recorded against their trade', async () => {
+    const db = openDb(':memory:')
+    const t = add(db, { status: 'open' }, [])
+    const ib = poolIb()
+    ;(ib as unknown as { executions: () => Promise<IbExecution[]> }).executions = async () => [{ execId: 'z1', orderRef: `mt:auto:${t.id.slice(0, 8)}`, symbol: 'AAA', side: 'BUY', shares: 100, price: 10, at: 5, commission: 1 }]
+    expect(await realEngine(db, ib).recordFills()).toBe(1)
+    expect(db.fillsFor([t.id]).get(t.id)?.[0].execId).toBe('z1')
+  })
+
+  it('the 3:55 exit sells an open auto trade', async () => {
+    const db = openDb(':memory:')
+    const t = add(db, { status: 'open', style: 'swing' }, [['BUY', 100, 10, T(15, 0)]])
+    const ib = poolIb([pos('AAA', 100, 10)])
+    await realEngine(db, ib).timeExits(T(15, 56))
+    expect(ib.sold).toEqual([['AAA', 100, `mt:auto:${t.id.slice(0, 8)}:close`]])
+  })
+})
