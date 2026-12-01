@@ -399,7 +399,14 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     }
 
     const gate = autoGate({ paper: ib.state.paper, liveUnlocked: s.liveUnlocked, autoLive: a.live, netLiq: ib.state.netLiq, halted: s.halted, connected, realtime: t - realtimeAt < REALTIME_MS, etMin: min, weekday: dow >= 1 && dow <= 5 })
-    gateReason = stoppedOn() === clock.day ? `The auto daily loss stop (${money(a.limits.dailyLoss)}) was reached: auto-bots are off until tomorrow.` : gate
+    // With no symbols streamed no quote can arrive, so "no real-time data" would blame the wrong thing.
+    const nothing = a.on && !subs.size && !gate?.startsWith('Trading is halted') && !!gate?.includes('real-time')
+    gateReason =
+      stoppedOn() === clock.day
+        ? `The auto daily loss stop (${money(a.limits.dailyLoss)}) was reached: auto-bots are off until tomorrow.`
+        : nothing
+          ? "Nothing to watch: today's auto lists are empty. The TWS scanner builds them at 9:35 and 10:30 am ET, or as soon as TWS connects after that; Groups → Refresh builds one now."
+          : gate
     const due = [...pending].filter(([, m]) => t >= m + 60_000 + READ_AFTER_MS)
     for (const [symbol] of due) pending.delete(symbol)
     if (!a.on || gateReason) return

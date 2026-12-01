@@ -516,3 +516,12 @@ describe('auto engine: closing one trade', () => {
     await expect(s.auto.closeOne('nope')).rejects.toThrow(/No open or working trade/)
   })
 })
+
+describe('auto engine: nothing to watch', () => {
+  it("says so when today's auto lists are empty, instead of blaming the data", async () => {
+    const s = setup({ lists: {} })
+    await s.auto.tick()
+    expect(s.auto.status()).toMatchObject({ state: 'paused', reason: expect.stringMatching(/auto lists/) })
+    expect(s.auto.status().reason).not.toMatch(/real-time/)
+  })
+})

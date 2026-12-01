@@ -5,7 +5,7 @@ import { NO_CAPS, type BotSettings, type LossRule } from '../src/core/settings.t
 import type { DailyScan, Group } from '../src/core/groups.ts'
 import type { Bar, Timeframe } from '../src/core/types.ts'
 import { openDb, type TradeRow } from './db.ts'
-import { bracketRequest, createEngine as realEngine, marketClock, nextScanAt, scanSlot } from './engine.ts'
+import { bracketRequest, createEngine as realEngine, dailyListsDue, marketClock, nextScanAt, scanSlot } from './engine.ts'
 import type { Ib, IbExecution } from './ib.ts'
 
 /** The engine with the original 30 and 40 symbol limits, which most tests here were written against. */
@@ -689,17 +689,24 @@ describe('engine: caps and wash sales', () => {
   })
 
   it('a cancelled trade that never filled does not count toward the bot’s trades a day', async () => {
-    const db = openDb(':memory:')
-    db.addTrade(row({ symbol: 'BBB', status: 'cancelled', closedAt: Date.now() }))
-    const part = row({ symbol: 'CCC', status: 'cancelled', closedAt: Date.now() })
-    db.addTrade(part)
-    db.addFill({ execId: 'p1', tradeId: part.id, side: 'BUY', shares: 3, price: 10, at: part.openedAt, commission: 1 })
-    const e = realEngine(db, approvalIb())
-    const s = e.getSettings()
-    e.saveSettings({ ...s, bots: { ...s.bots, rsi2: { ...s.bots.rsi2, caps: { ...s.bots.rsi2.caps, maxTradesDay: 2 } } } })
-    expect((await e.approve(proposal(db))).blocks.filter((b) => b.includes('trades today'))).toEqual([])
-    // That approval placed a trade: with the partly filled one, the bot is now at its cap.
-    expect((await e.approve(proposal(db))).blocks).toContain(`${NAME} already made 2 trades today (cap 2).`)
+    // The first approval must place a trade, so the clock is in market hours.
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(Date.parse('2026-12-01T16:00:00Z')) // 11 am EST, a Tuesday
+    try {
+      const db = openDb(':memory:')
+      db.addTrade(row({ symbol: 'BBB', status: 'cancelled', closedAt: Date.now() }))
+      const part = row({ symbol: 'CCC', status: 'cancelled', closedAt: Date.now() })
+      db.addTrade(part)
+      db.addFill({ execId: 'p1', tradeId: part.id, side: 'BUY', shares: 3, price: 10, at: part.openedAt, commission: 1 })
+      const e = realEngine(db, approvalIb())
+      const s = e.getSettings()
+      e.saveSettings({ ...s, bots: { ...s.bots, rsi2: { ...s.bots.rsi2, caps: { ...s.bots.rsi2.caps, maxTradesDay: 2 } } } })
+      expect((await e.approve(proposal(db))).blocks.filter((b) => b.includes('trades today'))).toEqual([])
+      // That approval placed a trade: with the partly filled one, the bot is now at its cap.
+      expect((await e.approve(proposal(db))).blocks).toContain(`${NAME} already made 2 trades today (cap 2).`)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('blocks approval of a wash-sale stock and names the dates', async () => {
@@ -1388,5 +1395,21 @@ describe('engine: approval and auto pools', () => {
     expect(ib.sold).toEqual([['AAA', 100, `mt:${t.id.slice(0, 8)}:close`]])
     expect(cancelled).toEqual([5, 6, 7])
     expect(db.activeTrades().find((x) => x.id === t.id)).toMatchObject({ timeExitSent: true, exitNote: 'Closed from the app' })
+  })
+})
+
+describe('daily lists schedule', () => {
+  const at = (h: number, m: number) => h * 60 + m
+  it('is due once per slot, and only while TWS is connected', () => {
+    expect(dailyListsDue({ open: true, min: at(9, 30), day: 'D' }, '', true)).toBe(null)
+    expect(dailyListsDue({ open: true, min: at(9, 36), day: 'D' }, '', true)).toBe('D:1')
+    expect(dailyListsDue({ open: true, min: at(9, 40), day: 'D' }, 'D:1', true)).toBe(null)
+    expect(dailyListsDue({ open: true, min: at(10, 31), day: 'D' }, 'D:1', true)).toBe('D:2')
+    expect(dailyListsDue({ open: false, min: at(16, 30), day: 'D' }, '', true)).toBe(null)
+  })
+
+  it('a slot that came due while TWS was off runs once it connects (after a restart, say)', () => {
+    expect(dailyListsDue({ open: true, min: at(14, 53), day: 'D' }, '', false)).toBe(null)
+    expect(dailyListsDue({ open: true, min: at(14, 56), day: 'D' }, '', true)).toBe('D:2')
   })
 })

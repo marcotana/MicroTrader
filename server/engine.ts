@@ -93,6 +93,15 @@ const SWING_EXIT_MIN = 15 * 60 + 50
 const SWING_FROM_MIN = 15 * 60 + 30
 /** Daily groups are rebuilt from the TWS scanner at these ET minutes: once the opening gaps are known, then mid-morning. */
 const DAILY_AT = [9 * 60 + 35, 10 * 60 + 30]
+/**
+ * The daily-lists slot to build now (`day:slot`), or null. A slot is built once; one that comes due while TWS is off
+ * waits for the connection (a restart before TWS reconnects would otherwise use it up and leave the day without lists).
+ */
+export function dailyListsDue(clock: { open: boolean; min: number; day: string }, done: string, connected: boolean): string | null {
+  const due = DAILY_AT.filter((m) => clock.min >= m).length
+  const key = `${clock.day}:${due}`
+  return clock.open && due && connected && done !== key ? key : null
+}
 /** Swing shortlists are built from 6:00 am ET until the 3:30 pm check, once per trading day. */
 const SHORTLIST_FROM_MIN = 6 * 60
 /** Index lists older than this are downloaded again. */
@@ -1464,9 +1473,9 @@ export function createEngine(
       indexTried = clock.day
       void refreshIndexes().catch((e) => log('error', `Index list refresh failed: ${(e as Error).message}`))
     }
-    const dueDaily = DAILY_AT.filter((m) => clock.min >= m).length
-    if (clock.open && dueDaily && dailyDone !== `${clock.day}:${dueDaily}`) {
-      dailyDone = `${clock.day}:${dueDaily}`
+    const dueDaily = dailyListsDue(clock, dailyDone, ib.state.status === 'connected' && ib.state.synced !== false)
+    if (dueDaily) {
+      dailyDone = dueDaily
       await rebuildDaily().catch((e) => log('error', `Daily lists failed: ${(e as Error).message}`))
     }
     const scanKey = slotKey(clock.day, settings.scanEveryMin, scanSlot(clock.min, settings.scanEveryMin))
