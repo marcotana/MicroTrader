@@ -1,3 +1,4 @@
+import { cleanAuto, defaultAuto, type AutoSettings } from './auto'
 import { BOTS } from './bots'
 import { DEFAULT_SCAN_LIMITS, INTRADAY_BUDGET, MAX_SCAN_LIMIT, SWING_CAP, cleanSymbols, type Universe } from './groups'
 import { PROFILES, STRATEGIES, startingBot, strategyById, strategyParams, type Profile } from './strategies'
@@ -81,6 +82,8 @@ export interface Settings {
   avoidWashSales: boolean
   /** News rules and how the outlook dial behaves (the dial itself is kept apart, like the kill switch) */
   news: NewsSettings
+  /** Auto-bots: their own switch, limits, fee model and bots */
+  auto: AutoSettings
 }
 
 /**
@@ -132,6 +135,7 @@ export function defaultSettings(): Settings {
     lossRules: [],
     avoidWashSales: false,
     news: cleanNews(undefined),
+    auto: defaultAuto(),
   }
 }
 
@@ -248,6 +252,7 @@ export function cleanSettings(raw: unknown, knownGroups?: ReadonlySet<string>): 
     lossRules: cleanRules(r.lossRules, bots),
     avoidWashSales: r.avoidWashSales === true,
     news: cleanNews(r.news),
+    auto: cleanAuto(r.auto),
   }
 }
 
