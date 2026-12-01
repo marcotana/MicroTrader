@@ -225,6 +225,9 @@ do {
     $state = (Get-ScheduledTask -TaskName $taskName).State
     if ((Get-Date) -gt $deadline) { throw "The '$taskName' task didn't finish within $waitSeconds seconds (state: $state). Check data\logs\backend.log: the server may still be starting." }
 } while ($state -eq "Running" -or $info.LastRunTime -lt $startedAt)
+# Read the result again now that the task has finished: the read inside the loop can come from just before it did,
+# while the result still said "running" (267009).
+$info = Get-ScheduledTaskInfo -TaskName $taskName
 if ($info.LastTaskResult -ne 0) {
     $errLog = Join-Path $root "data\logs\backend.err.log"
     $tail = if (Test-Path $errLog) { (Get-Content $errLog -Tail 20) -join "`n" } else { "(no $errLog)" }
