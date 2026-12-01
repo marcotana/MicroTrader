@@ -106,13 +106,13 @@ async function act(path: string, body: unknown = {}) {
     <template v-else>
       <Dashboard v-if="tab === 'dash'" :act="act" :busy="busy" @go="go($event)" />
       <ProposalsView v-else-if="tab === 'proposals'" :act="act" />
-      <BotsView v-else-if="tab === 'bots'" />
+      <BotsView v-else-if="tab === 'bots'" :sub="sub!" @sub="setSub" />
       <GroupsView v-else-if="tab === 'groups'" :sub="sub!" @sub="setSub" />
       <BacktestView v-else-if="tab === 'backtest'" />
       <NewsView v-else-if="tab === 'news'" :sub="sub!" @sub="setSub" />
       <AdvisorView v-else-if="tab === 'advisor'" />
       <TradesView v-else-if="tab === 'trades'" :sub="sub!" @sub="setSub" />
-      <SettingsView v-else :act="act" />
+      <SettingsView v-else :act="act" :sub="sub!" @sub="setSub" />
     </template>
     <p class="muted small foot">
       Local only (this PC). Bots propose; nothing is bought without your approval. Not investment advice: backtests and paper results don't guarantee future results.

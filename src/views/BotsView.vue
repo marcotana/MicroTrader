@@ -5,8 +5,11 @@ import { checkBudget, cleanSymbols, intradayLoad, resolveUniverse } from '../cor
 import { MAX_BOTS, MY_WATCHLIST, NO_CAPS, STARTER_BOTS, type BotSettings } from '../core/settings'
 import { PROFILES, PROFILE_LABEL, STRATEGIES, startingBot, strategyById, type Profile } from '../core/strategies'
 import type { Strategy } from '../core/types'
+import SubTabs from '../components/SubTabs.vue'
 
 /** Your bots: each runs a strategy with its own name, style, risk, groups and numbers. Changes apply on Save. */
+const props = defineProps<{ sub: string }>()
+const emit = defineEmits<{ sub: [id: string] }>()
 const s = computed(() => app.state!)
 const groups = ref<Group[]>([])
 const groupError = ref<string | null>(null)
@@ -56,6 +59,12 @@ const rowsOf = (bots: Record<string, BotSettings>): Row[] =>
     return strat ? [{ id, bs, strat }] : []
   })
 const rows = computed(() => rowsOf(draft.value))
+const subTabs = computed(() => [
+  { id: 'intraday', label: 'Intraday', count: rows.value.filter((r) => r.strat.style === 'intraday').length },
+  { id: 'swing', label: 'Swing', count: rows.value.filter((r) => r.strat.style === 'swing').length },
+  { id: 'new', label: 'New bot' },
+])
+const shownRows = computed(() => rows.value.filter((r) => r.strat.style === props.sub))
 const enabledIntraday = (r: Row[]) => r.filter((x) => x.strat.style === 'intraday' && x.bs.enabled).map((x) => x.bs)
 
 // Intraday bots share TWS's data limit: the page refuses a selection the server would refuse. Like the server, it
@@ -107,6 +116,8 @@ function place(id: string, bot: BotSettings, after?: string) {
   const at = after ? list.findIndex(([k]) => k === after) + 1 : list.length
   list.splice(at, 0, [id, bot])
   draft.value = Object.fromEntries(list)
+  const style = strategyById(bot.strategy)?.style
+  if (style && style !== props.sub) emit('sub', style)
   void nextTick(() => {
     const el = document.getElementById(`bot-${id}`)
     el?.scrollIntoView({ block: 'start', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
@@ -164,8 +175,9 @@ function undoDelete() {
     <p v-if="err" class="note note--bad" role="alert">{{ err }}</p>
     <p v-if="groupError" class="note note--bad" role="alert">Couldn't load the groups: {{ groupError }}. Reload the page to try again.</p>
 
-    <section class="card stack" aria-labelledby="new-bot">
-      <h2 id="new-bot">New bot</h2>
+    <SubTabs :tabs="subTabs" :model-value="props.sub" label="Bots by style" @update:model-value="emit('sub', $event)" />
+    <section v-show="props.sub === 'new'" id="panel-new" class="card stack" role="tabpanel" aria-labelledby="tab-new">
+      <h2 class="sr-only">New bot</h2>
       <div class="newbot">
         <label class="field">
           <span class="small"><strong>Strategy</strong></span>
@@ -191,9 +203,10 @@ function undoDelete() {
       <p v-if="full" class="small muted">You have {{ MAX_BOTS }} bots, the most this page keeps. Delete one to add another.</p>
     </section>
 
-    <p v-if="!rows.length" class="note">No bots yet. Add one above, then save.</p>
+    <div v-show="props.sub !== 'new'" :id="`panel-${props.sub}`" class="panel bots" role="tabpanel" :aria-labelledby="`tab-${props.sub}`">
+    <p v-if="!shownRows.length" class="note span-all">No {{ props.sub }} bots yet. Add one on the New bot tab, then save.</p>
 
-    <article v-for="r in rows" :id="`bot-${r.id}`" :key="r.id" class="card stack bot" :class="{ off: !r.bs.enabled }">
+    <article v-for="r in rows" v-show="r.strat.style === props.sub" :id="`bot-${r.id}`" :key="r.id" class="card stack bot" :class="{ off: !r.bs.enabled }">
       <div class="head">
         <label class="toggle">
           <input v-model="r.bs.enabled" type="checkbox" :aria-label="`${r.bs.name} on`" />
@@ -285,10 +298,15 @@ function undoDelete() {
         <p v-if="s.settings.avoidWashSales && washBlocked(r.id).n" class="small">{{ washBlocked(r.id).n }} of {{ washBlocked(r.id).total }} stocks it watches are blocked by the wash-sale rule</p>
       </details>
     </article>
+    </div>
   </div>
 </template>
 
 <style scoped>
+.bots {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 440px), 1fr));
+  align-items: start;
+}
 .bar {
   position: sticky;
   top: var(--header-h, 92px);

@@ -4,9 +4,20 @@ import { app, call, type AppState } from '../api'
 import { MAX_RULES, type LossRule } from '../core/settings'
 import { MAX_NEWS_RULES, type NewsSettings } from '../core/news'
 import AdvisorSettings from '../components/AdvisorSettings.vue'
+import SubTabs from '../components/SubTabs.vue'
 import type { Limits } from '../core/types'
 
-const props = defineProps<{ act: (path: string, body?: unknown) => Promise<void> }>()
+const props = defineProps<{ act: (path: string, body?: unknown) => Promise<void>; sub: string }>()
+const emit = defineEmits<{ sub: [id: string] }>()
+const SUBS = [
+  { id: 'limits', label: 'Limits and caps' },
+  { id: 'rules', label: 'Loss rules' },
+  { id: 'news', label: 'News rules' },
+  { id: 'scanning', label: 'Scanning' },
+  { id: 'connection', label: 'Connection and live' },
+  { id: 'advisor', label: 'AI advisor' },
+]
+const panel = (id: string) => ({ id: `panel-${id}`, role: 'tabpanel', 'aria-labelledby': `tab-${id}` })
 const s = computed(() => app.state!)
 const limits = ref<Limits>({ ...s.value.settings.limits })
 const port = ref(s.value.settings.port)
@@ -106,6 +117,8 @@ const lock = () => props.act('/live-lock', { unlock: false })
 
 <template>
   <div class="stack">
+    <SubTabs :tabs="SUBS" :model-value="props.sub" label="Settings sections" @update:model-value="emit('sub', $event)" />
+    <div v-show="props.sub === 'limits'" v-bind="panel('limits')" class="panel grid">
     <section class="card stack">
       <h2>Hard limits</h2>
       <p class="small muted">Checked on the server before every order; a proposal that breaks one is refused with the reason.</p>
@@ -139,7 +152,8 @@ const lock = () => props.act('/live-lock', { unlock: false })
         </span>
       </label>
     </section>
-    <section class="card stack">
+    </div>
+    <section v-show="props.sub === 'rules'" v-bind="panel('rules')" class="card stack">
       <div class="head">
         <h2>Loss rules</h2>
         <button class="btn btn--sm" :disabled="rules.length >= MAX_RULES" @click="addRule">Add a rule</button>
@@ -195,7 +209,7 @@ const lock = () => props.act('/live-lock', { unlock: false })
         <p v-if="r.count === 'whole' && r.window === 'day'" class="small muted">A daily rule can then sell a swing trade at the start of a day for a loss made on earlier days.</p>
       </div>
     </section>
-    <section class="card stack">
+    <section v-show="props.sub === 'news'" v-bind="panel('news')" class="card stack">
       <div class="head">
         <h2>News rules and the outlook</h2>
         <button class="btn btn--sm" :disabled="news.rules.length >= MAX_NEWS_RULES" @click="addNewsRule">Add a rule</button>
@@ -255,7 +269,7 @@ const lock = () => props.act('/live-lock', { unlock: false })
         </span>
       </label>
     </section>
-    <section class="card stack">
+    <section v-show="props.sub === 'scanning'" v-bind="panel('scanning')" class="card stack">
       <h2>Scan limits</h2>
       <p class="small muted">How many symbols the bots read from TWS. Bots pick their groups on the Bots tab; your old watchlist is the "My watchlist" group on the Groups tab.</p>
       <div class="fields">
@@ -271,6 +285,7 @@ const lock = () => props.act('/live-lock', { unlock: false })
         </label>
       </div>
     </section>
+    <div v-show="props.sub === 'connection'" v-bind="panel('connection')" class="panel grid">
     <section class="card stack">
       <h2>Connection</h2>
       <div class="fields">
@@ -290,18 +305,6 @@ const lock = () => props.act('/live-lock', { unlock: false })
         </label>
       </div>
     </section>
-    <div v-if="confirmMsg" class="note note--warn stack" role="alert">
-      <p class="small">{{ confirmMsg }}</p>
-      <div class="bar">
-        <button class="btn btn--danger" :disabled="saving" @click="save(true)">Save and sell now</button>
-        <button class="btn" :disabled="saving" @click="confirmMsg = null">Cancel</button>
-      </div>
-    </div>
-    <div class="bar">
-      <button class="btn btn--primary" :disabled="saving" @click="save()">{{ saving ? 'Saving…' : 'Save settings' }}</button>
-      <span v-if="msg" class="small" role="status">{{ msg }}</span>
-      <span v-if="err" class="small loss" role="alert">{{ err }}</span>
-    </div>
     <section class="card stack">
       <h2>Live trading</h2>
       <template v-if="!s.settings.liveUnlocked">
@@ -320,7 +323,25 @@ const lock = () => props.act('/live-lock', { unlock: false })
         <div><button class="btn" @click="lock">Lock again</button></div>
       </template>
     </section>
+    </div>
+    <template v-if="props.sub !== 'advisor'">
+    <div v-if="confirmMsg" class="note note--warn stack" role="alert">
+      <p class="small">{{ confirmMsg }}</p>
+      <div class="bar">
+        <button class="btn btn--danger" :disabled="saving" @click="save(true)">Save and sell now</button>
+        <button class="btn" :disabled="saving" @click="confirmMsg = null">Cancel</button>
+      </div>
+    </div>
+    <div class="bar">
+      <button class="btn btn--primary" :disabled="saving" @click="save()">{{ saving ? 'Saving…' : 'Save settings' }}</button>
+      <span v-if="msg" class="small" role="status">{{ msg }}</span>
+      <span v-if="err" class="small loss" role="alert">{{ err }}</span>
+    </div>
+    <p class="small muted">One save covers every section except Live trading and the AI advisor, which save on their own.</p>
+    </template>
+    <div v-show="props.sub === 'advisor'" v-bind="panel('advisor')" class="panel">
     <AdvisorSettings />
+    </div>
   </div>
 </template>
 
