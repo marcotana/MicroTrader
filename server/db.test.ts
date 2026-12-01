@@ -88,7 +88,7 @@ describe('db', () => {
 
   const trade = (id: string, account = 'DU1'): TradeRow => ({
     id, symbol: 'AAA', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 5, limit: 10, stop: 9, target: 12, orderIds: [], openedAt: 1,
-    day: '2026-12-01', status: 'open', exitNote: null, closedAt: null, timeExitSent: false, account,
+    day: '2026-12-01', status: 'open', exitNote: null, closedAt: null, timeExitSent: false, account, mode: 'approval',
   })
 
   it('fills are stored once', () => {
@@ -170,5 +170,56 @@ describe('db: news, outlook, backtests and advice', () => {
     db.putAdvice('a2', 6, { id: 'a2', text: 'y' })
     expect(db.listAdvice<{ id: string }>().map((a) => a.id)).toEqual(['a2', 'a1'])
     expect(db.getAdvice<{ text: string }>('a1')?.text).toBe('x')
+  })
+
+})
+
+describe('db: auto-bot trades, lists and backtests', () => {
+  const trade = (id: string): TradeRow => ({
+    id, symbol: 'AAA', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 5, limit: 10, stop: 9, target: 12, orderIds: [], openedAt: 1,
+    day: '2026-12-01', status: 'open', exitNote: null, closedAt: null, timeExitSent: false, account: 'DU1', mode: 'approval',
+  })
+
+  it('migration 7 keeps existing trades as approval trades', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mt-db-'))
+    const path = join(dir, 'microtrader.db')
+    const old = new DatabaseSync(path)
+    old.exec(`${MIGRATIONS.slice(0, 6).join(' ')} PRAGMA user_version = 6;`)
+    old.exec(`INSERT INTO trades (id, symbol, bot, strategy, style, shares, lim, stop, target, order_ids, opened_at, day, status)
+              VALUES ('t1', 'AAA', 'rsi2', 'rsi2', 'swing', 5, 10, 9, 12, '[]', 1, '2026-11-27', 'open');`)
+    old.close()
+    const db = openDb(path)
+    expect(db.listTrades()[0]).toMatchObject({ id: 't1', mode: 'approval' })
+    expect(readdirSync(dir).filter((f) => /^backup-.*-v6\.db$/.test(f))).toHaveLength(1)
+    db.close()
+  })
+
+  it('approval limits leave auto trades out; activeTrades filters by mode', () => {
+    const db = openDb(':memory:')
+    db.addTrade({ ...trade('t-appr'), style: 'intraday', status: 'closed' })
+    db.addTrade({ ...trade('t-auto1'), style: 'intraday', status: 'closed', mode: 'auto' })
+    db.addTrade({ ...trade('t-auto2'), style: 'intraday', mode: 'auto' })
+    expect(db.tradesOn('2026-12-01')).toBe(1)
+    expect(db.tradesOn('2026-12-01', 'auto')).toBe(2)
+    expect(db.dayTradesSince('2026-11-25')).toBe(1)
+    expect(db.dayTradesSince('2026-11-25', 'auto')).toBe(1)
+    expect(db.activeTrades().map((t) => t.id)).toEqual(['t-auto2'])
+    expect(db.activeTrades('approval')).toEqual([])
+    expect(db.activeTrades('auto').map((t) => t.mode)).toEqual(['auto'])
+  })
+
+  it('auto lists and auto backtest results round-trip', () => {
+    const db = openDb(':memory:')
+    expect(db.autoListsOn('2026-12-01')).toEqual({})
+    db.saveAutoList('2026-12-01', 'a-penny', ['AAA', 'BBB'])
+    db.saveAutoList('2026-12-01', 'a-mid', ['CCC'])
+    db.saveAutoList('2026-12-01', 'a-mid', ['DDD'])
+    db.saveAutoList('2026-11-30', 'a-mid', ['OLD'])
+    expect(db.autoListsOn('2026-12-01')).toEqual({ 'a-penny': ['AAA', 'BBB'], 'a-mid': ['DDD'] })
+    expect(db.autoBacktest('a-x')).toBeUndefined()
+    const r = { bot: 'a-x', at: 5, net: 12.5, gross: 20, fees: 7.5, trades: 9, wins: 5, worstDay: -4, fallbackDays: 1 }
+    db.putAutoBacktest(r)
+    db.putAutoBacktest({ ...r, at: 6, net: -1 })
+    expect(db.autoBacktest('a-x')).toEqual({ ...r, at: 6, net: -1 })
   })
 })

@@ -957,7 +957,7 @@ export function createEngine(
     const limit = req.limit
     try {
       const orderIds = await ib.placeBracket(req)
-      db.addTrade({ id: p.id, symbol: p.symbol, bot: p.bot, strategy: p.strategy, style: p.style, shares: p.shares, limit, stop: p.stop, target: p.target, orderIds, openedAt: now, day: clock.day, status: 'working', exitNote: null, closedAt: null, timeExitSent: false, account: ib.state.account ?? '' })
+      db.addTrade({ id: p.id, symbol: p.symbol, bot: p.bot, strategy: p.strategy, style: p.style, shares: p.shares, limit, stop: p.stop, target: p.target, orderIds, openedAt: now, day: clock.day, status: 'working', exitNote: null, closedAt: null, timeExitSent: false, account: ib.state.account ?? '', mode: 'approval' })
       db.decideProposal(id, 'approved', `Bracket sent: buy ${p.shares} at ≤ $${limit.toFixed(2)}`)
       log('order', `${ib.state.paper ? 'PAPER' : 'LIVE'} buy ${p.shares} ${p.symbol} limit $${limit.toFixed(2)}, stop $${p.stop.toFixed(2)}, target $${p.target.toFixed(2)} (orders ${orderIds.join(', ')})`)
       return { ok: true, blocks: [], warnings: g.warnings }

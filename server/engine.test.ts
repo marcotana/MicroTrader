@@ -215,7 +215,7 @@ describe('engine: bot instances', () => {
   it('refuses to delete a bot with an open trade', () => {
     const db = openDb(':memory:')
     const e = createEngine(db, fakeIb())
-    db.addTrade({ id: 't1', symbol: 'AAA', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 5, limit: 10, stop: 9, target: 12, orderIds: [], openedAt: 1, day: '2026-11-27', status: 'open', exitNote: null, closedAt: null, timeExitSent: false, account: '' })
+    db.addTrade({ id: 't1', symbol: 'AAA', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 5, limit: 10, stop: 9, target: 12, orderIds: [], openedAt: 1, day: '2026-11-27', status: 'open', exitNote: null, closedAt: null, timeExitSent: false, account: '', mode: 'approval' })
     const { rsi2: _gone, ...rest } = e.getSettings().bots
     expect(() => e.saveSettings({ ...e.getSettings(), bots: rest })).toThrow(/Oversold snap-back \(RSI 2\) has an open trade in AAA/)
     expect(e.getSettings().bots.rsi2).toBeDefined()
@@ -297,7 +297,7 @@ describe('engine: swing exits', () => {
   const AT_351 = Date.parse('2026-12-03T20:51:00Z') // 3:51 pm EST, a Thursday
   /** Daily bars ending on `end`, one a day. */
   const daysTo = (end: string, closes: number[]): Bar[] => closes.map((c, k) => ({ t: Date.parse(`${end}T14:30:00Z`) - (closes.length - 1 - k) * 864e5, o: c, h: c + 0.2, l: c - 0.2, c, v: 1e6 }))
-  const swingTrade = (day: string, f: Partial<TradeRow> = {}): TradeRow => ({ id: 'tr-123456789', symbol: 'AAA', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 50, limit: 10, stop: 8, target: 14, orderIds: [11, 12, 13], openedAt: 1, day, status: 'open', exitNote: null, closedAt: null, timeExitSent: false, account: '', ...f })
+  const swingTrade = (day: string, f: Partial<TradeRow> = {}): TradeRow => ({ id: 'tr-123456789', symbol: 'AAA', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 50, limit: 10, stop: 8, target: 14, orderIds: [11, 12, 13], openedAt: 1, day, status: 'open', exitNote: null, closedAt: null, timeExitSent: false, account: '', mode: 'approval', ...f })
   function exitIb(bars: Bar[], o: { connected?: boolean; slow?: number } = {}) {
     const calls = { cancel: [] as number[], sell: [] as [string, number, string][] }
     const ib = {
@@ -412,7 +412,7 @@ describe('engine: swing exits', () => {
 
 describe('engine: P&L', () => {
   const ID = 'ab12cd34-0000-4000-8000-000000000000'
-  const tr = (f: Partial<TradeRow> = {}): TradeRow => ({ id: ID, symbol: 'AAA', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 50, limit: 10, stop: 9, target: 12, orderIds: [], openedAt: 1, day: '2026-12-01', status: 'closed', exitNote: null, closedAt: 2, timeExitSent: false, account: 'DU1', ...f })
+  const tr = (f: Partial<TradeRow> = {}): TradeRow => ({ id: ID, symbol: 'AAA', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 50, limit: 10, stop: 9, target: 12, orderIds: [], openedAt: 1, day: '2026-12-01', status: 'closed', exitNote: null, closedAt: 2, timeExitSent: false, account: 'DU1', mode: 'approval', ...f })
   const ex = (execId: string, orderRef: string, side: 'BUY' | 'SELL', price: number, commission: number | null = 1): IbExecution => ({ execId, orderRef, symbol: 'AAA', side, shares: 50, price, at: 5, commission })
   function pnlIb(execs: IbExecution[] = [], account = 'DU1', connected = true, positions: unknown[] = []) {
     const sold: [string, number, string][] = []
@@ -616,7 +616,7 @@ describe('engine: caps and wash sales', () => {
   const NAME = 'Oversold snap-back (RSI 2)'
   let k = 0
   const id8 = () => `${(++k).toString(16).padStart(8, '0')}-0000-4000-8000-000000000000`
-  const row = (f: Partial<TradeRow>): TradeRow => ({ id: id8(), symbol: 'ZZZ', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 10, limit: 10, stop: 9, target: 12, orderIds: [], openedAt: Date.now(), day: marketClock().day, status: 'working', exitNote: null, closedAt: null, timeExitSent: false, account: '', ...f })
+  const row = (f: Partial<TradeRow>): TradeRow => ({ id: id8(), symbol: 'ZZZ', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 10, limit: 10, stop: 9, target: 12, orderIds: [], openedAt: Date.now(), day: marketClock().day, status: 'working', exitNote: null, closedAt: null, timeExitSent: false, account: '', mode: 'approval', ...f })
   /** A closed app trade in `symbol` that lost money a day ago. */
   function lostOn(db: ReturnType<typeof openDb>, symbol: string) {
     const t = row({ symbol, status: 'closed', openedAt: Date.now() - 2 * 864e5, closedAt: Date.now() - 864e5 })
@@ -763,7 +763,7 @@ describe('engine: loss rules', () => {
   let k = 0
   const tid = () => `${(++k + 0x100).toString(16).padStart(8, '0')}-0000-4000-8000-000000000000`
   function add(db: ReturnType<typeof openDb>, o: Partial<TradeRow>, fills: ['BUY' | 'SELL', number, number, number][]) {
-    const t: TradeRow = { id: tid(), symbol: 'AAA', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 10, limit: 10, stop: 9, target: 12, orderIds: [], openedAt: fills[0]?.[3] ?? Date.now(), day: '2026-12-01', status: 'closed', exitNote: null, closedAt: null, timeExitSent: false, account: '', ...o }
+    const t: TradeRow = { id: tid(), symbol: 'AAA', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 10, limit: 10, stop: 9, target: 12, orderIds: [], openedAt: fills[0]?.[3] ?? Date.now(), day: '2026-12-01', status: 'closed', exitNote: null, closedAt: null, timeExitSent: false, account: '', mode: 'approval', ...o }
     db.addTrade(t)
     for (const [side, shares, price, at] of fills) db.addFill({ execId: `${t.id}${side}${at}`, tradeId: t.id, side, shares, price, at, commission: 1 })
     return t
@@ -1030,7 +1030,7 @@ describe('engine: reversal exits', () => {
   })
   function setup(exitOnReversal: boolean) {
     const db = openDb(':memory:')
-    db.addTrade({ id: ID, symbol: 'AAA', bot: 'vwap', strategy: 'vwap', style: 'intraday', shares: 10, limit: 10.4, stop: 9.9, target: 11.4, orderIds: [5, 6, 7], openedAt: T(10, 2), day: '2026-12-01', status: 'open', exitNote: null, closedAt: null, timeExitSent: false, account: '' })
+    db.addTrade({ id: ID, symbol: 'AAA', bot: 'vwap', strategy: 'vwap', style: 'intraday', shares: 10, limit: 10.4, stop: 9.9, target: 11.4, orderIds: [5, 6, 7], openedAt: T(10, 2), day: '2026-12-01', status: 'open', exitNote: null, closedAt: null, timeExitSent: false, account: '', mode: 'approval' })
     const sold: [string, number, string][] = []
     const cancelled: number[] = []
     const ib = { ...fakeIb({ connected: true, bars: async () => fiveMin }), state: { status: 'connected', account: 'DU1', positions: [{ symbol: 'AAA', shares: 10, avgCost: 10.4, marketPrice: 9.6, marketValue: 96, unrealized: -8 }], orders: [], paper: true, dayPnl: 0, netLiq: 50_000 }, cancel: (id: number) => cancelled.push(id), sellMarket: async (s: string, n: number, ref: string) => (sold.push([s, n, ref]), 1) } as unknown as Ib
@@ -1066,7 +1066,7 @@ describe('engine: reversal exits', () => {
 describe('engine: following TWS orders', () => {
   const NOW = Date.parse('2026-11-30T17:48:44Z')
   const ID = 'cafe0001-0000-4000-8000-000000000000'
-  const tr = (f: Partial<TradeRow> = {}): TradeRow => ({ id: ID, symbol: 'EMR', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 7, limit: 162.96, stop: 153.06, target: 181.77, orderIds: [1, 2, 3], openedAt: NOW - 15_000, day: '2026-11-30', status: 'working', exitNote: null, closedAt: null, timeExitSent: false, account: 'DU1', ...f })
+  const tr = (f: Partial<TradeRow> = {}): TradeRow => ({ id: ID, symbol: 'EMR', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 7, limit: 162.96, stop: 153.06, target: 181.77, orderIds: [1, 2, 3], openedAt: NOW - 15_000, day: '2026-11-30', status: 'working', exitNote: null, closedAt: null, timeExitSent: false, account: 'DU1', mode: 'approval', ...f })
   const order = (orderId: number, status: string) => ({ orderId, parentId: orderId === 1 ? 0 : 1, symbol: 'EMR', action: orderId === 1 ? 'BUY' : 'SELL', type: 'LMT', qty: 7, limit: null, stop: null, status, filled: 0, avgFill: null, ref: 'mt:cafe0001' })
   function setup(trade: TradeRow, orders: ReturnType<typeof order>[] = [], held = 0) {
     const db = openDb(':memory:')
@@ -1121,7 +1121,7 @@ describe('engine: review fixes', () => {
   it('a bot stopped by a count cap says so once a day', async () => {
     const db = openDb(':memory:')
     db.putGroup(custom('c-x', ['AAA']))
-    db.addTrade({ id: 'feed0009-0000-4000-8000-000000000000', symbol: 'ZZZ', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 1, limit: 10, stop: 9, target: 12, orderIds: [], openedAt: Date.now(), day: '2026-12-01', status: 'open', exitNote: null, closedAt: null, timeExitSent: false, account: '' })
+    db.addTrade({ id: 'feed0009-0000-4000-8000-000000000000', symbol: 'ZZZ', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 1, limit: 10, stop: 9, target: 12, orderIds: [], openedAt: Date.now(), day: '2026-12-01', status: 'open', exitNote: null, closedAt: null, timeExitSent: false, account: '', mode: 'approval' })
     const r = recorder((s) => (s === 'AAA' ? dailyBars(true) : []))
     const e = createEngine(db, fakeIb(), { fetchBars: r.fetchBars })
     only(e, { rsi2: { groups: ['c-x'], caps: { ...NO_CAPS, maxOpen: 1 } } })

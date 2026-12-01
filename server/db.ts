@@ -54,6 +54,22 @@ export interface TradeRow {
   exitSentAt?: number | null
   /** IBKR account the trade was placed in; '' for trades from before accounts were recorded */
   account: string
+  /** Who opened it: an approved proposal, or an auto-bot with no approval step. Each has its own limits. */
+  mode: TradeMode
+}
+export type TradeMode = 'approval' | 'auto'
+
+/** An auto-bot's latest 1-minute backtest, the one the live gate reads. */
+export interface AutoBacktestRow {
+  bot: string
+  at: number
+  net: number
+  gross: number
+  fees: number
+  trades: number
+  wins: number
+  worstDay: number
+  fallbackDays: number
 }
 
 export const MIGRATIONS = [
@@ -87,6 +103,9 @@ export const MIGRATIONS = [
    CREATE TABLE backtests (id TEXT PRIMARY KEY, at INTEGER NOT NULL, bot TEXT NOT NULL, strategy TEXT NOT NULL, period TEXT NOT NULL, from_t INTEGER NOT NULL, to_t INTEGER NOT NULL, params TEXT NOT NULL, overall TEXT NOT NULL, symbols INTEGER NOT NULL);
    CREATE INDEX backtests_at ON backtests (at);
    CREATE TABLE advice (id TEXT PRIMARY KEY, at INTEGER NOT NULL, body TEXT NOT NULL);`,
+  `ALTER TABLE trades ADD COLUMN mode TEXT NOT NULL DEFAULT 'approval';
+   CREATE TABLE auto_lists (day TEXT NOT NULL, list TEXT NOT NULL, symbols TEXT NOT NULL, PRIMARY KEY (day, list));
+   CREATE TABLE auto_backtests (bot TEXT PRIMARY KEY, at INTEGER NOT NULL, net REAL NOT NULL, gross REAL NOT NULL, fees REAL NOT NULL, trades INTEGER NOT NULL, wins INTEGER NOT NULL, worst_day REAL NOT NULL, fallback_days INTEGER NOT NULL);`,
 ]
 
 type Raw = Record<string, unknown>
@@ -138,6 +157,7 @@ const trade = (r: Raw): TradeRow => ({
   timeExitSent: !!r.time_exit_sent,
   exitSentAt: Number(r.time_exit_sent) > 1 ? Number(r.time_exit_sent) : null,
   account: String(r.account ?? ''),
+  mode: r.mode === 'auto' ? 'auto' : 'approval',
 })
 /** A headline as read: `symbol` is the stock whose feed it came from, null for the market feed. Scored when read back. */
 export interface NewsRow {
@@ -256,8 +276,8 @@ export function openDb(path: string) {
     },
 
     addTrade(t: TradeRow) {
-      db.prepare('INSERT INTO trades (id, symbol, bot, strategy, style, shares, lim, stop, target, order_ids, opened_at, day, status, exit_note, closed_at, time_exit_sent, account) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
-        t.id, t.symbol, t.bot, t.strategy, t.style, t.shares, t.limit, t.stop, t.target, JSON.stringify(t.orderIds), t.openedAt, t.day, t.status, t.exitNote, t.closedAt, exitCol(t), t.account,
+      db.prepare('INSERT INTO trades (id, symbol, bot, strategy, style, shares, lim, stop, target, order_ids, opened_at, day, status, exit_note, closed_at, time_exit_sent, account, mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        t.id, t.symbol, t.bot, t.strategy, t.style, t.shares, t.limit, t.stop, t.target, JSON.stringify(t.orderIds), t.openedAt, t.day, t.status, t.exitNote, t.closedAt, exitCol(t), t.account, t.mode,
       )
     },
     /** The trade whose id starts with an order reference's 8 characters; undefined when none or more than one match. */
@@ -308,18 +328,41 @@ export function openDb(path: string) {
     listTrades(limit = 100): TradeRow[] {
       return (db.prepare('SELECT * FROM trades ORDER BY opened_at DESC LIMIT ?').all(limit) as Raw[]).map(trade)
     },
-    activeTrades(): TradeRow[] {
-      return (db.prepare("SELECT * FROM trades WHERE status IN ('working', 'open')").all() as Raw[]).map(trade)
+    /** Working and open trades; of one mode, or of both when none is given. */
+    activeTrades(mode?: TradeMode): TradeRow[] {
+      const rows = mode
+        ? db.prepare("SELECT * FROM trades WHERE status IN ('working', 'open') AND mode = ?").all(mode)
+        : db.prepare("SELECT * FROM trades WHERE status IN ('working', 'open')").all()
+      return (rows as Raw[]).map(trade)
     },
     /** Trades opened on a day, for the trades-per-day limit. A cancelled trade that never bought anything doesn't count. */
-    tradesOn(day: string): number {
-      const sql = `SELECT COUNT(*) AS n FROM trades t WHERE day = ?
+    tradesOn(day: string, mode: TradeMode = 'approval'): number {
+      const sql = `SELECT COUNT(*) AS n FROM trades t WHERE day = ? AND mode = ?
         AND NOT (status = 'cancelled' AND NOT EXISTS (SELECT 1 FROM fills f WHERE f.trade_id = t.id AND f.side = 'BUY'))`
-      return Number((db.prepare(sql).get(day) as { n: number }).n)
+      return Number((db.prepare(sql).get(day, mode) as { n: number }).n)
     },
     /** Intraday trades closed the day they opened, since a day (the pattern-day-trader count). */
-    dayTradesSince(day: string): number {
-      return Number((db.prepare("SELECT COUNT(*) AS n FROM trades WHERE style = 'intraday' AND status = 'closed' AND day >= ?").get(day) as { n: number }).n)
+    dayTradesSince(day: string, mode: TradeMode = 'approval'): number {
+      return Number((db.prepare("SELECT COUNT(*) AS n FROM trades WHERE style = 'intraday' AND status = 'closed' AND day >= ? AND mode = ?").get(day, mode) as { n: number }).n)
+    },
+
+    /** The day's auto-bot lists, rebuilt from the TWS scanner each morning. */
+    saveAutoList(day: string, list: string, symbols: string[]) {
+      db.prepare('INSERT OR REPLACE INTO auto_lists (day, list, symbols) VALUES (?, ?, ?)').run(day, list, JSON.stringify(symbols))
+    },
+    autoListsOn(day: string): Record<string, string[]> {
+      const out: Record<string, string[]> = {}
+      for (const r of db.prepare('SELECT list, symbols FROM auto_lists WHERE day = ?').all(day) as Raw[]) out[String(r.list)] = JSON.parse(String(r.symbols))
+      return out
+    },
+    putAutoBacktest(r: AutoBacktestRow) {
+      db.prepare('INSERT OR REPLACE INTO auto_backtests (bot, at, net, gross, fees, trades, wins, worst_day, fallback_days) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        r.bot, r.at, r.net, r.gross, r.fees, r.trades, r.wins, r.worstDay, r.fallbackDays,
+      )
+    },
+    autoBacktest(bot: string): AutoBacktestRow | undefined {
+      const r = db.prepare('SELECT * FROM auto_backtests WHERE bot = ?').get(bot) as Raw | undefined
+      return r && { bot: String(r.bot), at: Number(r.at), net: Number(r.net), gross: Number(r.gross), fees: Number(r.fees), trades: Number(r.trades), wins: Number(r.wins), worstDay: Number(r.worst_day), fallbackDays: Number(r.fallback_days) }
     },
     updateTrade(id: string, f: Partial<Pick<TradeRow, 'status' | 'exitNote' | 'closedAt' | 'timeExitSent' | 'exitSentAt'>>) {
       const cur = db.prepare('SELECT * FROM trades WHERE id = ?').get(id) as Raw | undefined
