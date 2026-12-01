@@ -73,6 +73,7 @@ const CONF: Record<string, string> = { low: 'Low confidence', medium: 'Medium co
           Backtest on {{ day(s.test.from) }} – {{ day(s.test.to) }}, {{ s.test.symbols }} stocks, a stretch the AI wasn’t shown:
           <strong :class="better(s) === 'better' ? 'gain' : better(s) === 'worse' ? 'loss' : ''">{{ better(s) === 'same' ? 'no difference in total' : better(s) === 'better' ? 'a higher total' : 'a lower total' }}</strong>
         </p>
+        <div class="scroll">
         <table :aria-describedby="`cap-${rec.id}-${i}`">
           <thead>
             <tr><th /><th class="r">As it is</th><th class="r">With the change</th></tr>
@@ -85,6 +86,7 @@ const CONF: Record<string, string> = { low: 'Low confidence', medium: 'Medium co
             </tr>
           </tbody>
         </table>
+        </div>
         <p v-if="s.test.before.trades + s.test.after.trades < 20" class="small muted">Fewer than 20 trades in this test: the difference may be luck.</p>
       </div>
       <p v-else-if="s.testNote" class="small muted">{{ s.testNote }}</p>

@@ -117,6 +117,16 @@ them at a time. The site refuses requests that don't come from this PC (IIS rule
 - Dashboard: tiles (P&L of all bots, today, open positions, account, outlook), the P&L chart with a line per
   bot plus "All bots", and a card per bot with its week's trend, booked and open P&L, win rate and trades. The look
   (colours, light and dark themes, tiles, tabs) comes from CryptoTrade; the tokens are in `src/style.css`.
+- Layout: pages use the full window width. Cards sit in grids, and some pages use two columns. Long pages are split
+  into sub-tabs (`src/components/SubTabs.vue`; arrow keys move between them):
+  - Bots: Intraday, Swing, New bot.
+  - Groups: Your groups, Daily lists, Most traded, Index lists.
+  - News: Outlook, Headlines, Skipped for bad news.
+  - Trades & log: Bot trades, Activity log.
+  - Settings: Limits and caps, Loss rules, News rules, Scanning, Connection and live, AI advisor.
+
+  The page and sub-tab are kept in the address (`#settings/rules`, see `src/core/nav.ts`), so reload, Back and
+  bookmarks return to them.
 - News (`src/core/news.ts`, `server/news.ts`, News tab): every 15 minutes on weekdays from 7 am to 4:30 pm ET the
   app reads Yahoo Finance's free headline feed for the market (S&P 500, Dow, Nasdaq), the market movers (Settings),
   every held stock and the stocks the bots watch (40 a round, in turn), plus the crypto mood (alternative.me Fear &

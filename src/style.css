@@ -262,6 +262,7 @@ th {
 }
 .scroll {
   overflow-x: auto;
+  min-width: 0; /* inside a grid, scroll instead of widening the column */
 }
 input[type='number'],
 input[type='text'],
@@ -493,6 +494,13 @@ input[type='range'] {
   min-width: 0;
   display: grid;
   gap: 16px;
+}
+/* Grid items default to their content's width; long words or tables would push the column wider than the screen */
+.split > * > *,
+.grid > *,
+.panel > *,
+.stack > * {
+  min-width: 0;
 }
 @media (min-width: 1024px) {
   .split {
