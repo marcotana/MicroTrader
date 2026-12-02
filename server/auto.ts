@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { ALL_AUTO_LISTS, AUTO_LISTS, autoBlocks, autoGate, effectiveLists, entryCheck, liveReady, type AutoListId, type AutoSettings, type AutoState, type ScannerListId } from '../src/core/auto.ts'
-import { backtestAuto } from '../src/core/autoBacktest.ts'
+import { AUTO_TEST_MAX_SYMBOLS, AUTO_TEST_PERIODS, backtestAutoDetail, type AutoTestRow, type AutoTestRun, type AutoTestSymbols } from '../src/core/autoBacktest.ts'
+import { cleanSymbols } from '../src/core/groups.ts'
 import { MinuteBars } from '../src/core/autoBars.ts'
 import { autoStrategy } from '../src/core/autoStrategies.ts'
 import { et } from '../src/core/indicators.ts'
@@ -425,80 +426,190 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     for (const [symbol, m] of due) if (t <= m + 60_000 + READ_AFTER_MS + STALE_MS) await enter(symbol, m, t)
   }
 
-  // ---- Backtests
-  let backtesting: { bot: string; done: number; total: number } | null = null
-  /** Each bot's last failed backtest, until one succeeds: the page shows why. */
+  // ---- Tests: replays on 1-minute history, as a batch of bots × periods
+  /** What a test batch runs, as checkTests cleaned it. */
+  interface TestSpec {
+    bots: string[]
+    /** One bot's unsaved numbers, run as an extra row */
+    draft: { bot: string; params: Record<string, number> } | null
+    symbols: { mode: AutoTestSymbols; list: string[] }
+    periods: number[]
+  }
+  let testing: { batch: string; stage: 'history' | 'replay'; done: number; total: number; runs: number; label: string } | null = null
+  let lastTestError: { at: number; msg: string } | null = null
+  /** Each bot's last failed backtest, until one succeeds. */
   const btErrors: Record<string, { at: number; msg: string }> = {}
+  const bad = (msg: string) => Object.assign(new Error(msg), { status: 400 })
+  const within = (v: unknown, lo: number, hi: number, d: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d)
+
+  /** Checks and cleans a test request from the page; throws a 400 saying what is missing. */
+  function checkTests(raw: unknown): TestSpec {
+    const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+    const bots = engine.getSettings().auto.bots
+    const ids = Array.isArray(r.bots) ? [...new Set(r.bots.map(String))] : []
+    for (const id of ids) if (!bots[id]) throw bad(`Unknown auto-bot: ${id}`)
+    let draft: TestSpec['draft'] = null
+    const d = r.draft as { bot?: unknown; params?: unknown } | null | undefined
+    if (d && typeof d === 'object') {
+      const bot = bots[String(d.bot)]
+      const strat = bot && autoStrategy(bot.strategy)
+      if (!bot || !strat) throw bad('Unknown auto-bot for the unsaved numbers')
+      const p = (d.params && typeof d.params === 'object' ? d.params : {}) as Record<string, unknown>
+      draft = { bot: String(d.bot), params: Object.fromEntries(strat.params.map((x) => [x.key, within(p[x.key], x.min, x.max, bot.params[x.key] ?? strat.defaults[x.key])])) }
+    }
+    if (!ids.length && !draft) throw bad('Pick at least one bot to test')
+    const periods = AUTO_TEST_PERIODS.filter((n) => Array.isArray(r.periods) && r.periods.includes(n))
+    if (!periods.length) throw bad('Pick at least one period')
+    const sy = (r.symbols && typeof r.symbols === 'object' ? r.symbols : {}) as { mode?: unknown; list?: unknown }
+    if (sy.mode !== 'own' && sy.mode !== 'instead' && sy.mode !== 'plus') throw bad('Pick where the symbols come from')
+    const list = sy.mode === 'own' ? [] : cleanSymbols(sy.list, AUTO_TEST_MAX_SYMBOLS)
+    if (sy.mode !== 'own' && !list.length) throw bad('Type the symbols to test')
+    return { bots: ids, draft, symbols: { mode: sy.mode, list }, periods: [...periods] }
+  }
+
   /**
-   * Replays a bot over the last 20 weekdays of 1-minute history. Each day uses that day's saved list, or today's when
-   * none was saved (counted as a fallback day). History is asked for one symbol-week at a time, at least 10 s apart,
-   * to stay inside IBKR's pacing limit (60 requests in 10 minutes).
+   * Runs a test batch: every bot (and the unsaved numbers, if any) over every period, on the last trading days before
+   * today. Each day uses that day's saved list (today's when none was saved, counted as a fallback day), with today's
+   * pins and blocks, and the extra symbols. Finished days' bars are kept in the database; a symbol-week is asked of TWS
+   * only when one of its needed days is missing, at least 10 s apart to stay inside IBKR's pacing limit (60 requests
+   * in 10 minutes). A 20-day run of a bot's saved numbers on its own list becomes its backtest for going live.
    */
-  async function backtest(botId: string, o: { wait?: (ms: number) => Promise<void> } = {}): Promise<AutoBacktestRow> {
-    if (backtesting) throw new Error(`A backtest is already running (${backtesting.bot})`)
+  async function runTests(raw: unknown, o: { wait?: (ms: number) => Promise<void> } = {}): Promise<AutoTestRow[]> {
+    if (testing) throw Object.assign(new Error(`A test is already running (${testing.label})`), { status: 409 })
+    const spec = checkTests(raw)
     const wait = o.wait ?? ((ms: number) => new Promise<void>((res) => setTimeout(res, ms)))
     const a = engine.getSettings().auto
-    const bot = a.bots[botId]
-    const strat = bot && autoStrategy(bot.strategy)
-    if (!bot || !strat) throw new Error('No such auto-bot')
     const t0 = now()
     const today = marketClock(t0).day
-    const days: string[] = []
-    for (let d = 1; days.length < 20 && d < 60; d++) {
-      const t = t0 - d * 864e5
-      const { dow } = et(t)
-      if (dow >= 1 && dow <= 5) days.push(marketClock(t).day)
+    const longest = Math.max(...spec.periods)
+    /** Newest first, with how many calendar days back each is. */
+    const days: { day: string; back: number }[] = []
+    for (let d = 1; days.length < longest && d < 60; d++) {
+      const { dow } = et(t0 - d * 864e5)
+      if (dow >= 1 && dow <= 5) days.push({ day: marketClock(t0 - d * 864e5).day, back: d })
     }
-    // Your own list has no history: today's is used for every day. A scanner list uses each day's saved list (today's
-    // when none was saved), with today's pins and blocks.
-    const edit = (saved: string[] | undefined) => effectiveLists(bot.list === 'a-mine' ? {} : { [bot.list]: saved }, a.lists)[bot.list]
-    const fallbackList = db.autoListsOn(today)[bot.list] ?? engine.groupMap().get(bot.list)?.symbols ?? []
-    let fallbackDays = 0
-    const listOn = new Map<string, string[]>()
-    for (const d of days) {
-      const saved = db.autoListsOn(d)[bot.list]
-      if (!saved && bot.list !== 'a-mine') fallbackDays++
-      listOn.set(d, edit(saved ?? fallbackList))
-    }
-    const symbols = [...new Set([...listOn.values()].flat())]
-    backtesting = { bot: botId, done: 0, total: symbols.length * 4 }
+    const jobs = [
+      ...spec.bots.map((id) => ({ id, draft: false, params: { ...a.bots[id].params } })),
+      ...(spec.draft ? [{ id: spec.draft.bot, draft: true, params: spec.draft.params }] : []),
+    ]
+    const batch = randomUUID()
+    const label = `${jobs.length * spec.periods.length} run${jobs.length * spec.periods.length === 1 ? '' : 's'}`
+    testing = { batch, stage: 'history', done: 0, total: 0, runs: jobs.length * spec.periods.length, label }
     try {
-      const bySymbolDay = new Map<string, Bar[]>()
-      let first = true
-      const failed: string[] = []
-      for (const sym of symbols)
-        for (let w = 0; w < 4; w++) {
-          if (!first) await wait(10_000)
-          first = false
-          const bars = await ib.history1mWeek(sym, t0 - w * 7 * 864e5).catch((e) => (failed.push((e as Error).message), [] as Bar[]))
-          for (const b of bars) {
-            const key = `${sym}|${marketClock(b.t).day}`
-            if (!bySymbolDay.has(key)) bySymbolDay.set(key, [])
-            bySymbolDay.get(key)!.push(b)
-          }
-          backtesting.done++
+      db.pruneAutoBars(marketClock(t0 - 60 * 864e5).day)
+      // Each list's symbols on each day, and the days a scanner list had none saved.
+      const own = new Map<string, string[]>()
+      const fallback = new Map<AutoListId, Set<string>>()
+      for (const list of new Set(jobs.map((j) => a.bots[j.id].list))) {
+        const edit = (saved: string[] | undefined) => effectiveLists(list === 'a-mine' ? {} : { [list]: saved }, a.lists)[list]
+        const todays = db.autoListsOn(today)[list] ?? engine.groupMap().get(list)?.symbols ?? []
+        const fb = new Set<string>()
+        for (const { day } of days) {
+          const saved = db.autoListsOn(day)[list]
+          if (!saved && list !== 'a-mine') fb.add(day)
+          own.set(`${list}|${day}`, edit(saved ?? todays))
         }
-      const asked = symbols.length * 4
-      // Every request refused (no connection, no data permission, a bad request): a $0 result would look like a real one.
-      if (asked && failed.length === asked) throw new Error(`TWS sent no 1-minute history (${asked} of ${asked} requests failed: ${failed[0]})`)
-      const runs: Bar[][] = []
-      for (const d of days) for (const sym of listOn.get(d) ?? []) {
-        const bars = bySymbolDay.get(`${sym}|${d}`)
-        if (bars?.length) runs.push([...new Map(bars.map((b) => [b.t, b])).values()].sort((x, y) => x.t - y.t))
+        fallback.set(list, fb)
       }
-      const r = backtestAuto(runs, strat, bot.params, a, bot.list as AutoListId)
-      const row: AutoBacktestRow = { bot: botId, at: now(), net: round2(r.net), gross: round2(r.gross), fees: round2(r.fees), trades: r.trades, wins: r.wins, worstDay: round2(r.worstDay), fallbackDays }
-      db.putAutoBacktest(row)
-      delete btErrors[botId]
-      const gaps = failed.length ? `; ${failed.length} of ${asked} history requests failed (${failed[0]}), so those weeks are missing` : ''
-      note(`Backtest of ${bot.name}: ${r.trades} trades, ${money(row.net)} after fees over ${days.length} days${gaps}`, failed.length ? 'warn' : 'info')
-      return row
+      const { mode, list: extra } = spec.symbols
+      const symbolsOn = (list: AutoListId, day: string) =>
+        mode === 'instead' ? extra : mode === 'plus' ? [...new Set([...(own.get(`${list}|${day}`) ?? []), ...extra])] : (own.get(`${list}|${day}`) ?? [])
+      // The bars each symbol-day needs: kept ones first, the rest asked of TWS one symbol-week at a time.
+      const bars = new Map<string, Bar[]>()
+      const ask = new Map<string, { symbol: string; week: number }>()
+      let kept = 0
+      for (const j of jobs)
+        for (const { day, back } of days)
+          for (const symbol of symbolsOn(a.bots[j.id].list, day)) {
+            const key = `${symbol}|${day}`
+            if (bars.has(key)) continue
+            const k = db.autoBars(symbol, day)
+            if (k) (bars.set(key, k), kept++)
+            else ask.set(`${symbol}|${Math.floor(back / 7)}`, { symbol, week: Math.floor(back / 7) })
+          }
+      testing.total = ask.size
+      const failed: string[] = []
+      let first = true
+      for (const { symbol, week } of ask.values()) {
+        if (!first) await wait(10_000)
+        first = false
+        try {
+          const got = await ib.history1mWeek(symbol, t0 - week * 7 * 864e5)
+          const byDay = new Map<string, Bar[]>()
+          for (const b of got) {
+            const day = marketClock(b.t).day
+            if (day >= today) continue
+            if (!byDay.has(day)) byDay.set(day, [])
+            byDay.get(day)!.push(b)
+          }
+          // The week's needed days that came back empty are kept as empty, so they aren't asked for again.
+          for (const { day, back } of days) if (Math.floor(back / 7) === week && !byDay.has(day)) byDay.set(day, [])
+          for (const [day, list] of byDay) {
+            const clean = [...new Map(list.map((b) => [b.t, b])).values()].sort((x, y) => x.t - y.t)
+            db.putAutoBars(symbol, day, clean)
+            bars.set(`${symbol}|${day}`, clean)
+          }
+        } catch (e) {
+          failed.push((e as Error).message)
+        }
+        testing.done++
+      }
+      // Every request refused and nothing kept (no connection, no data permission, a bad request): a $0 result would look like a real one.
+      if (ask.size && failed.length === ask.size && !kept) throw new Error(`TWS sent no 1-minute history (${ask.size} of ${ask.size} requests failed: ${failed[0]})`)
+      testing.stage = 'replay'
+      testing.done = 0
+      testing.total = testing.runs
+      const rows: AutoTestRow[] = []
+      const at = now()
+      for (const j of jobs) {
+        const bot = a.bots[j.id]
+        const strat = autoStrategy(bot.strategy)!
+        for (const period of spec.periods) {
+          const span = days.slice(0, period).reverse()
+          const runs: AutoTestRun[] = []
+          const seen = new Set<string>()
+          for (const { day } of span)
+            for (const symbol of symbolsOn(bot.list, day)) {
+              seen.add(symbol)
+              const b = bars.get(`${symbol}|${day}`)
+              if (b?.length) runs.push({ symbol, day, bars: b })
+            }
+          const r = backtestAutoDetail(runs, strat, j.params, a, bot.list)
+          const counts = !j.draft && mode === 'own' && period === 20
+          const fallbackDays = mode === 'instead' ? 0 : span.filter((d) => fallback.get(bot.list)?.has(d.day)).length
+          const row: AutoTestRow = {
+            id: randomUUID(), batch, at, bot: j.id, botName: bot.name, strategy: bot.strategy, list: bot.list, draft: j.draft, params: j.params,
+            period, from: span[0]?.day ?? '', to: span[span.length - 1]?.day ?? '', mode, extra, symbols: seen.size,
+            net: round2(r.net), gross: round2(r.gross), fees: round2(r.fees), trades: r.trades, wins: r.wins, worstDay: round2(r.worstDay),
+            maxDrawdown: round2(r.maxDrawdown), buyHold: r.buyHold == null ? null : round2(r.buyHold), budget: a.limits.maxTotal, fallbackDays, missing: failed.length, counts,
+          }
+          db.addAutoTest(row, { tradeList: r.tradeList, days: r.days })
+          if (counts) db.putAutoBacktest({ bot: j.id, at, net: row.net, gross: row.gross, fees: row.fees, trades: row.trades, wins: row.wins, worstDay: row.worstDay, fallbackDays })
+          rows.push(row)
+          testing.done++
+        }
+      }
+      for (const j of jobs) delete btErrors[j.id]
+      lastTestError = null
+      const names = [...new Set(jobs.map((j) => `${a.bots[j.id].name}${j.draft ? ' (unsaved numbers)' : ''}`))].join(', ')
+      const best = rows.reduce((x, y) => (y.net > x.net ? y : x))
+      const gaps = failed.length ? `; ${failed.length} of ${ask.size} history requests failed (${failed[0]}), so those weeks are missing` : ''
+      note(`Test of ${names}: ${rows.length} run${rows.length === 1 ? '' : 's'}, best ${money(best.net)} after fees (${best.period} days)${gaps}`, failed.length ? 'warn' : 'info')
+      return rows
     } catch (e) {
-      btErrors[botId] = { at: now(), msg: (e as Error).message }
+      lastTestError = { at: now(), msg: (e as Error).message }
+      for (const j of jobs) btErrors[j.id] = lastTestError
       throw e
     } finally {
-      backtesting = null
+      testing = null
     }
+  }
+
+  /** The old per-bot backtest: 20 days of its saved numbers on its own list, the run that counts for going live. */
+  async function backtest(botId: string, o: { wait?: (ms: number) => Promise<void> } = {}): Promise<AutoBacktestRow> {
+    if (!engine.getSettings().auto.bots[botId]) throw new Error('No such auto-bot')
+    await runTests({ bots: [botId], symbols: { mode: 'own', list: [] }, periods: [20] }, o)
+    return db.autoBacktest(botId)!
   }
 
   function status(): AutoStatus {
@@ -519,7 +630,13 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     }
   }
 
-  return { tick, onBar5, onQuote, stopAll, haltAll, closeOne, status, backtest, backtestProgress: () => backtesting && { ...backtesting }, backtestErrors: () => ({ ...btErrors }) }
+  const testProgress = () => testing && { ...testing }
+  return {
+    tick, onBar5, onQuote, stopAll, haltAll, closeOne, status, backtest, checkTests, runTests, testProgress,
+    testError: () => lastTestError,
+    backtestProgress: testProgress,
+    backtestErrors: () => ({ ...btErrors }),
+  }
 }
 export type Auto = ReturnType<typeof createAuto>
 

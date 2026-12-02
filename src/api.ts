@@ -114,10 +114,10 @@ export interface AppState {
   /** Each auto-bot's P&L, like `pnl` for the approval bots */
   autoPnl: PnlView
   autoBacktests: Record<string, AutoBacktestRow>
-  /** The auto backtest running now, if any */
-  autoBacktesting: { bot: string; done: number; total: number } | null
-  /** Each auto-bot's last failed backtest, until one succeeds */
-  autoBacktestErrors: Record<string, { at: number; msg: string }>
+  /** The auto-bot test batch running now, if any: reading history from TWS, then replaying each run */
+  autoTesting: { batch: string; stage: 'history' | 'replay'; done: number; total: number; runs: number; label: string } | null
+  /** The last test batch that failed, until one succeeds */
+  autoTestError: { at: number; msg: string } | null
   /** Positions split between the app's trades and your own shares, with their working orders */
   portfolio: PortfolioRow[]
   /** Your stocks a bot watches: symbol to bot id */

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { defaultAuto, roundTrip } from './auto'
-import { backtestAuto } from './autoBacktest'
+import { backtestAuto, backtestAutoDetail } from './autoBacktest'
 import type { AutoStrategy } from './autoStrategies'
 import type { Bar } from './types'
 
@@ -65,3 +65,41 @@ describe('auto backtest', () => {
     expect(backtestAuto([], fireAt(0), {}, a, 'a-mid')).toEqual({ net: 0, gross: 0, fees: 0, trades: 0, wins: 0, worstDay: 0 })
   })
 })
+
+describe('auto backtest: detail for the Test tab', () => {
+  const up = [...Array.from({ length: 6 }, (_, i) => flat(ET(10, i))), { t: ET(10, 6), o: 20, h: 20.2, l: 19.95, c: 20.1, v: 1000 }, ...Array.from({ length: 5 }, (_, i) => flat(ET(10, 7 + i)))]
+  const down = [...Array.from({ length: 6 }, (_, i) => flat(ET(10, i))), { t: ET(10, 6), o: 20, h: 20.05, l: 19.85, c: 19.9, v: 1000 }]
+
+  it('lists each trade with its symbol, day, prices and why it was sold', () => {
+    const r = backtestAutoDetail([{ symbol: 'AAA', day: '2026-12-01', bars: up }, { symbol: 'BBB', day: '2026-12-01', bars: down }], fireAt(ET(10, 5)), {}, a, 'a-mid')
+    expect(r.tradeList.map((t) => [t.symbol, t.day, t.exit])).toEqual([['AAA', '2026-12-01', 'target'], ['BBB', '2026-12-01', 'stop']])
+    expect(r.tradeList[0]).toMatchObject({ t: ET(10, 5), tOut: ET(10, 6), shares: SHARES, sell: 20.15 })
+    expect(r.tradeList[0].buy).toBeCloseTo(BUY)
+    expect(r.tradeList.reduce((n, t) => n + t.net, 0)).toBeCloseTo(r.net)
+    expect(r.days).toEqual([{ day: '2026-12-01', net: r.net, trades: 2 }])
+  })
+
+  it('deepest fall is the largest drop from a high in the running total, in time order', () => {
+    // BBB loses at 10:06 on the 1st; AAA wins at 10:06 on the 2nd, after it.
+    const nextDay = (bars: Bar[]) => bars.map((b) => ({ ...b, t: b.t + 864e5 }))
+    const r = backtestAutoDetail(
+      [{ symbol: 'AAA', day: '2026-12-02', bars: nextDay(up) }, { symbol: 'BBB', day: '2026-12-01', bars: down }],
+      { ...fireAt(0), evaluate: (bars, i) => (et5(bars[i].t) ? { entry: bars[i].c, stop: 19.9, target: 20.15, why: [] } : null) },
+      {}, a, 'a-mid',
+    )
+    const loss = r.tradeList.find((t) => t.symbol === 'BBB')!.net
+    expect(r.tradeList.map((t) => t.symbol)).toEqual(['BBB', 'AAA'])
+    expect(r.maxDrawdown).toBeCloseTo(-loss) // the fall from the start (0) to the loss
+    expect(r.days.map((d) => d.day)).toEqual(['2026-12-01', '2026-12-02'])
+  })
+
+  it('buy and hold is the average change of each symbol-day from 9:35 to 3:45, in percent', () => {
+    const day = [flat(ET(9, 31), 10), flat(ET(9, 35), 20), flat(ET(12, 0), 21), flat(ET(15, 50), 30)]
+    const r = backtestAutoDetail([{ symbol: 'AAA', day: '2026-12-01', bars: day }, { symbol: 'BBB', day: '2026-12-01', bars: [] }], fireAt(0), {}, a, 'a-mid')
+    expect(r.buyHold).toBeCloseTo(5) // 20 to 21; the bars outside the window and the empty day don't count
+    expect(backtestAutoDetail([], fireAt(0), {}, a, 'a-mid')).toMatchObject({ buyHold: null, maxDrawdown: 0, tradeList: [], days: [] })
+  })
+})
+
+/** True on the 10:05 bar of any day. */
+const et5 = (t: number) => new Date(t).getUTCHours() === 15 && new Date(t).getUTCMinutes() === 5

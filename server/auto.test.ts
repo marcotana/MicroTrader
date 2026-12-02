@@ -302,7 +302,8 @@ describe('auto engine: backtest', () => {
     const waits: number[] = []
     s.clock.t = ET(17)
     const r = await s.auto.backtest(MID, { wait: async (ms) => void waits.push(ms) })
-    expect(asked.map((x) => x[0]).sort()).toEqual(['AAA', 'AAA', 'AAA', 'AAA', 'BBB', 'BBB', 'BBB', 'BBB'])
+    // BBB is on the list only on Nov 30, so only that week is asked for.
+    expect(asked.map((x) => x[0]).sort()).toEqual(['AAA', 'AAA', 'AAA', 'AAA', 'AAA', 'BBB']) // 20 weekdays reach 4 weeks back
     expect(waits).toHaveLength(asked.length - 1)
     expect(waits.every((w) => w >= 10_000)).toBe(true)
     expect(r).toMatchObject({ bot: MID, trades: 0, net: 0, fallbackDays: 19 }) // only Nov 30 had a saved list
@@ -315,7 +316,7 @@ describe('auto engine: backtest', () => {
       throw new Error('Error validating request: end date/time format')
     }
     s.clock.t = ET(17)
-    await expect(s.auto.backtest(MID, { wait: async () => {} })).rejects.toThrow('TWS sent no 1-minute history (4 of 4 requests failed: Error validating request: end date/time format)')
+    await expect(s.auto.backtest(MID, { wait: async () => {} })).rejects.toThrow('TWS sent no 1-minute history (5 of 5 requests failed: Error validating request: end date/time format)')
     expect(s.db.autoBacktest(MID)).toBeUndefined()
     expect(s.auto.backtestErrors()[MID]).toMatchObject({ at: ET(17), msg: expect.stringContaining('TWS sent no 1-minute history') })
     ;(s.ib as unknown as { history1mWeek: () => Promise<Bar[]> }).history1mWeek = async () => []
@@ -332,7 +333,7 @@ describe('auto engine: backtest', () => {
     }
     s.clock.t = ET(17)
     await s.auto.backtest(MID, { wait: async () => {} })
-    expect(s.db.listLog(50).map((l) => l.msg).find((m) => m.startsWith('Auto: Backtest of'))).toMatch(/1 of 4 history requests failed \(pacing violation\)/)
+    expect(s.db.listLog(50).map((l) => l.msg).find((m) => m.startsWith('Auto: Test of'))).toMatch(/1 of 5 history requests failed \(pacing violation\)/)
   })
 
   it('one backtest at a time', async () => {
@@ -344,6 +345,116 @@ describe('auto engine: backtest', () => {
     await expect(s.auto.backtest(MID)).rejects.toThrow(/already running/)
     release()
     await first
+  })
+})
+
+type History = (sym: string, end: number) => Promise<Bar[]>
+const history = (s: ReturnType<typeof setup>, f: History) => ((s.ib as unknown as { history1mWeek: History }).history1mWeek = f)
+const OWN = { mode: 'own', list: [] }
+const NOV30 = '2026-11-30'
+
+describe('auto engine: test batches', () => {
+  it('runs every bot over every period, reads each symbol-week once, and keeps the bars by day', async () => {
+    const s = setup({ lists: { 'a-mid': ['AAA'], 'a-penny': ['PPP'] } })
+    const asked: string[] = []
+    const bar = { t: ET(10) - 864e5, o: 10, h: 10.1, l: 9.9, c: 10, v: 500 }
+    history(s, async (sym, end) => (asked.push(`${sym}@${(ET(17) - end) / 864e5 / 7}`), sym === 'AAA' && end === ET(17) ? [bar] : []))
+    s.clock.t = ET(17)
+    const rows = await s.auto.runTests({ bots: [MID, PENNY], symbols: OWN, periods: [1, 20] }, { wait: async () => {} })
+    expect(asked.sort()).toEqual(['AAA@0', 'AAA@1', 'AAA@2', 'AAA@3', 'AAA@4', 'PPP@0', 'PPP@1', 'PPP@2', 'PPP@3', 'PPP@4'])
+    expect(rows.map((r) => [r.bot, r.period, r.counts])).toEqual([[MID, 1, false], [MID, 20, true], [PENNY, 1, false], [PENNY, 20, true]])
+    expect(new Set(rows.map((r) => r.batch)).size).toBe(1)
+    expect(rows[0]).toMatchObject({ from: NOV30, to: NOV30, mode: 'own', symbols: 1, draft: false, budget: s.settings().auto.limits.maxTotal, missing: 0 })
+    expect(rows[1].from < rows[1].to).toBe(true)
+    expect(s.db.autoBars('AAA', NOV30)).toEqual([bar])
+    expect(s.db.autoBars('AAA', '2026-11-27')).toEqual([]) // asked for, none came: not asked again
+    expect(s.db.autoBacktest(MID)).toMatchObject({ trades: 0, fallbackDays: 20 })
+    expect(s.db.listAutoTests().map((r) => r.id).sort()).toEqual(rows.map((r) => r.id).sort())
+    expect(s.db.autoTestDetail(rows[0].id)).toEqual({ tradeList: [], days: [] })
+    expect(s.auto.testProgress()).toBeNull()
+  })
+
+  it('a second run uses the kept bars and asks TWS for nothing', async () => {
+    const s = setup({ lists: { 'a-mid': ['AAA'] } })
+    const asked: string[] = []
+    history(s, async (sym) => (asked.push(sym), []))
+    s.clock.t = ET(17)
+    await s.auto.runTests({ bots: [MID], symbols: OWN, periods: [5] }, { wait: async () => {} })
+    expect(asked).toHaveLength(2) // Nov 24 to 30 spans two weeks back from Tuesday
+    const waits: number[] = []
+    await s.auto.runTests({ bots: [MID], symbols: OWN, periods: [1, 3, 5] }, { wait: async (ms) => void waits.push(ms) })
+    expect(asked).toHaveLength(2)
+    expect(waits).toEqual([])
+  })
+
+  it('symbols instead of or as well as the list, for every day', async () => {
+    const s = setup({ lists: { 'a-mid': ['AAA'] } })
+    const asked: string[] = []
+    history(s, async (sym) => (asked.push(sym), []))
+    s.clock.t = ET(17)
+    const [r] = await s.auto.runTests({ bots: [MID], symbols: { mode: 'instead', list: ['zzz', 'bad sym', 'ZZZ'] }, periods: [1] }, { wait: async () => {} })
+    expect(asked).toEqual(['ZZZ'])
+    expect(r).toMatchObject({ mode: 'instead', extra: ['ZZZ'], symbols: 1, counts: false })
+    const [p] = await s.auto.runTests({ bots: [MID], symbols: { mode: 'plus', list: ['YYY'] }, periods: [1] }, { wait: async () => {} })
+    expect(asked.slice(1).sort()).toEqual(['AAA', 'YYY'])
+    expect(p).toMatchObject({ mode: 'plus', symbols: 2 })
+  })
+
+  it("unsaved numbers run as an extra row, kept in range, and never count towards going live", async () => {
+    const s = setup({ lists: { 'a-mid': ['AAA'] } })
+    history(s, async () => [])
+    s.clock.t = ET(17)
+    const rows = await s.auto.runTests({ bots: [], draft: { bot: MID, params: { range: 999, volMult: 2 } }, symbols: OWN, periods: [20] }, { wait: async () => {} })
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ bot: MID, draft: true, counts: false, params: { range: 60, volMult: 2 } })
+    expect(s.db.autoBacktest(MID)).toBeUndefined()
+  })
+
+  it('says what is missing from the request', () => {
+    const s = setup()
+    const err = (spec: unknown) => {
+      try {
+        s.auto.checkTests(spec)
+        return null
+      } catch (e) {
+        return [(e as { status?: number }).status, (e as Error).message]
+      }
+    }
+    expect(err({ bots: [], symbols: OWN, periods: [1] })).toEqual([400, 'Pick at least one bot to test'])
+    expect(err({ bots: ['nope'], symbols: OWN, periods: [1] })).toEqual([400, 'Unknown auto-bot: nope'])
+    expect(err({ bots: [MID], symbols: OWN, periods: [2, 40] })).toEqual([400, 'Pick at least one period'])
+    expect(err({ bots: [MID], symbols: { mode: 'instead', list: [] }, periods: [1] })).toEqual([400, 'Type the symbols to test'])
+    expect(err({ bots: [MID], symbols: { mode: 'x' }, periods: [1] })).toEqual([400, 'Pick where the symbols come from'])
+    expect(s.auto.checkTests({ bots: [MID, MID], symbols: OWN, periods: [20, 1, 1] })).toEqual({ bots: [MID], draft: null, symbols: { mode: 'own', list: [] }, periods: [1, 20] })
+  })
+
+  it('a failed batch is shown until one succeeds, and nothing is stored', async () => {
+    const s = setup({ lists: { 'a-mid': ['AAA'] } })
+    history(s, async () => {
+      throw new Error('No market data permissions')
+    })
+    s.clock.t = ET(17)
+    await expect(s.auto.runTests({ bots: [MID], symbols: OWN, periods: [1] }, { wait: async () => {} })).rejects.toThrow('TWS sent no 1-minute history (1 of 1 requests failed: No market data permissions)')
+    expect(s.auto.testError()).toMatchObject({ at: ET(17), msg: expect.stringContaining('No market data permissions') })
+    expect(s.db.listAutoTests()).toEqual([])
+    history(s, async () => [])
+    await s.auto.runTests({ bots: [MID], symbols: OWN, periods: [1] }, { wait: async () => {} })
+    expect(s.auto.testError()).toBeNull()
+  })
+})
+
+describe('auto tests: storage', () => {
+  it('a batch is deleted whole; bars before a day are dropped', async () => {
+    const s = setup({ lists: { 'a-mid': ['AAA'] } })
+    history(s, async () => [])
+    s.clock.t = ET(17)
+    const [a] = await s.auto.runTests({ bots: [MID], symbols: OWN, periods: [1, 3] }, { wait: async () => {} })
+    const [b] = await s.auto.runTests({ bots: [MID], symbols: OWN, periods: [1] }, { wait: async () => {} })
+    expect(s.db.deleteAutoTestBatch(a.batch)).toBe(2)
+    expect(s.db.listAutoTests().map((r) => r.id)).toEqual([b.id])
+    s.db.pruneAutoBars(NOV30)
+    expect(s.db.autoBars('AAA', '2026-11-27')).toBeUndefined()
+    expect(s.db.autoBars('AAA', NOV30)).toEqual([])
   })
 })
 

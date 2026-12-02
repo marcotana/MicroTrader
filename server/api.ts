@@ -103,8 +103,8 @@ export function createApi(root: string) {
         const r = db.autoBacktest(id)
         return r ? [[id, r]] : []
       })),
-      autoBacktesting: auto.backtestProgress(),
-      autoBacktestErrors: auto.backtestErrors(),
+      autoTesting: auto.testProgress(),
+      autoTestError: auto.testError(),
       portfolio: engine.portfolio(),
       ownWatch: engine.ownWatch(),
       unprotected: engine.unprotected(),
@@ -253,10 +253,25 @@ export function createApi(root: string) {
       await auto.haltAll('Stopped from the Auto tab')
       return send(res, 200, state())
     }
+    // Auto-bot tests: a batch of bots × periods on 1-minute history. Reading history takes minutes (IBKR pacing), so a
+    // batch runs on after the answer; the page follows it through autoTesting in the state.
+    if (path === '/auto/tests' && m === 'GET') return send(res, 200, { rows: db.listAutoTests() })
+    if (path === '/auto/tests' && m === 'POST') {
+      if (auto.testProgress()) return send(res, 409, { error: 'A test is already running' })
+      const spec = auto.checkTests(b)
+      void auto.runTests(spec).catch((e) => db.log('error', `Auto test: ${(e as Error).message}`))
+      return send(res, 200, state())
+    }
+    const atd = path.match(/^\/auto\/tests\/([0-9a-f-]{36})$/)
+    if (atd && m === 'GET') {
+      const d = db.autoTestDetail(atd[1])
+      return d ? send(res, 200, d) : send(res, 404, { error: 'No such test' })
+    }
+    const atb = path.match(/^\/auto\/tests\/batch\/([0-9a-f-]{36})$/)
+    if (atb && m === 'DELETE') return send(res, 200, { deleted: db.deleteAutoTestBatch(atb[1]) })
     const ab = path.match(/^\/auto\/backtest\/([a-z0-9-]{1,40})$/)
     if (ab && m === 'POST') {
-      // It takes minutes (IBKR pacing), so it runs on; the page follows it through autoBacktesting in the state.
-      if (auto.backtestProgress()) return send(res, 409, { error: 'A backtest is already running' })
+      if (auto.testProgress()) return send(res, 409, { error: 'A test is already running' })
       if (!engine.getSettings().auto.bots[ab[1]]) return send(res, 400, { error: 'Unknown auto-bot' })
       void auto.backtest(ab[1]).catch((e) => db.log('error', `Auto backtest: ${(e as Error).message}`))
       return send(res, 200, state())

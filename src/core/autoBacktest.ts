@@ -13,21 +13,107 @@ export interface AutoBacktestResult {
   worstDay: number
 }
 
+/** Why a replayed trade was sold: its stop, its target, the hold limit, the 3:55 pm close-out, or the data ending. */
+export type AutoTestExit = 'stop' | 'target' | 'hold' | 'close' | 'end'
+export interface AutoTestTrade {
+  symbol: string
+  day: string
+  /** The signal bar's time (the buy) and the bar it was sold on */
+  t: number
+  tOut: number
+  buy: number
+  sell: number
+  shares: number
+  /** After fees */
+  net: number
+  exit: AutoTestExit
+}
+export interface AutoBacktestDetail extends AutoBacktestResult {
+  /** In time order */
+  tradeList: AutoTestTrade[]
+  /** Days that traded, oldest first */
+  days: { day: string; net: number; trades: number }[]
+  /** The largest drop from a high in the running total after fees, in dollars (0 when it never fell) */
+  maxDrawdown: number
+  /** The stocks' own average change over the trading window (9:35 to 3:45), in percent; null with no bars */
+  buyHold: number | null
+}
+/** One symbol's 1-minute bars for one day, oldest first. */
+export interface AutoTestRun {
+  symbol: string
+  day: string
+  bars: Bar[]
+}
+
+/** Where a test takes its symbols from: each bot's own list for each day, these instead, or its own plus these. */
+export type AutoTestSymbols = 'own' | 'instead' | 'plus'
+/** The periods a test can cover, in trading days back from yesterday. */
+export const AUTO_TEST_PERIODS = [1, 3, 5, 10, 20] as const
+/** Extra symbols a test can add, at most. */
+export const AUTO_TEST_MAX_SYMBOLS = 30
+/** One run of a test batch: one bot's numbers over one period, as stored and listed. */
+export interface AutoTestRow {
+  id: string
+  batch: string
+  at: number
+  bot: string
+  botName: string
+  strategy: string
+  list: AutoListId
+  /** Run with the unsaved numbers from the bot's card */
+  draft: boolean
+  params: Record<string, number>
+  period: number
+  /** The first and last day replayed */
+  from: string
+  to: string
+  mode: AutoTestSymbols
+  extra: string[]
+  /** Distinct symbols replayed */
+  symbols: number
+  net: number
+  gross: number
+  fees: number
+  trades: number
+  wins: number
+  worstDay: number
+  maxDrawdown: number
+  buyHold: number | null
+  /** Money in auto positions at once when it ran: the % column is the net against it */
+  budget: number
+  /** Days of a scanner list that had none saved, so today's was used */
+  fallbackDays: number
+  /** History requests TWS refused: those symbol-weeks are missing */
+  missing: number
+  /** It counted towards going live (20 days, saved numbers, own list) */
+  counts: boolean
+}
+export type AutoTestDetail = Pick<AutoBacktestDetail, 'tradeList' | 'days'>
+
 const CLOSE_ALL_MIN = 15 * 60 + 55
 
+/** The totals only, for callers that have plain days of bars. */
+export function backtestAuto(barsByDay: Bar[][], s: AutoStrategy, p: Record<string, number>, a: AutoSettings, list: AutoListId): AutoBacktestResult {
+  const { net, gross, fees, trades, wins, worstDay } = backtestAutoDetail(barsByDay.map((bars) => ({ symbol: '', day: '', bars })), s, p, a, list)
+  return { net, gross, fees, trades, wins, worstDay }
+}
+
 /**
- * Replays one auto-bot over days of 1-minute bars (each day one symbol's bars, oldest first), one position at a time.
+ * Replays one auto-bot over symbol-days of 1-minute bars, one position at a time per symbol-day.
  * The spread is taken as half the list's spread limit: buys fill at the signal bar's close plus half of it, market
  * sells (stop, hold limit, 3:55 pm) at the price minus half of it, and the target fills at the target. When a bar
  * touches both the stop and the target, the stop is assumed. Sizes and the fee check are the live ones.
  */
-export function backtestAuto(barsByDay: Bar[][], s: AutoStrategy, p: Record<string, number>, a: AutoSettings, list: AutoListId): AutoBacktestResult {
-  const out: AutoBacktestResult = { net: 0, gross: 0, fees: 0, trades: 0, wins: 0, worstDay: 0 }
-  let worst = Infinity
+export function backtestAutoDetail(runs: AutoTestRun[], s: AutoStrategy, p: Record<string, number>, a: AutoSettings, list: AutoListId): AutoBacktestDetail {
+  const out: AutoBacktestDetail = { net: 0, gross: 0, fees: 0, trades: 0, wins: 0, worstDay: 0, tradeList: [], days: [], maxDrawdown: 0, buyHold: null }
   const params = { ...s.defaults, ...p }
-  for (const bars of barsByDay) {
-    let dayNet = 0
-    let traded = false
+  // Days are keyed by the run's day; plain runs (no day) are each their own day.
+  const byDay = new Map<string, { net: number; trades: number }>()
+  const changes: number[] = []
+  runs.forEach(({ symbol, day, bars }, k) => {
+    const dayKey = day || `#${k}`
+    const inWindow = bars.filter((b) => et(b.t).min >= AUTO_FROM_MIN && et(b.t).min < AUTO_UNTIL_MIN)
+    if (inWindow.length && inWindow[0].o > 0) changes.push((inWindow[inWindow.length - 1].c / inWindow[0].o - 1) * 100)
     for (let i = 0; i < bars.length; i++) {
       const min = et(bars[i].t).min
       if (min < AUTO_FROM_MIN || min >= AUTO_UNTIL_MIN) continue
@@ -38,12 +124,14 @@ export function backtestAuto(barsByDay: Bar[][], s: AutoStrategy, p: Record<stri
       const check = entryCheck({ ...sig, bid: bars[i].c - half, ask: buy, list }, a.limits.maxTotal, a, 1)
       if (!check.ok) continue
       let sell: number | null = null
+      let exit: AutoTestExit = 'end'
       let j = i + 1
       for (; j < bars.length; j++) {
         const b = bars[j]
-        if (b.l <= sig.stop) sell = sig.stop - half
-        else if (b.h >= sig.target) sell = sig.target
-        else if (b.t - bars[i].t >= a.limits.holdMin * 60_000 || et(b.t).min >= CLOSE_ALL_MIN) sell = b.c - half
+        if (b.l <= sig.stop) [sell, exit] = [sig.stop - half, 'stop']
+        else if (b.h >= sig.target) [sell, exit] = [sig.target, 'target']
+        else if (et(b.t).min >= CLOSE_ALL_MIN) [sell, exit] = [b.c - half, 'close']
+        else if (b.t - bars[i].t >= a.limits.holdMin * 60_000) [sell, exit] = [b.c - half, 'hold']
         if (sell != null) break
       }
       // Data ended with the trade open: sold at the last close.
@@ -53,17 +141,28 @@ export function backtestAuto(barsByDay: Bar[][], s: AutoStrategy, p: Record<stri
       }
       const gross = (sell - buy) * check.shares
       const fees = roundTrip(check.shares, buy, sell, a.fees)
+      const net = gross - fees
       out.gross += gross
       out.fees += fees
-      out.net += gross - fees
+      out.net += net
       out.trades++
-      if (gross - fees > 0) out.wins++
-      dayNet += gross - fees
-      traded = true
+      if (net > 0) out.wins++
+      out.tradeList.push({ symbol, day, t: bars[i].t, tOut: bars[j].t, buy, sell, shares: check.shares, net, exit })
+      const d = byDay.get(dayKey) ?? { net: 0, trades: 0 }
+      byDay.set(dayKey, { net: d.net + net, trades: d.trades + 1 })
       i = j
     }
-    if (traded) worst = Math.min(worst, dayNet)
+  })
+  out.tradeList.sort((x, y) => x.t - y.t)
+  out.days = [...byDay].map(([day, d]) => ({ day, ...d })).sort((x, y) => (x.day < y.day ? -1 : x.day > y.day ? 1 : 0))
+  out.worstDay = out.days.length ? Math.min(...out.days.map((d) => d.net)) : 0
+  let total = 0
+  let high = 0
+  for (const t of out.tradeList) {
+    total += t.net
+    high = Math.max(high, total)
+    out.maxDrawdown = Math.max(out.maxDrawdown, high - total)
   }
-  out.worstDay = Number.isFinite(worst) ? worst : 0
+  out.buyHold = changes.length ? changes.reduce((n, c) => n + c, 0) / changes.length : null
   return out
 }

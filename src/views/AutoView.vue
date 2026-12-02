@@ -1,8 +1,9 @@
 <script setup lang="ts">
-// The auto-bots: what they are doing now, their cards, their own limits and fees, and 1-minute backtests.
+// The auto-bots: what they are doing now, their cards, their own limits and fees, and tests on 1-minute history.
 import { computed, reactive, ref } from 'vue'
 import { app, call, refresh, signed, time, usd } from '../api'
 import { ALL_AUTO_LISTS, AUTO_LIMIT_RANGES, AUTO_LIST_LABEL, AUTO_LIST_MAX, AUTO_LISTS, autoStrategyInfo, type AutoLimits, type AutoListId } from '../core/auto'
+import AutoTestPanel from '../components/AutoTestPanel.vue'
 import CapBar from '../components/CapBar.vue'
 import SubTabs from '../components/SubTabs.vue'
 
@@ -16,7 +17,7 @@ const SUBS = [
   { id: 'bots', label: 'Bots' },
   { id: 'lists', label: 'Lists' },
   { id: 'limits', label: 'Limits' },
-  { id: 'backtest', label: 'Backtest' },
+  { id: 'backtest', label: 'Test' },
 ]
 const panel = (id: string) => ({ id: `panel-${id}`, role: 'tabpanel', 'aria-labelledby': `tab-${id}` })
 
@@ -108,7 +109,6 @@ async function saveLists() {
     }
   }
 }
-const winRate = (r: { trades: number; wins: number }) => (r.trades ? `${Math.round((r.wins / r.trades) * 100)}%` : '–')
 
 // ---- Limits
 const LIMIT_LABEL: Record<keyof AutoLimits, [string, string]> = {
@@ -132,9 +132,6 @@ async function setLive(on: boolean) {
   if (await send('POST', '/auto/live', { on, confirm: phrase.value }, on ? 'Auto-bots may now trade the live account.' : 'Auto-bots are paper only again.')) phrase.value = ''
 }
 
-// ---- Backtest
-const running = computed(() => s.value.autoBacktesting)
-const runBacktest = (id: string) => send('POST', `/auto/backtest/${id}`, {}, `Backtest of ${botNameOf(id)} started. It reads 1-minute history 10 s apart, so it takes a few minutes.`)
 </script>
 
 <template>
@@ -233,7 +230,7 @@ const runBacktest = (id: string) => send('POST', `/auto/backtest/${id}`, {}, `Ba
         <p class="small muted">
           Last backtest:
           <template v-if="bt(String(id))">{{ signed(bt(String(id)).net) }} after fees, {{ bt(String(id)).trades }} trades, {{ time(bt(String(id)).at) }}</template>
-          <template v-else>none yet</template>
+          <template v-else>none yet. Run a 20-day test of its saved numbers under Test.</template>
         </p>
         <div class="bar">
           <button class="btn" :class="{ 'btn--primary': !b.enabled }" :disabled="busy" @click="saveBot(String(id), !b.enabled)">{{ b.enabled ? 'Switch off' : 'Switch on' }}</button>
@@ -326,40 +323,7 @@ const runBacktest = (id: string) => send('POST', `/auto/backtest/${id}`, {}, `Ba
   </div>
 
   <div v-show="props.sub === 'backtest'" v-bind="panel('backtest')" class="panel">
-    <section class="card stack">
-      <h2>1-minute backtests</h2>
-      <p class="small muted">
-        The last 20 weekdays of 1-minute bars from TWS, on each day's saved list. Fees and half the list's spread limit
-        are taken off. TWS must be connected; the history is read 10 s apart, so a run takes a few minutes.
-      </p>
-      <p v-if="running" class="note small" role="status">Running {{ botNameOf(running.bot) }}: {{ running.done }} of {{ running.total }} history requests.</p>
-      <div class="scroll">
-        <table class="num">
-          <thead><tr><th>Bot</th><th>Net</th><th>Gross</th><th>Fees</th><th>Trades</th><th>Win rate</th><th>Worst day</th><th>Run</th><th></th></tr></thead>
-          <tbody>
-            <template v-for="(b, id) in a.bots" :key="id">
-            <tr>
-              <td>{{ b.name }}</td>
-              <template v-if="bt(String(id))">
-                <td :class="bt(String(id)).net > 0 ? 'up' : bt(String(id)).net < 0 ? 'down' : ''">{{ signed(bt(String(id)).net) }}</td>
-                <td>{{ signed(bt(String(id)).gross) }}</td>
-                <td>{{ usd(bt(String(id)).fees) }}</td>
-                <td>{{ bt(String(id)).trades }}</td>
-                <td>{{ winRate(bt(String(id))) }}</td>
-                <td>{{ signed(bt(String(id)).worstDay) }}</td>
-                <td class="muted">{{ time(bt(String(id)).at) }}<template v-if="bt(String(id)).fallbackDays"> · {{ bt(String(id)).fallbackDays }} days used today's list</template></td>
-              </template>
-              <td v-else colspan="7" class="muted">Not run yet</td>
-              <td><button class="btn btn--sm" :disabled="busy || !!running || s.ib.status !== 'connected'" @click="runBacktest(String(id))">Run</button></td>
-            </tr>
-            <tr v-if="s.autoBacktestErrors?.[String(id)]" class="bt-err">
-              <td colspan="9"><p class="note note--bad small" role="alert">Last run failed ({{ time(s.autoBacktestErrors[String(id)].at) }}): {{ s.autoBacktestErrors[String(id)].msg }}<template v-if="bt(String(id))">. The result above is from an earlier run.</template></p></td>
-            </tr>
-            </template>
-          </tbody>
-        </table>
-      </div>
-    </section>
+    <AutoTestPanel :drafts="drafts" />
   </div>
 </template>
 

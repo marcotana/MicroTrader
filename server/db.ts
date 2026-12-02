@@ -6,6 +6,8 @@ import { et } from '../src/core/indicators.ts'
 import type { Fill } from '../src/core/pnl.ts'
 import type { Outlook } from '../src/core/news.ts'
 import type { BtStats } from '../src/core/backtest.ts'
+import type { AutoTestDetail, AutoTestRow } from '../src/core/autoBacktest.ts'
+import type { Bar } from '../src/core/types.ts'
 
 /** Settings, groups, proposals, trades and the activity log, in data/microtrader.db (not in git). */
 
@@ -112,6 +114,9 @@ export const MIGRATIONS = [
    CREATE TABLE auto_lists (day TEXT NOT NULL, list TEXT NOT NULL, symbols TEXT NOT NULL, PRIMARY KEY (day, list));
    CREATE TABLE auto_backtests (bot TEXT PRIMARY KEY, at INTEGER NOT NULL, net REAL NOT NULL, gross REAL NOT NULL, fees REAL NOT NULL, trades INTEGER NOT NULL, wins INTEGER NOT NULL, worst_day REAL NOT NULL, fallback_days INTEGER NOT NULL);`,
   `ALTER TABLE proposals ADD COLUMN kind TEXT NOT NULL DEFAULT 'buy';`,
+  `CREATE TABLE auto_bars (symbol TEXT NOT NULL, day TEXT NOT NULL, bars TEXT NOT NULL, PRIMARY KEY (symbol, day));
+   CREATE TABLE auto_tests (id TEXT PRIMARY KEY, batch TEXT NOT NULL, at INTEGER NOT NULL, row TEXT NOT NULL, detail TEXT NOT NULL);
+   CREATE INDEX auto_tests_at ON auto_tests (at);`,
 ]
 
 type Raw = Record<string, unknown>
@@ -370,6 +375,33 @@ export function openDb(path: string) {
     autoBacktest(bot: string): AutoBacktestRow | undefined {
       const r = db.prepare('SELECT * FROM auto_backtests WHERE bot = ?').get(bot) as Raw | undefined
       return r && { bot: String(r.bot), at: Number(r.at), net: Number(r.net), gross: Number(r.gross), fees: Number(r.fees), trades: Number(r.trades), wins: Number(r.wins), worstDay: Number(r.worst_day), fallbackDays: Number(r.fallback_days) }
+    },
+    /** A finished day's 1-minute bars for one symbol, kept so tests don't ask TWS again ([] when it had none). */
+    putAutoBars(symbol: string, day: string, bars: Bar[]) {
+      db.prepare('INSERT OR REPLACE INTO auto_bars (symbol, day, bars) VALUES (?, ?, ?)').run(symbol, day, JSON.stringify(bars))
+    },
+    autoBars(symbol: string, day: string): Bar[] | undefined {
+      const r = db.prepare('SELECT bars FROM auto_bars WHERE symbol = ? AND day = ?').get(symbol, day) as Raw | undefined
+      return r && JSON.parse(String(r.bars))
+    },
+    pruneAutoBars(beforeDay: string) {
+      db.prepare('DELETE FROM auto_bars WHERE day < ?').run(beforeDay)
+    },
+    /** One run of an auto-bot test; the newest 300 are kept. */
+    addAutoTest(r: AutoTestRow, detail: AutoTestDetail) {
+      db.prepare('INSERT INTO auto_tests (id, batch, at, row, detail) VALUES (?, ?, ?, ?, ?)').run(r.id, r.batch, r.at, JSON.stringify(r), JSON.stringify(detail))
+      db.prepare('DELETE FROM auto_tests WHERE id NOT IN (SELECT id FROM auto_tests ORDER BY at DESC LIMIT 300)').run()
+    },
+    /** The newest first. */
+    listAutoTests(limit = 300): AutoTestRow[] {
+      return (db.prepare('SELECT row FROM auto_tests ORDER BY at DESC, rowid LIMIT ?').all(limit) as Raw[]).map((r) => JSON.parse(String(r.row)))
+    },
+    autoTestDetail(id: string): AutoTestDetail | null {
+      const r = db.prepare('SELECT detail FROM auto_tests WHERE id = ?').get(id) as Raw | undefined
+      return r ? JSON.parse(String(r.detail)) : null
+    },
+    deleteAutoTestBatch(batch: string): number {
+      return Number(db.prepare('DELETE FROM auto_tests WHERE batch = ?').run(batch).changes)
     },
     updateTrade(id: string, f: Partial<Pick<TradeRow, 'status' | 'exitNote' | 'closedAt' | 'timeExitSent' | 'exitSentAt' | 'shares' | 'orderIds' | 'stop' | 'target'>>) {
       const cur = db.prepare('SELECT * FROM trades WHERE id = ?').get(id) as Raw | undefined
