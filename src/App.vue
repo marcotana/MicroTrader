@@ -16,6 +16,7 @@ import SettingsView from './views/SettingsView.vue'
 
 const tabs = [
   { id: 'dash', label: 'Dashboard' },
+  { id: 'portfolio', label: 'Portfolio' },
   { id: 'proposals', label: 'Proposals' },
   { id: 'auto', label: 'Auto' },
   { id: 'bots', label: 'Bots' },
@@ -24,7 +25,6 @@ const tabs = [
   { id: 'news', label: 'News' },
   { id: 'advisor', label: 'Advisor' },
   { id: 'trades', label: 'Trades & log' },
-  { id: 'portfolio', label: 'Portfolio' },
   { id: 'settings', label: 'Settings' },
 ] as const
 // The page and sub-tab live in the location hash (#settings/rules), so reload and Back return to them.

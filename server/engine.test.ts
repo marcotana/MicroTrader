@@ -1514,3 +1514,130 @@ describe('daily lists schedule', () => {
     expect(dailyListsDue({ open: true, min: at(14, 56), day: 'D' }, '', true)).toBe('D:2')
   })
 })
+
+describe('engine: halts, delistings and mergers', () => {
+  const NOW = Date.parse('2026-12-02T16:00:00Z')
+  const ID = 'beef0001-0000-4000-8000-000000000000'
+  const tr = (f: Partial<TradeRow> = {}): TradeRow => ({ id: ID, symbol: 'TECH', bot: 'rsi2', strategy: 'rsi2', style: 'swing', shares: 7, limit: 50, stop: 47, target: 56, orderIds: [1, 2, 3], openedAt: NOW - 2 * 864e5, day: '2026-11-30', status: 'open', exitNote: null, closedAt: null, timeExitSent: false, account: 'DU1', mode: 'approval', ...f })
+  const order = (orderId: number, status: string, f: Record<string, unknown> = {}) => ({ orderId, parentId: 1, symbol: 'TECH', action: 'SELL', type: orderId === 3 ? 'STP' : 'LMT', qty: 7, limit: null, stop: null, status, filled: 0, avgFill: null, ref: 'mt:beef0001', ...f })
+  const position = (symbol: string, shares: number, marketPrice: number | null = 51) => ({ symbol, shares, avgCost: 50, marketPrice, marketValue: marketPrice == null ? null : shares * marketPrice, unrealized: marketPrice == null ? null : shares * (marketPrice - 50) })
+  function setup(trade: TradeRow | null, orders: unknown[], positions: unknown[]) {
+    const db = openDb(':memory:')
+    if (trade) db.addTrade(trade)
+    const ib = fakeIb({ connected: true })
+    const placed: unknown[] = []
+    const cancelled: number[] = []
+    Object.assign(ib.state, { account: 'DU1', synced: true, orders, positions })
+    Object.assign(ib, { placeOcaExit: async (x: unknown) => (placed.push(x), [41, 42]), cancel: (id: number) => void cancelled.push(id) })
+    return { db, ib, placed, cancelled, e: realEngine(db, ib) }
+  }
+  const warnings = (db: ReturnType<typeof openDb>) => db.listLog(200).map((l) => l.msg).filter((m) => m.includes('no stop or target'))
+
+  it('flags an open trade whose stop and target TWS cancelled, after a minute, with one warning', () => {
+    const { db, e } = setup(tr(), [order(2, 'Cancelled'), order(3, 'Cancelled')], [position('TECH', 7)])
+    e.syncTrades(NOW)
+    expect(e.unprotected()).toEqual([])
+    e.syncTrades(NOW + 61_000)
+    e.syncTrades(NOW + 120_000)
+    expect(e.unprotected()).toEqual([{ id: ID, symbol: 'TECH', label: 'Oversold snap-back (RSI 2)', shares: 7, stop: 47, target: 56 }])
+    expect(warnings(db)).toHaveLength(1)
+    expect(db.listTrades()[0].status).toBe('open')
+  })
+
+  it('does not flag a trade whose stop and target still work, or one being sold', () => {
+    const a = setup(tr(), [order(2, 'Submitted'), order(3, 'PreSubmitted')], [position('TECH', 7)])
+    a.e.syncTrades(NOW)
+    a.e.syncTrades(NOW + 61_000)
+    expect(a.e.unprotected()).toEqual([])
+    const b = setup(tr({ timeExitSent: true, exitNote: 'Held 5 days' }), [], [position('TECH', 7)])
+    b.e.syncTrades(NOW)
+    b.e.syncTrades(NOW + 61_000)
+    expect(b.e.unprotected()).toEqual([])
+  })
+
+  it('protect again sends a stop and target under the trade reference and clears the flag', async () => {
+    const { db, e, placed } = setup(tr(), [], [position('TECH', 7)])
+    e.syncTrades(NOW)
+    e.syncTrades(NOW + 61_000)
+    await expect(e.protectTrade(ID, { stop: 52, target: 56 })).rejects.toThrow(/below the price/)
+    await expect(e.protectTrade(ID, { stop: 47, target: 50 })).rejects.toThrow(/above the price/)
+    expect(await e.protectTrade(ID, { stop: 47.5, target: 56 })).toEqual({ orderIds: [41, 42] })
+    expect(placed).toEqual([{ symbol: 'TECH', shares: 7, stop: 47.5, target: 56, ref: 'mt:beef0001' }])
+    expect(db.listTrades()[0]).toMatchObject({ orderIds: [1, 42, 41], stop: 47.5, target: 56 })
+    expect(e.unprotected()).toEqual([])
+  })
+
+  it('protect again works without a price (a halted stock) as long as the stop is below the target', async () => {
+    const { e } = setup(tr(), [], [position('TECH', 7, null)])
+    await expect(e.protectTrade(ID, { stop: 56, target: 47 })).rejects.toThrow(/below the target/)
+    expect(await e.protectTrade(ID, { stop: 47, target: 56 })).toEqual({ orderIds: [41, 42] })
+  })
+
+  it('closes a trade whose shares left with no sale, after a minute, with a note that says so', () => {
+    const { db, e } = setup(tr(), [], [])
+    e.syncTrades(NOW)
+    expect(db.listTrades()[0].status).toBe('open')
+    e.syncTrades(NOW + 61_000)
+    expect(db.listTrades()[0]).toMatchObject({ status: 'closed', exitNote: 'Shares left the account with no sale recorded (a merger or other corporate action?)' })
+  })
+
+  it('a stop that filled still closes the trade at once with the usual note', () => {
+    const { db, e } = setup(tr(), [order(2, 'Cancelled'), order(3, 'Filled')], [])
+    e.syncTrades(NOW)
+    expect(db.listTrades()[0]).toMatchObject({ status: 'closed', exitNote: 'Stop or target filled' })
+  })
+
+  it('names the symbol that appeared without a buy as the likely new stock', () => {
+    const { db, ib, e } = setup(tr(), [], [position('TECH', 7), position('AAPL', 3)])
+    e.syncTrades(NOW)
+    ib.state.positions = [position('AAPL', 3), position('NEWCO', 4)] as Ib['state']['positions']
+    e.syncTrades(NOW + 1000)
+    e.syncTrades(NOW + 62_000)
+    expect(db.listTrades()[0].exitNote).toBe('Shares left the account with no sale recorded (a merger or other corporate action?) Likely became NEWCO.')
+    expect(db.listLog(200).map((l) => l.msg)).toContain('TECH likely became NEWCO (a merger?): its shares left with no sale and NEWCO appeared without a buy. It shows as yours in the Portfolio.')
+  })
+
+  it('links a new stock that arrives days after the old one left, but not one you bought', () => {
+    const { db, ib, e } = setup(tr(), [], [position('TECH', 7)])
+    e.syncTrades(NOW)
+    ib.state.positions = []
+    e.syncTrades(NOW + 1000)
+    e.syncTrades(NOW + 62_000)
+    ib.state.positions = [position('BOUGHT', 5)] as Ib['state']['positions']
+    ib.state.orders = [{ ...order(9, 'Filled'), symbol: 'BOUGHT', action: 'BUY', filled: 5, ref: '' }] as Ib['state']['orders']
+    e.syncTrades(NOW + 2 * 864e5)
+    expect(db.listTrades()[0].exitNote).not.toMatch(/Likely/)
+    ib.state.positions = [position('BOUGHT', 5), position('NEWCO', 4)] as Ib['state']['positions']
+    e.syncTrades(NOW + 3 * 864e5)
+    expect(db.listTrades()[0].exitNote).toMatch(/Likely became NEWCO\.$/)
+  })
+
+  it('flags your shares when the stop and target you had on them stop working; dismiss or cancel from the app clears it', () => {
+    const own = (orderId: number, status: string) => order(orderId, status, { ref: 'mt:own:TECH' })
+    const { ib, e } = setup(null, [own(21, 'Submitted'), own(22, 'Submitted')], [position('TECH', 7)])
+    e.syncTrades(NOW)
+    expect(e.ownUnprotected()).toEqual([])
+    ib.state.orders = [own(21, 'Cancelled'), own(22, 'Cancelled')] as Ib['state']['orders']
+    e.syncTrades(NOW + 1000)
+    expect(e.ownUnprotected()).toEqual(['TECH'])
+    e.dismissOwn('TECH')
+    expect(e.ownUnprotected()).toEqual([])
+
+    ib.state.orders = [own(23, 'Submitted')] as Ib['state']['orders']
+    e.syncTrades(NOW + 2000)
+    e.cancelOwnOrder(23)
+    ib.state.orders = [own(23, 'Cancelled')] as Ib['state']['orders']
+    e.syncTrades(NOW + 3000)
+    expect(e.ownUnprotected()).toEqual([])
+  })
+
+  it('does not flag your shares when their stop filled', () => {
+    const own = (orderId: number, status: string) => order(orderId, status, { ref: 'mt:own:TECH' })
+    const { ib, e } = setup(null, [own(21, 'Submitted')], [position('TECH', 7)])
+    e.syncTrades(NOW)
+    ib.state.orders = [own(21, 'Filled')] as Ib['state']['orders']
+    ib.state.positions = [position('TECH', 2)] as Ib['state']['positions']
+    e.syncTrades(NOW + 1000)
+    expect(e.ownUnprotected()).toEqual([])
+  })
+})

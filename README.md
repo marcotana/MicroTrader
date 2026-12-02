@@ -123,6 +123,14 @@ them at a time. The site refuses requests that don't come from this PC (IIS rule
     its exit rule on today's daily bar with your average cost as the entry and, when it fires, makes a sell proposal
     (once a day, open until the close). Nothing of yours is sold until you approve it; the sale is at market, at most
     the shares you still hold, and the kill switch doesn't block it.
+- Halts, delistings and mergers: TWS cancels open orders on a stock that is halted or delisted, or has a corporate
+  action pending. An open trade that holds shares with none of its sells working for a minute is flagged (one warning
+  in the log, a note on its Portfolio row) and can be protected again from there (`POST /api/trades/:id/protect`):
+  a new stop and target under the trade's own reference. Your own shares are flagged the same way when the sells of
+  yours last seen on them stop working without filling (`POST /api/own/dismiss` clears it). A trade whose shares leave
+  the account with no sale recorded is closed after a minute with that note and its P&L unknown. A stock that appears
+  without a buy within a week of that (or a day before) is named in the note as its likely successor, since the TWS
+  API doesn't report corporate actions; the new stock itself shows as yours, with IB's carried-over cost.
 - Results: `src/core/pnl.ts` turns fills into each trade's average entry and exit and its P&L after IBKR fixed
   commissions (what TWS reports, else $0.005 a share with a $1 minimum). Every minute the engine reads today's
   executions from TWS and keeps those whose order reference is the app's (`mt:<trade>`, `mt:<trade>:exit`,

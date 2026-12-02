@@ -40,7 +40,7 @@ type RuleState = Record<string, { key: string; sold: boolean; logged: boolean; c
 const ruleSig = (r: LossRule) => JSON.stringify({ ...r, on: true })
 import type { Bar, Strategy, Timeframe } from '../src/core/types.ts'
 import type { Db } from './db.ts'
-import type { Bracket, Ib, IbExecution } from './ib.ts'
+import type { Bracket, Ib, IbExecution, IbOrder } from './ib.ts'
 import { downloadIndexGroups } from './indexes.ts'
 import { portfolioRows, type PortfolioRow } from '../src/core/portfolio.ts'
 import { completed, mergeBars, withDividends, yahooBars, yahooDividends, type Dividend } from './yahoo.ts'
@@ -128,6 +128,16 @@ const REOPEN_WITHIN_MS = 3 * 864e5
 const ORPHAN_MS = 15_000
 /** The exit note of a trade sold by hand in TWS; its unreferenced sell fills are recorded against it. */
 export const SOLD_IN_TWS = 'Sold in TWS (outside the app)'
+/**
+ * How long an open trade may hold shares with no stop or target working before it is flagged (TWS cancels open orders
+ * when a stock is halted or delisted), and how long a trade's shares may be gone with no sale before it is closed as such.
+ */
+const UNPROTECTED_MS = 60_000
+/** The exit note of a trade whose shares left the account with no sale: a merger, a delisting, another corporate action. */
+export const LEFT_WITHOUT_SALE = 'Shares left the account with no sale recorded (a merger or other corporate action?)'
+/** How long after a trade's shares left a stock that appears without a buy is taken as its likely successor. */
+const SUCCESSOR_WITHIN_MS = 7 * 864e5
+const isWorking = (status: string) => !/Filled|Cancel|Inactive/i.test(status)
 const fail = (status: number, message: string) => Object.assign(new Error(message), { status })
 const clamp = (v: unknown, lo: number, hi: number, d: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d)
 
@@ -1046,6 +1056,7 @@ export function createEngine(
     // Until TWS has sent positions and orders, "no position" means "not sent yet": closing trades on it would be wrong.
     if (ib.state.status !== 'connected' || ib.state.synced === false) return 0
     let closed = 0
+    const heldNow = noteAppeared(now)
     reopenFilled(now)
     for (const t of db.activeTrades()) {
       // The auto engine follows its own entries (filled, partly filled or cancelled after 30 s).
@@ -1053,6 +1064,8 @@ export function createEngine(
       const held = ib.state.positions.find((p) => p.symbol === t.symbol && p.shares > 0)
       const mine = ib.state.orders.filter((o) => t.orderIds.includes(o.orderId))
       const live = mine.some((o) => !/Filled|Cancel|Inactive/i.test(o.status))
+      checkProtected(t, !!held, now)
+      if (held) goneSince.delete(t.id)
       // Sold by hand in TWS: the shares are gone but the stop and target still work, and would sell shares that aren't
       // there. A short wait first, since a filled stop or target can show before its partner's cancel does.
       if (t.status === 'open' && !held && live && !t.timeExitSent && t.exitNote !== SOLD_IN_TWS) {
@@ -1090,12 +1103,111 @@ export function createEngine(
         log('order', `${t.symbol} entry filled`)
       } else if (!held && !live) {
         const status = t.status === 'open' ? 'closed' : 'cancelled'
-        db.updateTrade(t.id, { status, closedAt: Date.now(), exitNote: t.exitNote ?? (status === 'closed' ? 'Stop or target filled' : 'Entry never filled') })
+        let note = t.exitNote ?? (status === 'closed' ? 'Stop or target filled' : 'Entry never filled')
+        // Gone with nothing sold: a merger or a delisting took the shares. A short wait first, for a fill on its way.
+        if (status === 'closed' && t.exitNote == null && !soldAny(t, mine)) {
+          const since = goneSince.get(t.id) ?? now
+          goneSince.set(t.id, since)
+          if (now - since < UNPROTECTED_MS) continue
+          goneSince.delete(t.id)
+          note = LEFT_WITHOUT_SALE
+          const w = corpWatch()
+          w.gone.push({ id: t.id, symbol: t.symbol, at: now })
+          db.putSetting(CORP_WATCH, w)
+          log('warn', `${t.symbol}: the trade's shares left the account with no sale recorded, so it is closed with its P&L unknown. A merger or delisting does this; the cash or the new stock arrives from IB.`)
+        }
+        db.updateTrade(t.id, { status, closedAt: Date.now(), exitNote: note })
         if (status === 'closed') closed++
         log('order', `${t.symbol} trade ${status}`)
       }
     }
+    linkSuccessors(heldNow, now)
+    syncOwnGuard()
     return closed
+  }
+
+  // ---- Halts, delistings and mergers: TWS cancels open orders on a halted stock, and a merger swaps the shares.
+  /** Trade id → when it was first seen holding shares with no stop or target working. */
+  const unprotectedSince = new Map<string, number>()
+  /** Trade id → when its shares were first seen gone with no sale. */
+  const goneSince = new Map<string, number>()
+  /** The symbols held at the last sync; null until the first one after a start. */
+  let prevHeld: Set<string> | null = null
+  const CORP_WATCH = 'corporateWatch'
+  type CorpWatch = { gone: { id: string; symbol: string; at: number }[]; appeared: { symbol: string; at: number }[] }
+  const corpWatch = (): CorpWatch => db.getSetting<CorpWatch>(CORP_WATCH) ?? { gone: [], appeared: [] }
+
+  /** Whether a trade sold anything: a sell of its own filled in TWS, or a sell fill recorded against it. */
+  function soldAny(t: TradeRow, mine: IbOrder[]) {
+    const ref = refOf(t)
+    if (mine.some((o) => o.action === 'SELL' && (/Filled/i.test(o.status) || o.filled > 0))) return true
+    if (ib.state.orders.some((o) => o.action === 'SELL' && (o.ref ?? '').startsWith(ref) && (/Filled/i.test(o.status) || o.filled > 0))) return true
+    return (db.fillsFor([t.id]).get(t.id) ?? []).some((f) => f.side === 'SELL')
+  }
+
+  /** An open trade holding shares with no sell of its own working is flagged after a minute, with one warning. */
+  function checkProtected(t: TradeRow, held: boolean, now: number) {
+    const ref = refOf(t)
+    const watch = t.status === 'open' && held && !t.timeExitSent && t.exitNote !== SOLD_IN_TWS && t.orderIds.length > 1
+    const guarded = ib.state.orders.some((o) => o.symbol === t.symbol && o.action === 'SELL' && isWorking(o.status) && (t.orderIds.includes(o.orderId) || (o.ref ?? '').startsWith(ref)))
+    if (!watch || guarded) {
+      unprotectedSince.delete(t.id)
+      return
+    }
+    const since = unprotectedSince.get(t.id)
+    if (since == null) unprotectedSince.set(t.id, now)
+    else if (now - since >= UNPROTECTED_MS && since > 0) {
+      unprotectedSince.set(t.id, -1) // flagged and warned
+      log('warn', `${t.symbol}: the trade holds shares but has no stop or target working any more. TWS cancels open orders when a stock is halted or delisted, or a corporate action is pending. Protect it again from the Portfolio when it trades.`)
+    }
+  }
+
+  /** Open trades flagged as holding shares with no stop or target working. */
+  function unprotected() {
+    return db
+      .activeTrades()
+      .filter((t) => unprotectedSince.get(t.id) === -1)
+      .map((t) => ({ id: t.id, symbol: t.symbol, label: nameOf(t.bot, t.mode), shares: t.shares, stop: t.stop, target: t.target }))
+  }
+
+  /** Symbols held now; ones that weren't at the last sync are noted as appeared, for linking a merger's new stock. */
+  function noteAppeared(now: number): Set<string> {
+    const heldNow = new Set(ib.state.positions.filter((p) => p.shares > 0).map((p) => p.symbol))
+    if (prevHeld) {
+      const fresh = [...heldNow].filter((x) => !prevHeld!.has(x))
+      if (fresh.length) {
+        const w = corpWatch()
+        w.appeared.push(...fresh.map((symbol) => ({ symbol, at: now })))
+        db.putSetting(CORP_WATCH, w)
+      }
+    }
+    prevHeld = heldNow
+    return heldNow
+  }
+
+  /**
+   * A trade whose shares left with no sale, and a stock that appeared without a buy within a week of it (or a day
+   * before): most likely the merger's new stock. The trade's note names it; the stock itself shows as yours.
+   */
+  function linkSuccessors(heldNow: Set<string>, now: number) {
+    const w = corpWatch()
+    if (!w.gone.length && !w.appeared.length) return
+    const active = new Set(db.activeTrades().map((t) => t.symbol))
+    const bought = (symbol: string) => ib.state.orders.some((o) => o.symbol === symbol && o.action === 'BUY' && (o.filled > 0 || /Filled/i.test(o.status)))
+    let changed = false
+    for (const g of [...w.gone]) {
+      const found = [...new Set(w.appeared.filter((a) => a.symbol !== g.symbol && a.at >= g.at - 864e5 && a.at <= g.at + SUCCESSOR_WITHIN_MS && heldNow.has(a.symbol) && !active.has(a.symbol) && !bought(a.symbol)).map((a) => a.symbol))]
+      if (!found.length) continue
+      const names = found.join(' or ')
+      db.updateTrade(g.id, { exitNote: `${LEFT_WITHOUT_SALE} Likely became ${names}.` })
+      log('info', `${g.symbol} likely became ${names} (a merger?): its shares left with no sale and ${found.join(', ')} appeared without a buy. It shows as yours in the Portfolio.`)
+      w.gone = w.gone.filter((x) => x !== g)
+      changed = true
+    }
+    const n = w.gone.length + w.appeared.length
+    w.gone = w.gone.filter((g) => now - g.at <= SUCCESSOR_WITHIN_MS)
+    w.appeared = w.appeared.filter((a) => now - a.at <= SUCCESSOR_WITHIN_MS + 864e5)
+    if (changed || w.gone.length + w.appeared.length !== n) db.putSetting(CORP_WATCH, w)
   }
 
   /** A trade marked cancelled in the last 3 days whose shares are held and whose own orders are still working, or whose entry fill was recorded. */
@@ -1475,11 +1587,72 @@ export function createEngine(
     return { orderIds }
   }
 
+  /**
+   * A new stop and target (one cancels the other, good until cancelled) for an open trade whose own were cancelled by
+   * TWS (a halt, a delisting): under the trade's reference, so their fills are recorded against it. With no price (a
+   * halted stock) only the stop below the target is checked; TWS checks the rest.
+   */
+  async function protectTrade(id: string, o: { stop: number; target: number }): Promise<{ orderIds: number[] }> {
+    if (ib.state.status !== 'connected') throw fail(409, 'Not connected to TWS')
+    if (ib.state.synced === false) throw fail(409, 'TWS has not sent positions yet; try again in a moment')
+    const t = db.activeTrades().find((x) => x.id === id && x.status === 'open')
+    if (!t) throw fail(404, 'No open trade with that id')
+    const held = ib.state.positions.find((p) => p.symbol === t.symbol && p.shares > 0)
+    if (!held) throw fail(409, `TWS shows no ${t.symbol} shares`)
+    const shares = Math.min(held.shares, t.shares)
+    const stop = Math.round(o.stop * 100) / 100
+    const target = Math.round(o.target * 100) / 100
+    if (!(stop > 0 && target > stop)) throw fail(400, 'The stop must be above 0 and below the target')
+    const price = held.marketPrice
+    if (price != null && !(stop < price)) throw fail(400, `The stop must be below the price ($${price.toFixed(2)})`)
+    if (price != null && !(target > price)) throw fail(400, `The target must be above the price ($${price.toFixed(2)})`)
+    const [stopId, takeId] = await ib.placeOcaExit({ symbol: t.symbol, shares, stop, target, ref: refOf(t) })
+    db.updateTrade(t.id, { orderIds: [t.orderIds[0] ?? 0, takeId, stopId], stop, target })
+    unprotectedSince.delete(t.id)
+    log('order', `${ib.state.paper ? 'PAPER' : 'LIVE'} ${t.symbol}: stop $${stop.toFixed(2)} and target $${target.toFixed(2)} placed again on ${shares} shares (orders ${stopId}, ${takeId})`)
+    return { orderIds: [stopId, takeId] }
+  }
+
+  // Your shares: the sells of yours last seen working on each stock, so their loss (a halt, a delisting) is noticed.
+  const OWN_GUARD = 'ownGuard'
+  const ownGuard = () => db.getSetting<Record<string, number[]>>(OWN_GUARD) ?? {}
+  /** Orders of yours cancelled from the app: their end is expected. */
+  const ownCancelled = new Set<number>()
+  function syncOwnGuard() {
+    const g = ownGuard()
+    const next: Record<string, number[]> = {}
+    for (const r of portfolio()) {
+      if (r.yours <= 0) continue
+      const ids = r.orders.filter((o) => o.owner === 'yours' && o.action === 'SELL' && !ownCancelled.has(o.orderId)).map((o) => o.orderId)
+      if (ids.length) next[r.symbol] = ids
+      else if (g[r.symbol]?.length) {
+        const before = g[r.symbol].filter((id) => !ownCancelled.has(id))
+        const filled = ib.state.orders.some((o) => before.includes(o.orderId) && (/Filled/i.test(o.status) || o.filled > 0))
+        if (before.length && !filled) next[r.symbol] = before
+      }
+    }
+    if (JSON.stringify(next) !== JSON.stringify(g)) db.putSetting(OWN_GUARD, next)
+  }
+  /** Stocks of yours whose stop or target stopped working without filling or being cancelled from the app. */
+  function ownUnprotected(): string[] {
+    const g = ownGuard()
+    return portfolio()
+      .filter((r) => r.yours > 0 && g[r.symbol]?.length && !r.orders.some((o) => o.owner === 'yours' && o.action === 'SELL'))
+      .map((r) => r.symbol)
+  }
+  function dismissOwn(symbol: string) {
+    const g = ownGuard()
+    if (!(symbol in g)) return
+    delete g[symbol]
+    db.putSetting(OWN_GUARD, g)
+  }
+
   /** Cancels a working order of yours (placed in TWS or from the app); the app's trade orders close with their trade. */
   function cancelOwnOrder(orderId: number) {
     const o = ib.state.orders.find((x) => x.orderId === orderId && !/Filled|Cancel|Inactive/i.test(x.status))
     if (!o) throw fail(404, 'No working order with that id')
     if (APP_REF.test(o.ref ?? '')) throw fail(409, "That is an app's order: close its trade instead (Trades, Close)")
+    ownCancelled.add(orderId)
     ib.cancel(orderId)
     log('order', `Cancelled your order ${orderId} (${o.action} ${o.qty} ${o.symbol})`)
   }
@@ -1611,6 +1784,6 @@ export function createEngine(
   /** When the scanner next runs on its own, epoch ms; null while it is off or trading is halted. */
   const nextScan = (now = Date.now()) => (settings.scanner && !settings.halted ? nextScanAt(now, settings.scanEveryMin, lastScanSlot) : null)
 
-  return { portfolio, ownShares, ownWatch, setOwnWatch, ownExits, protectOwn, cancelOwnOrder, closeOne, nextScan, poolDayPnl, timeExits, watchedSymbols, historyBars, reversalExits, rebuildTop, checkRules, updateSettings, limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
+  return { portfolio, unprotected, protectTrade, ownUnprotected, dismissOwn, ownShares, ownWatch, setOwnWatch, ownExits, protectOwn, cancelOwnOrder, closeOne, nextScan, poolDayPnl, timeExits, watchedSymbols, historyBars, reversalExits, rebuildTop, checkRules, updateSettings, limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
 }
 export type Engine = ReturnType<typeof createEngine>

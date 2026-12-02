@@ -120,6 +120,10 @@ export interface AppState {
   portfolio: PortfolioRow[]
   /** Your stocks a bot watches: symbol to bot id */
   ownWatch: Record<string, string>
+  /** Open trades holding shares with no stop or target working (TWS cancelled them: a halt, a delisting) */
+  unprotected: { id: string; symbol: string; label: string; shares: number; stop: number; target: number }[]
+  /** Stocks of yours whose stop and target stopped working without filling */
+  ownUnprotected: string[]
 }
 export interface AutoStatus {
   state: 'running' | 'paused' | 'off'

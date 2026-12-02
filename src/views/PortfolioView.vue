@@ -92,6 +92,41 @@ async function protect(r: PortfolioRow) {
   }
 }
 
+// ---- Stops and targets TWS cancelled (a halt, a delisting, a corporate action pending)
+type Unprotected = AppState['unprotected'][number]
+const lostOf = (symbol: string) => (s.value.unprotected ?? []).filter((u) => u.symbol === symbol)
+const ownLost = (symbol: string) => (s.value.ownUnprotected ?? []).includes(symbol)
+const flagged = (r: PortfolioRow) => r.yours > 0 || lostOf(r.symbol).length > 0
+const reprotecting = ref<string | null>(null)
+const tform = ref({ stop: '', target: '' })
+function openReprotect(u: Unprotected) {
+  reprotecting.value = u.id
+  tform.value = { stop: u.stop.toFixed(2), target: u.target.toFixed(2) }
+  msg.value[u.symbol] = { text: '', bad: false }
+}
+async function reprotect(u: Unprotected) {
+  busy.value = u.symbol
+  try {
+    app.state = await call<AppState>('POST', `/trades/${u.id}/protect`, { stop: Number(tform.value.stop), target: Number(tform.value.target), confirm: true })
+    msg.value[u.symbol] = { text: `Sent to TWS: a stop at ${usd(Number(tform.value.stop))} and a target at ${usd(Number(tform.value.target))} for the ${u.label} trade. When one fills, TWS cancels the other.`, bad: false }
+    reprotecting.value = null
+  } catch (e) {
+    msg.value[u.symbol] = { text: (e as Error).message, bad: true }
+  } finally {
+    busy.value = null
+  }
+}
+async function dismiss(r: PortfolioRow) {
+  busy.value = r.symbol
+  try {
+    app.state = await call<AppState>('POST', '/own/dismiss', { symbol: r.symbol })
+  } catch (e) {
+    msg.value[r.symbol] = { text: (e as Error).message, bad: true }
+  } finally {
+    busy.value = null
+  }
+}
+
 // ---- Cancelling an order of yours: two steps. The app's orders close with their trade (Trades, Close).
 const confirming = ref<number | null>(null)
 const cancelMsg = ref<{ text: string; bad: boolean } | null>(null)
@@ -148,16 +183,39 @@ async function cancelOrder(o: PortfolioOrder) {
               <td :class="pnlCls(r.unrealized)">{{ signed(r.unrealized) }}</td>
               <td :class="pnlCls(r.unrealized)">{{ pct(gainPct(r)) }}</td>
               <td class="txt">
-                <span v-if="!r.orders.length" class="muted">{{ r.yours > 0 ? 'None: nothing protects your shares' : 'None' }}</span>
+                <span v-if="!r.orders.length" :class="lostOf(r.symbol).length || ownLost(r.symbol) ? 'loss' : 'muted'">{{ lostOf(r.symbol).length || ownLost(r.symbol) ? 'None: cancelled by TWS' : r.yours > 0 ? 'None: nothing protects your shares' : 'None' }}</span>
                 <span v-for="o in r.orders" :key="o.orderId" class="ord"><span class="tag" :class="`tag--${o.owner}`">{{ OWNER_TAG[o.owner] }}</span>{{ o.action }} {{ qtyText(o) }} · {{ orderPrice(o) }}<span v-if="orderDist(o) != null" class="muted"> ({{ pct(orderDist(o)) }})</span></span>
               </td>
               <td class="act">
                 <button v-if="r.yours > 0 && protecting !== r.symbol" type="button" class="btn btn--sm" :disabled="!connected || busy === r.symbol" @click="openProtect(r)">Stop &amp; target…</button>
               </td>
             </tr>
-            <tr v-if="r.yours > 0" class="sub">
+            <tr v-if="flagged(r)" class="sub">
               <td colspan="11">
-                <div class="mine">
+                <div v-for="u in lostOf(r.symbol)" :key="u.id" class="lost" role="status">
+                  <p class="note note--warn small">
+                    No stop or target: the {{ u.label }} trade's orders are no longer in TWS. TWS cancels open orders when a stock is halted or
+                    delisted, or a corporate action (a merger, say) is pending. A halted stock can't be sold; protect it again once it trades.
+                  </p>
+                  <button v-if="reprotecting !== u.id" type="button" class="btn btn--sm" :disabled="!connected || busy === r.symbol" @click="openReprotect(u)">Protect again…</button>
+                  <form v-else class="protect" @submit.prevent="reprotect(u)">
+                    <label><span>Stop</span><input v-model="tform.stop" type="number" min="0.01" step="0.01" required /></label>
+                    <label><span>Target</span><input v-model="tform.target" type="number" min="0.01" step="0.01" required /></label>
+                    <span class="small muted">On the trade's {{ Math.min(u.shares, r.shares) }} shares, good until cancelled; one fill cancels the other.<template v-if="r.price == null"> No price from TWS now, so TWS checks the prices.</template></span>
+                    <span class="btns">
+                      <button type="submit" class="btn btn--primary btn--sm" :disabled="busy === r.symbol">{{ busy === r.symbol ? 'Sending…' : 'Send to TWS' }}</button>
+                      <button type="button" class="btn btn--sm" :disabled="busy === r.symbol" @click="reprotecting = null">Cancel</button>
+                    </span>
+                  </form>
+                </div>
+                <div v-if="ownLost(r.symbol)" class="lost" role="status">
+                  <p class="note note--warn small">
+                    The stop and target you had on your shares are no longer working. Cancelled in TWS, or by IB for a halt, a delisting or a
+                    pending corporate action. Place new ones with Stop &amp; target, or dismiss this if you cancelled them on purpose.
+                  </p>
+                  <button type="button" class="btn btn--sm" :disabled="busy === r.symbol" @click="dismiss(r)">Dismiss</button>
+                </div>
+                <div v-if="r.yours > 0" class="mine">
                   <label class="watch">
                     <span>Your {{ r.yours }} shares: watched by</span>
                     <select :value="s.ownWatch[r.symbol] ?? ''" :disabled="busy === r.symbol" @change="watch(r, ($event.target as HTMLSelectElement).value)">
@@ -191,6 +249,7 @@ async function cancelOrder(o: PortfolioOrder) {
       A bot that watches your shares runs its exit rule each day from 3:50 pm ET, with your average cost as the entry, and puts a sell
       proposal on the Proposals page when it fires. Nothing of yours is sold until you approve it.
       <template v-if="!watchers.length"> None of your bots has an exit rule yet: swing bots do.</template>
+      After a merger, the new stock IB books in its place shows here as yours, with the cost carried over from the old one.
     </p>
   </section>
 
@@ -306,6 +365,22 @@ tr.sub td {
 .protect input {
   width: 96px;
   min-height: var(--tap);
+}
+.lost {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin-bottom: 8px;
+}
+.lost .note {
+  margin: 0;
+  flex: 0 1 720px;
+  white-space: normal;
+}
+.protect .small {
+  white-space: normal;
+  max-width: 420px;
 }
 .btns {
   display: inline-flex;

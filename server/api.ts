@@ -32,6 +32,8 @@ import { createAdvisor } from './advisor.ts'
  *   PUT  /api/own/watch  {symbol, bot|null}: a bot's exit rule watches a stock you bought outside the app
  *   POST /api/own/protect  {symbol, shares, stop, target, confirm: true}: a stop and target on your own shares
  *   POST /api/orders/:id/cancel  {confirm: true}: cancels a working order of yours (not an app trade's)
+ *   POST /api/trades/:id/protect  {stop, target, confirm: true}: a new stop and target for a trade whose own TWS cancelled
+ *   POST /api/own/dismiss  {symbol}: stop flagging your shares whose stop and target are gone
  *   POST /api/backtest  {bot, params?, symbols?}
  *   GET  /api/news                         headlines, scores, the dial and its history, crypto mood
  *   POST /api/news/refresh                 read the feeds now
@@ -104,6 +106,8 @@ export function createApi(root: string) {
       autoBacktesting: auto.backtestProgress(),
       portfolio: engine.portfolio(),
       ownWatch: engine.ownWatch(),
+      unprotected: engine.unprotected(),
+      ownUnprotected: engine.ownUnprotected(),
     }
   }
 
@@ -211,6 +215,16 @@ export function createApi(root: string) {
     if (path === '/own/protect' && m === 'POST') {
       if (b.confirm !== true) return send(res, 400, { error: 'Confirm first' })
       const r = await engine.protectOwn({ symbol: String(b.symbol ?? ''), shares: Number(b.shares), stop: Number(b.stop), target: Number(b.target) })
+      return send(res, 200, { result: r, ...state() })
+    }
+    if (path === '/own/dismiss' && m === 'POST') {
+      engine.dismissOwn(String(b.symbol ?? ''))
+      return send(res, 200, state())
+    }
+    const tp = path.match(/^\/trades\/([0-9a-f-]{36})\/protect$/)
+    if (tp && m === 'POST') {
+      if (b.confirm !== true) return send(res, 400, { error: 'Confirm first' })
+      const r = await engine.protectTrade(tp[1], { stop: Number(b.stop), target: Number(b.target) })
       return send(res, 200, { result: r, ...state() })
     }
     const oc = path.match(/^\/orders\/(\d{1,10})\/cancel$/)

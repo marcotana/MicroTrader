@@ -371,11 +371,11 @@ export function openDb(path: string) {
       const r = db.prepare('SELECT * FROM auto_backtests WHERE bot = ?').get(bot) as Raw | undefined
       return r && { bot: String(r.bot), at: Number(r.at), net: Number(r.net), gross: Number(r.gross), fees: Number(r.fees), trades: Number(r.trades), wins: Number(r.wins), worstDay: Number(r.worst_day), fallbackDays: Number(r.fallback_days) }
     },
-    updateTrade(id: string, f: Partial<Pick<TradeRow, 'status' | 'exitNote' | 'closedAt' | 'timeExitSent' | 'exitSentAt' | 'shares'>>) {
+    updateTrade(id: string, f: Partial<Pick<TradeRow, 'status' | 'exitNote' | 'closedAt' | 'timeExitSent' | 'exitSentAt' | 'shares' | 'orderIds' | 'stop' | 'target'>>) {
       const cur = db.prepare('SELECT * FROM trades WHERE id = ?').get(id) as Raw | undefined
       if (!cur) return
       const t = { ...trade(cur), ...f }
-      db.prepare('UPDATE trades SET status = ?, exit_note = ?, closed_at = ?, time_exit_sent = ?, shares = ? WHERE id = ?').run(t.status, t.exitNote, t.closedAt, exitCol(t), t.shares, id)
+      db.prepare('UPDATE trades SET status = ?, exit_note = ?, closed_at = ?, time_exit_sent = ?, shares = ?, order_ids = ?, stop = ?, target = ? WHERE id = ?').run(t.status, t.exitNote, t.closedAt, exitCol(t), t.shares, JSON.stringify(t.orderIds), t.stop, t.target, id)
     },
 
     /** Stores a headline once; true when it was new. Headlines older than 14 days are dropped. */
