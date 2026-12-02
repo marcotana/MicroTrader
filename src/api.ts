@@ -116,6 +116,8 @@ export interface AppState {
   autoBacktests: Record<string, AutoBacktestRow>
   /** The auto backtest running now, if any */
   autoBacktesting: { bot: string; done: number; total: number } | null
+  /** Each auto-bot's last failed backtest, until one succeeds */
+  autoBacktestErrors: Record<string, { at: number; msg: string }>
   /** Positions split between the app's trades and your own shares, with their working orders */
   portfolio: PortfolioRow[]
   /** Your stocks a bot watches: symbol to bot id */

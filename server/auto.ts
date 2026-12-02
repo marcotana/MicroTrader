@@ -427,6 +427,8 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
 
   // ---- Backtests
   let backtesting: { bot: string; done: number; total: number } | null = null
+  /** Each bot's last failed backtest, until one succeeds: the page shows why. */
+  const btErrors: Record<string, { at: number; msg: string }> = {}
   /**
    * Replays a bot over the last 20 weekdays of 1-minute history. Each day uses that day's saved list, or today's when
    * none was saved (counted as a fallback day). History is asked for one symbol-week at a time, at least 10 s apart,
@@ -463,11 +465,12 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     try {
       const bySymbolDay = new Map<string, Bar[]>()
       let first = true
+      const failed: string[] = []
       for (const sym of symbols)
         for (let w = 0; w < 4; w++) {
           if (!first) await wait(10_000)
           first = false
-          const bars = await ib.history1mWeek(sym, t0 - w * 7 * 864e5).catch(() => [] as Bar[])
+          const bars = await ib.history1mWeek(sym, t0 - w * 7 * 864e5).catch((e) => (failed.push((e as Error).message), [] as Bar[]))
           for (const b of bars) {
             const key = `${sym}|${marketClock(b.t).day}`
             if (!bySymbolDay.has(key)) bySymbolDay.set(key, [])
@@ -475,6 +478,9 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
           }
           backtesting.done++
         }
+      const asked = symbols.length * 4
+      // Every request refused (no connection, no data permission, a bad request): a $0 result would look like a real one.
+      if (asked && failed.length === asked) throw new Error(`TWS sent no 1-minute history (${asked} of ${asked} requests failed: ${failed[0]})`)
       const runs: Bar[][] = []
       for (const d of days) for (const sym of listOn.get(d) ?? []) {
         const bars = bySymbolDay.get(`${sym}|${d}`)
@@ -483,8 +489,13 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
       const r = backtestAuto(runs, strat, bot.params, a, bot.list as AutoListId)
       const row: AutoBacktestRow = { bot: botId, at: now(), net: round2(r.net), gross: round2(r.gross), fees: round2(r.fees), trades: r.trades, wins: r.wins, worstDay: round2(r.worstDay), fallbackDays }
       db.putAutoBacktest(row)
-      note(`Backtest of ${bot.name}: ${r.trades} trades, ${money(row.net)} after fees over ${days.length} days`, 'info')
+      delete btErrors[botId]
+      const gaps = failed.length ? `; ${failed.length} of ${asked} history requests failed (${failed[0]}), so those weeks are missing` : ''
+      note(`Backtest of ${bot.name}: ${r.trades} trades, ${money(row.net)} after fees over ${days.length} days${gaps}`, failed.length ? 'warn' : 'info')
       return row
+    } catch (e) {
+      btErrors[botId] = { at: now(), msg: (e as Error).message }
+      throw e
     } finally {
       backtesting = null
     }
@@ -508,7 +519,7 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     }
   }
 
-  return { tick, onBar5, onQuote, stopAll, haltAll, closeOne, status, backtest, backtestProgress: () => backtesting && { ...backtesting } }
+  return { tick, onBar5, onQuote, stopAll, haltAll, closeOne, status, backtest, backtestProgress: () => backtesting && { ...backtesting }, backtestErrors: () => ({ ...btErrors }) }
 }
 export type Auto = ReturnType<typeof createAuto>
 

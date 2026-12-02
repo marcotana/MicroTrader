@@ -309,6 +309,32 @@ describe('auto engine: backtest', () => {
     expect(s.db.autoBacktest(MID)).toEqual(r)
   })
 
+  it('fails with the reason when TWS answers no history at all, storing nothing', async () => {
+    const s = setup({ lists: { 'a-mid': ['AAA'] } })
+    ;(s.ib as unknown as { history1mWeek: () => Promise<Bar[]> }).history1mWeek = async () => {
+      throw new Error('Error validating request: end date/time format')
+    }
+    s.clock.t = ET(17)
+    await expect(s.auto.backtest(MID, { wait: async () => {} })).rejects.toThrow('TWS sent no 1-minute history (4 of 4 requests failed: Error validating request: end date/time format)')
+    expect(s.db.autoBacktest(MID)).toBeUndefined()
+    expect(s.auto.backtestErrors()[MID]).toMatchObject({ at: ET(17), msg: expect.stringContaining('TWS sent no 1-minute history') })
+    ;(s.ib as unknown as { history1mWeek: () => Promise<Bar[]> }).history1mWeek = async () => []
+    await s.auto.backtest(MID, { wait: async () => {} })
+    expect(s.auto.backtestErrors()[MID]).toBeUndefined()
+  })
+
+  it('notes how many history requests failed when only some did', async () => {
+    const s = setup({ lists: { 'a-mid': ['AAA'] } })
+    let k = 0
+    ;(s.ib as unknown as { history1mWeek: () => Promise<Bar[]> }).history1mWeek = async () => {
+      if (k++ === 0) throw new Error('pacing violation')
+      return []
+    }
+    s.clock.t = ET(17)
+    await s.auto.backtest(MID, { wait: async () => {} })
+    expect(s.db.listLog(50).map((l) => l.msg).find((m) => m.startsWith('Auto: Backtest of'))).toMatch(/1 of 4 history requests failed \(pacing violation\)/)
+  })
+
   it('one backtest at a time', async () => {
     const s = setup()
     ;(s.ib as unknown as { history1mWeek: () => Promise<Bar[]> }).history1mWeek = async () => []

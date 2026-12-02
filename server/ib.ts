@@ -83,6 +83,9 @@ export function ocaExitOrders(x: OcaExit, id: number, account: string): [Order, 
   ]
 }
 
+/** A time as TWS takes it for the end of historical data, in UTC: "20261202-16:00:00". */
+export const ibEndTime = (t: number) => new Date(t).toISOString().slice(0, 19).replace(/-/g, '').replace('T', '-')
+
 type Quote = Pick<IbPosition, 'marketPrice' | 'marketValue' | 'unrealized'>
 /** Positions with the prices from the portfolio updates; TWS's positions list carries none of its own. */
 export function pricePositions(positions: IbPosition[], quotes: Map<string, Quote>): IbPosition[] {
@@ -300,8 +303,7 @@ export function createIb() {
 
   /** Five trading days of 1-minute bars (regular hours) ending at `end`, for auto-bot backtests. */
   async function history1mWeek(symbol: string, end: number): Promise<Bar[]> {
-    const endTime = new Date(end).toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 17)
-    const raw = await need().getHistoricalData(stock(symbol), endTime, '5 D', BarSizeSetting.MINUTES_ONE, WhatToShow.TRADES, 1, 2)
+    const raw = await need().getHistoricalData(stock(symbol), ibEndTime(end), '5 D', BarSizeSetting.MINUTES_ONE, WhatToShow.TRADES, 1, 2)
     return raw.map(fromIbBar).filter(goodBar)
   }
 

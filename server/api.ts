@@ -104,6 +104,7 @@ export function createApi(root: string) {
         return r ? [[id, r]] : []
       })),
       autoBacktesting: auto.backtestProgress(),
+      autoBacktestErrors: auto.backtestErrors(),
       portfolio: engine.portfolio(),
       ownWatch: engine.ownWatch(),
       unprotected: engine.unprotected(),

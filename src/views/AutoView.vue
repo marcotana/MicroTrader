@@ -337,7 +337,8 @@ const runBacktest = (id: string) => send('POST', `/auto/backtest/${id}`, {}, `Ba
         <table class="num">
           <thead><tr><th>Bot</th><th>Net</th><th>Gross</th><th>Fees</th><th>Trades</th><th>Win rate</th><th>Worst day</th><th>Run</th><th></th></tr></thead>
           <tbody>
-            <tr v-for="(b, id) in a.bots" :key="id">
+            <template v-for="(b, id) in a.bots" :key="id">
+            <tr>
               <td>{{ b.name }}</td>
               <template v-if="bt(String(id))">
                 <td :class="bt(String(id)).net > 0 ? 'up' : bt(String(id)).net < 0 ? 'down' : ''">{{ signed(bt(String(id)).net) }}</td>
@@ -351,6 +352,10 @@ const runBacktest = (id: string) => send('POST', `/auto/backtest/${id}`, {}, `Ba
               <td v-else colspan="7" class="muted">Not run yet</td>
               <td><button class="btn btn--sm" :disabled="busy || !!running || s.ib.status !== 'connected'" @click="runBacktest(String(id))">Run</button></td>
             </tr>
+            <tr v-if="s.autoBacktestErrors?.[String(id)]" class="bt-err">
+              <td colspan="9"><p class="note note--bad small" role="alert">Last run failed ({{ time(s.autoBacktestErrors[String(id)].at) }}): {{ s.autoBacktestErrors[String(id)].msg }}<template v-if="bt(String(id))">. The result above is from an earlier run.</template></p></td>
+            </tr>
+            </template>
           </tbody>
         </table>
       </div>

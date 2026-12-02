@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { bracketOrders, ocaExitOrders, parseExecTime, pricePositions, realtimeQuote, type IbPosition } from './ib.ts'
+import { bracketOrders, ibEndTime, ocaExitOrders, parseExecTime, pricePositions, realtimeQuote, type IbPosition } from './ib.ts'
 
 describe('ib', () => {
   it('parseExecTime reads TWS execution times', () => {
@@ -52,5 +52,12 @@ describe('a stop and target on shares you hold', () => {
     const [stop, take] = ocaExitOrders({ symbol: 'AAA', shares: 50, stop: 9, target: 12, ref: 'mt:own:AAA' }, 200, 'DU1')
     expect(stop).toMatchObject({ action: 'SELL', orderType: 'STP', auxPrice: 9, totalQuantity: 50, tif: 'GTC', orderRef: 'mt:own:AAA', ocaGroup: 'mt-own-200', ocaType: 1, transmit: true, account: 'DU1' })
     expect(take).toMatchObject({ action: 'SELL', orderType: 'LMT', lmtPrice: 12, totalQuantity: 50, tif: 'GTC', orderRef: 'mt:own:AAA', ocaGroup: 'mt-own-200', ocaType: 1, transmit: true })
+  })
+})
+
+describe('ibEndTime', () => {
+  it('is the UTC time as TWS takes it for historical data: yyyymmdd-hh:mm:ss', () => {
+    expect(ibEndTime(Date.parse('2026-12-02T16:00:00Z'))).toBe('20261202-16:00:00')
+    expect(ibEndTime(Date.parse('2026-11-25T09:05:07.999Z'))).toBe('20261125-09:05:07')
   })
 })
