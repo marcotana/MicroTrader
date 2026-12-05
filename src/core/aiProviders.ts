@@ -5,7 +5,7 @@
  * replaces it.
  */
 
-export const PROVIDERS = ['claude', 'openai', 'gemini', 'xai', 'mistral', 'deepseek', 'groq', 'openrouter', 'github'] as const
+export const PROVIDERS = ['claude', 'openai', 'gemini', 'xai', 'mistral', 'deepseek', 'groq', 'openrouter'] as const
 export type Provider = (typeof PROVIDERS)[number]
 export const isProvider = (v: unknown): v is Provider => (PROVIDERS as readonly unknown[]).includes(v)
 
@@ -109,17 +109,6 @@ export const PROVIDER_INFO: Record<Provider, ProviderInfo> = {
       { id: 'openai/gpt-5', name: 'OpenAI GPT-5', note: 'default' },
       { id: 'google/gemini-2.5-pro', name: 'Google Gemini 2.5 Pro', note: '' },
       { id: 'x-ai/grok-4', name: 'xAI Grok 4', note: '' },
-    ],
-  },
-  github: {
-    name: 'GitHub Models',
-    keyName: 'GitHub token',
-    keyUrl: 'https://github.com/settings/personal-access-tokens',
-    keyHelp: 'Create a fine-grained token at github.com with the “Models” read permission.',
-    models: [
-      { id: 'openai/gpt-4.1', name: 'OpenAI GPT-4.1', note: 'default' },
-      { id: 'openai/gpt-4.1-mini', name: 'OpenAI GPT-4.1 mini', note: 'faster, cheaper' },
-      { id: 'openai/gpt-4o', name: 'OpenAI GPT-4o', note: '' },
     ],
   },
 }

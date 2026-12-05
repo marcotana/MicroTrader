@@ -21,7 +21,6 @@ export { PROVIDERS, type ModelOption, type Provider }
  */
 
 export const CLAUDE_MODELS = PROVIDER_INFO.claude.models
-export const GITHUB_MODELS = PROVIDER_INFO.github.models
 /** Models whose refusals Anthropic can re-run on a fallback model (server-side fallbacks). */
 const FALLBACK_MODELS = new Set(['claude-opus-5-5', 'claude-opus-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-sonnet-5-5'])
 
@@ -127,13 +126,8 @@ const COMPAT: Record<Compat, { chat: string; models: string; headers?: Record<st
   deepseek: { chat: 'https://api.deepseek.com/chat/completions', models: 'https://api.deepseek.com/models' },
   groq: { chat: 'https://api.groq.com/openai/v1/chat/completions', models: 'https://api.groq.com/openai/v1/models' },
   openrouter: { chat: 'https://openrouter.ai/api/v1/chat/completions', models: 'https://openrouter.ai/api/v1/models', headers: { 'X-Title': 'Microtrader' } },
-  github: {
-    chat: 'https://models.github.ai/inference/chat/completions',
-    models: 'https://models.github.ai/catalog/models',
-    headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
-  },
 }
-const compatOf = (p: Provider) => COMPAT[(p === 'claude' ? 'github' : p) as Compat]
+const compatOf = (p: Provider) => COMPAT[p as Compat]
 const HEADERS = (p: Provider, key: string) => ({ Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', ...compatOf(p).headers })
 
 /** Asks an OpenAI-style service (every one but Claude) with the owner's key; plain JSON when the model can't take a schema. */
@@ -153,30 +147,51 @@ export async function askCompat(r: AskRequest, f: typeof fetch = fetch): Promise
         ...(withSchema ? { response_format: { type: 'json_schema', json_schema: { name: 'advice', strict: true, schema: ADVICE_SCHEMA } } } : {}),
       }),
     })
+  type Body = { model?: string; choices?: { message?: { content?: string }; finish_reason?: string }[]; usage?: { prompt_tokens?: number; completion_tokens?: number } }
+  /** The reply's JSON, or what came back instead (some services answer 200 with plain text, such as "OK"). */
+  const read = async (x: Response): Promise<{ body: Body } | { text: string }> => {
+    const text = await x.text()
+    try {
+      return { body: JSON.parse(text) as Body }
+    } catch {
+      return { text }
+    }
+  }
   let res: Response
+  let got: { body: Body } | { text: string } | null = null
   try {
     res = await post(true)
     if (res.status === 400 || res.status === 422) res = await post(false)
+    else if (res.ok && 'text' in (got = await read(res))) {
+      // Not JSON at all: asked once more without the schema, which some models can't take.
+      res = await post(false)
+      got = null
+    }
   } catch (e) {
     // Not the error's own message: it can quote the request headers, key included.
     throw userError(`Couldn't reach ${name}: ${(e as Error).name === 'TimeoutError' ? 'it took too long' : `an unexpected ${(e as Error)?.name ?? 'error'}; check the connection and the key`}.`, 502)
   }
   if (res.status === 401 || res.status === 403) {
-    throw userError(r.provider === 'github' ? 'GitHub refused the token. It needs the "Models" read permission; check it in Settings → AI advisor.' : `${name} refused the ${keyName}. Check it in Settings → AI advisor.`)
+    throw userError(`${name} refused the ${keyName}. Check it in Settings → AI advisor.`)
   }
   if (res.status === 402) throw userError(`${name} says the account has no credit left. Add some there, or pick another service.`, 402)
   if (res.status === 404) throw userError(`${name} doesn't know the model ${r.model}. Pick another in Settings.`)
   if (res.status === 429) throw userError(`${name}'s rate limit was reached. Wait and ask again.`, 429)
   if (!res.ok) throw userError(`${name} answered with an error (HTTP ${res.status}).`, 502)
-  const body = (await res.json()) as { model?: string; choices?: { message?: { content?: string }; finish_reason?: string }[]; usage?: { prompt_tokens?: number; completion_tokens?: number } }
+  got ??= await read(res)
+  if ('text' in got) {
+    // A short, single-line quote of what came back, never the key.
+    const quote = got.text.replace(/\s+/g, ' ').trim().slice(0, 80).split(r.key).join('[key]')
+    const type = (res.headers.get('content-type') ?? 'no content type').split(';')[0]
+    throw userError(`${name} sent back something that isn't an answer (HTTP ${res.status}, ${type}: "${quote}"). Pick another model in Settings, or ask again.`, 502)
+  }
+  const body = got.body
   const c = body.choices?.[0]
   if (c?.finish_reason === 'length') throw userError('The answer was cut off at the length limit. Ask again.', 502)
   const text = c?.message?.content?.trim() ?? ''
   if (!text) throw userError('The AI sent back an empty answer. Ask again.', 502)
   return { text, model: body.model ?? r.model, inputTokens: body.usage?.prompt_tokens ?? 0, outputTokens: body.usage?.completion_tokens ?? 0 }
 }
-/** GitHub Models, kept by its own name. */
-export const askGithub = (r: AskRequest, f: typeof fetch = fetch) => askCompat({ ...r, provider: 'github' }, f)
 
 /** Models in a service's list that can't answer a chat: embeddings, speech, images, moderation. */
 const NOT_CHAT = /embed|whisper|tts|audio|transcri|dall-e|image|imagen|veo|moderation|realtime|guard|rerank|ocr/i
@@ -194,7 +209,7 @@ export async function listModels(provider: Provider, key: string, f: typeof fetc
     }
     const res = await f(compatOf(provider).models, { headers: HEADERS(provider, key), signal: AbortSignal.timeout(20_000) })
     if (!res.ok) return null
-    // GitHub sends a plain array; the others an OpenAI-style { data: [...] }.
+    // An OpenAI-style { data: [...] }; a plain array is taken too.
     const raw = (await res.json()) as { data?: unknown } | unknown[]
     const list = (Array.isArray(raw) ? raw : Array.isArray(raw.data) ? raw.data : []) as { id?: unknown; name?: unknown; display_name?: unknown }[]
     const out = list
@@ -233,6 +248,9 @@ export function createAdvisor(
   opts: { ask?: (r: AskRequest) => Promise<AskReply>; models?: (p: Provider, key: string) => Promise<ModelOption[] | null>; timeoutMs?: number } = {},
 ) {
   const keys = (): Partial<Record<Provider, string>> => db.getSetting<Partial<Record<Provider, string>>>('advisorKeys') ?? {}
+  // Keys for services no longer offered are deleted, not kept on this PC unused.
+  const stored = keys()
+  if (Object.keys(stored).some((k) => !isProvider(k))) db.putSetting('advisorKeys', Object.fromEntries(Object.entries(stored).filter(([k]) => isProvider(k))))
   const prefs = (): { provider: Provider; model: Record<Provider, string> } => {
     const p = db.getSetting<{ provider?: Provider; model?: Partial<Record<Provider, string>> }>('advisor') ?? {}
     return { provider: isProvider(p.provider) ? p.provider : 'claude', model: { ...DEFAULT_MODEL, ...p.model } }

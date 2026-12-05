@@ -5,7 +5,7 @@ import { openDb } from './db.ts'
 import { createEngine } from './engine.ts'
 import { createNews } from './news.ts'
 import type { Ib } from './ib.ts'
-import { askClaude, askCompat, askGithub, createAdvisor, listModels, extractJson, type AdviceRecord, type AskReply, type AskRequest } from './advisor.ts'
+import { askClaude, askCompat, createAdvisor, listModels, extractJson, type AdviceRecord, type AskReply, type AskRequest } from './advisor.ts'
 
 const KEY = 'sk-ant-test-0123456789abcdef'
 const fakeIb = () => ({ state: { status: 'off', positions: [], orders: [], paper: true }, scan: async () => [], bars: async () => { throw new Error('no TWS') }, price: async () => null }) as unknown as Ib
@@ -42,7 +42,7 @@ async function ask(a: ReturnType<typeof setup>['a']) {
 describe('advisor: keys and models', () => {
   it('never shows a key, only whether one is set', () => {
     const { a, db } = setup()
-    expect(a.setKey('claude', KEY).keys).toEqual({ claude: true, openai: false, gemini: false, xai: false, mistral: false, deepseek: false, groq: false, openrouter: false, github: false })
+    expect(a.setKey('claude', KEY).keys).toEqual({ claude: true, openai: false, gemini: false, xai: false, mistral: false, deepseek: false, groq: false, openrouter: false })
     expect(JSON.stringify(a.status())).not.toContain(KEY)
     expect(db.listLog().map((l) => l.msg).join(' ')).not.toContain(KEY)
     expect(a.setKey('claude', '').keys.claude).toBe(false)
@@ -52,11 +52,22 @@ describe('advisor: keys and models', () => {
     expect(() => a.setKey('nope', KEY)).toThrow('Unknown provider')
   })
 
+  it('deletes a saved key of a service no longer offered and falls back to Claude', () => {
+    const { db, e, a } = setup()
+    db.putSetting('advisorKeys', { claude: KEY, github: 'ghp_0123456789abcdef' })
+    db.putSetting('advisor', { provider: 'github' })
+    const news = createNews(db, { settings: e.getSettings, watched: () => ({ held: [], scanned: [] }) }, { fetch: (async () => new Response('')) as unknown as typeof fetch, pace: 0 })
+    const b = createAdvisor(db, e, news, { models: async () => null })
+    expect(db.getSetting('advisorKeys')).toEqual({ claude: KEY })
+    expect(b.status().provider).toBe('claude')
+    expect(a.status().keys.claude).toBe(true)
+  })
+
   it('uses the built-in model list when the provider list cannot be read', async () => {
     const { a } = setup()
-    const m = await a.models('github')
+    const m = await a.models('openai')
     expect(m.live).toBe(false)
-    expect(m.models[0].id).toBe('openai/gpt-4.1')
+    expect(m.models[0].id).toBe('gpt-5')
   })
 
   it('asks for a key before asking the AI', () => {
@@ -153,8 +164,8 @@ describe('advisor: asking', () => {
     const leaky = (async (_u: unknown, init?: RequestInit) => {
       throw new TypeError(`Headers.append: "${(init?.headers as Record<string, string>).Authorization}" is an invalid header value.`)
     }) as unknown as typeof fetch
-    const gh = await askGithub({ ...req, provider: 'github', key: bad, model: 'openai/gpt-4.1' }, leaky).catch((e: Error) => e)
-    expect((gh as Error).message).toMatch(/^Couldn't reach GitHub Models/)
+    const gh = await askCompat({ ...req, provider: 'openai', key: bad, model: 'gpt-5' }, leaky).catch((e: Error) => e)
+    expect((gh as Error).message).toMatch(/^Couldn't reach OpenAI/)
     expect((gh as Error).message).not.toContain('SECRET')
   })
 
@@ -294,6 +305,20 @@ describe('advisor: the other AI services', () => {
     }) as unknown as typeof fetch
     expect((await askCompat(req('deepseek', 'deepseek-chat'), f)).text).toBe('{"a":1}')
     expect(bodies[1].response_format).toBeUndefined()
+  })
+
+  it('a reply that is not JSON is asked again for plain JSON, then said plainly', async () => {
+    const bodies: { response_format?: unknown }[] = []
+    const f = (async (_u: string, init: RequestInit) => {
+      bodies.push(JSON.parse(String(init.body)))
+      return bodies.length === 1 ? new Response('OK ', { status: 200 }) : reply('{"a":1}')
+    }) as unknown as typeof fetch
+    expect((await askCompat(req('openai', 'gpt-5'), f)).text).toBe('{"a":1}')
+    expect(bodies[1].response_format).toBeUndefined()
+    const never = (async () => new Response('OK not an answer', { status: 200, headers: { 'Content-Type': 'text/plain' } })) as unknown as typeof fetch
+    expect(((await askCompat(req('openai', 'gpt-5'), never).catch((x: Error) => x)) as Error).message).toBe(
+      `OpenAI sent back something that isn't an answer (HTTP 200, text/plain: "OK not an answer"). Pick another model in Settings, or ask again.`,
+    )
   })
 
   it("errors name the service and its key, never the key's value", async () => {

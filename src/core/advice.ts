@@ -34,7 +34,7 @@ export interface AdviceAnswer {
 }
 export const MAX_SUGGESTIONS = 8
 
-/** JSON schema for the answer (Claude structured outputs; GitHub Models json_schema). */
+/** JSON schema for the answer (Claude structured outputs; the others' json_schema). */
 export const ADVICE_SCHEMA = {
   type: 'object',
   additionalProperties: false,
