@@ -19,17 +19,26 @@ function fakeTws() {
   const streamed: string[] = []
   const unsubscribed: string[] = []
   const modified: [number[], number][] = []
+  /** Symbol → the error callback of its latest stream, to play TWS refusing the data. */
+  const failStream = new Map<string, (e: Error) => void>()
+  /** Symbols whose next stream TWS refuses at once, inside the subscribe call. */
+  const refuseNow = new Set<string>()
   let next = 1
   const ib = {
     state: { status: 'connected', account: 'DU1', paper: true, positions: [] as unknown[], orders: [] as unknown[], netLiq: 50_000, dayPnl: 0 },
-    stream: (symbol: string) => (streamed.push(symbol), () => unsubscribed.push(symbol)),
+    stream: (symbol: string, on: { error: (e: Error) => void }) => {
+      streamed.push(symbol)
+      failStream.set(symbol, on.error)
+      if (refuseNow.delete(symbol)) on.error(new Error('No market data permissions'))
+      return () => unsubscribed.push(symbol)
+    },
     history1m: async () => [] as Bar[],
     placeBracket: async (b: Bracket) => (sent.push(b), [next++, next++, next++]),
     sellMarket: async (s: string, n: number, ref: string) => (sold.push([s, n, ref]), next++),
     cancel: (id: number) => void cancelled.push(id),
     modifyChildren: async (ids: number[], shares: number) => void modified.push([ids, shares]),
   }
-  return Object.assign(ib as unknown as Ib, { sent, sold, cancelled, streamed, unsubscribed, modified })
+  return Object.assign(ib as unknown as Ib, { sent, sold, cancelled, streamed, unsubscribed, modified, failStream, refuseNow })
 }
 
 function setup(o: { bots?: string[]; on?: boolean; tweak?: (s: Settings) => void; dayPnl?: number; lists?: Record<string, string[]> } = {}) {
@@ -227,6 +236,36 @@ describe('auto engine: exits and stops', () => {
     expect(s.ib.sold).toHaveLength(1)
   })
 
+  it('a close that never sent its sell (the server stopped mid-close) is sold again once the market is open', async () => {
+    const s = setup()
+    // Marked closing yesterday at 3:55, no sell order: the server ended before sending it.
+    autoTrade(s.db, { symbol: 'BBB', day: '2026-11-30', openedAt: ET(15, 40) - 86_400_000, timeExitSent: true, exitNote: 'Closed at 3:55 pm (auto-bot)' })
+    ;(s.ib.state as { positions: unknown[] }).positions = [held('BBB', 100)]
+    s.clock.t = ET(9, 0)
+    await s.auto.tick()
+    expect(s.ib.sold).toHaveLength(0) // not before the open
+    s.clock.t = ET(9, 30, 5)
+    await s.auto.tick()
+    expect(s.ib.sold).toEqual([['BBB', 100, expect.stringMatching(/:close$/)]])
+    await s.auto.tick()
+    s.clock.t += 60_000
+    await s.auto.tick()
+    expect(s.ib.sold).toHaveLength(1) // a sell just sent may be filling while the position still shows
+  })
+
+  it('a close whose sell is working, or whose shares are gone, is not sold again', async () => {
+    const s = setup()
+    const t = autoTrade(s.db, { symbol: 'BBB', timeExitSent: true, exitSentAt: ET(9, 0), exitNote: 'Closed from the app' })
+    ;(s.ib.state as { positions: unknown[] }).positions = [held('BBB', 100)]
+    ;(s.ib.state as { orders: unknown[] }).orders = [{ symbol: 'BBB', action: 'SELL', status: 'Submitted', ref: `mt:auto:${t.id.slice(0, 8)}:close` }]
+    s.clock.t = ET(10)
+    await s.auto.tick()
+    ;(s.ib.state as { orders: unknown[] }).orders = []
+    ;(s.ib.state as { positions: unknown[] }).positions = []
+    await s.auto.tick()
+    expect(s.ib.sold).toHaveLength(0)
+  })
+
   it('stopAll sells every auto position and cancels auto entries', async () => {
     const s = setup()
     autoTrade(s.db, { symbol: 'BBB' })
@@ -268,6 +307,41 @@ describe('auto engine: streams', () => {
     await s.auto.tick()
     await s.auto.tick()
     expect(s.ib.streamed).toEqual(['AAA', 'AAA'])
+  })
+
+  it('a stream TWS refuses is ended and asked for again, waiting longer after each refusal', async () => {
+    const s = setup()
+    await s.auto.tick()
+    s.ib.failStream.get('AAA')!(new Error('competing live session'))
+    s.ib.failStream.get('AAA')!(new Error('competing live session')) // the bars and the quote line both fail
+    expect(s.ib.unsubscribed).toEqual(['AAA'])
+    await s.auto.tick()
+    expect(s.ib.streamed).toEqual(['AAA']) // not straight away
+    s.clock.t += 30_000
+    await s.auto.tick()
+    expect(s.ib.streamed).toEqual(['AAA', 'AAA'])
+    s.ib.failStream.get('AAA')!(new Error('competing live session'))
+    s.clock.t += 30_000
+    await s.auto.tick()
+    expect(s.ib.streamed).toHaveLength(2) // the second wait is longer
+    s.clock.t += 30_000
+    await s.auto.tick()
+    expect(s.ib.streamed).toHaveLength(3)
+  })
+
+  it('a stream refused inside the subscribe call is ended too, and the wait starts over once data flows', async () => {
+    const s = setup()
+    s.ib.refuseNow.add('AAA')
+    await s.auto.tick()
+    expect(s.ib.unsubscribed).toEqual(['AAA'])
+    s.clock.t += 30_000
+    await s.auto.tick()
+    expect(s.ib.streamed).toEqual(['AAA', 'AAA'])
+    s.auto.onQuote('AAA', { bid: 10, ask: 10.01, last: 10 })
+    s.ib.failStream.get('AAA')!(new Error('competing live session'))
+    s.clock.t += 30_000
+    await s.auto.tick()
+    expect(s.ib.streamed).toHaveLength(3)
   })
 
   it('picks up open auto trades after a restart', async () => {

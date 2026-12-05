@@ -260,7 +260,10 @@ export function autoGate(g: GateInput): string | null {
     if (!g.liveUnlocked || !g.autoLive) return 'This is a live account: auto-bots stay off until live trading is unlocked in Settings and "Let auto-bots trade live" is on.'
     if (g.netLiq == null || g.netLiq < 25_000) return 'Live account under $25,000: the day-trade rule allows 3 day trades in 5 days, so auto-bots stay off.'
   }
-  if (!g.realtime) return 'No real-time data from TWS: auto-bots never trade on delayed prices.'
+  if (!g.realtime)
+    return g.paper
+      ? "No real-time data from TWS: auto-bots never trade on delayed prices. A paper account gets real-time data only from your live account's subscriptions: in IBKR's Client Portal, Settings → Paper Trading Account → share real-time market data → Yes, then log TWS out and back in. While the live account is logged in on another device, the paper login gets delayed data."
+      : 'No real-time data from TWS: auto-bots never trade on delayed prices.'
   if (!g.weekday || g.etMin < AUTO_FROM_MIN) return 'Auto-bots start at 9:35 am ET, once the first lists are built.'
   if (g.etMin >= AUTO_UNTIL_MIN) return 'No new auto entries after 3:45 pm ET.'
   return null

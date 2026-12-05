@@ -32,6 +32,9 @@ const MAX_STREAMS = 20
 const READ_AFTER_MS = 2_000
 /** Real-time data counts as flowing while a real bid or ask arrived within this long. */
 const REALTIME_MS = 30_000
+/** A stream TWS refused (no permission, a competing live session) is asked for again after this long, doubling to the max. */
+const RESTREAM_MS = 30_000
+const RESTREAM_MAX_MS = 5 * 60_000
 const CLOSE_ALL_MIN = 15 * 60 + 55
 /** An auto entry not filled within this long is cancelled; unlike approval trades there is no grace period. */
 const ENTRY_WAIT_MS = 30_000
@@ -41,6 +44,12 @@ const CANCEL_AGAIN_MS = 15_000
 const STALE_MS = 10_000
 /** A trade's close is not sent again within this long. */
 const CLOSE_AGAIN_MS = 60_000
+/**
+ * A trade marked closing that still holds shares, with no close sell working, this long after the close was sent: its
+ * sell never went out (the server stopped mid-close) or was cancelled, and it is sold again. Long enough for a sell
+ * that filled to show in the positions.
+ */
+const RESELL_AFTER_MS = 2 * 60_000
 const FEED_MAX = 50
 const STOPPED_KEY = 'autoStoppedOn'
 
@@ -59,6 +68,8 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
   const series = new Map<string, MinuteBars>()
   const quotes = new Map<string, Quote>()
   const subs = new Map<string, () => void>()
+  /** Symbol → when its refused stream may be asked for again, and the wait that was used. Cleared once data flows. */
+  const restream = new Map<string, { at: number; wait: number }>()
   /** Symbol → start of the finished minute waiting to be read. */
   const pending = new Map<string, number>()
   let realtimeAt = 0
@@ -108,7 +119,7 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
       return false
     }
     closing.set(t.id, at)
-    db.updateTrade(t.id, { timeExitSent: true, exitNote: why })
+    db.updateTrade(t.id, { timeExitSent: true, exitSentAt: at, exitNote: why })
     cancelAll(t.orderIds)
     if (n > 0)
       try {
@@ -121,6 +132,14 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
       }
     note(`${tag()} ${t.symbol}: ${why}; ${n > 0 ? `sold ${n} at market` : 'entry cancelled'}`)
     return n > 0
+  }
+
+  /** A trade marked closing that still holds shares with no close sell working, long after the close was sent (see RESELL_AFTER_MS). */
+  function closeStuck(t: TradeRow, at: number): boolean {
+    if (heldShares(t.symbol) <= 0) return false
+    if (at - (t.exitSentAt ?? -Infinity) < RESELL_AFTER_MS) return false
+    if (at - (closing.get(t.id) ?? -Infinity) < RESELL_AFTER_MS) return false
+    return !ib.state.orders.some((o) => o.ref === `${refOf(t)}:close` && o.action === 'SELL' && !/Filled|Cancel|Inactive/i.test(o.status))
   }
 
   /** Sells every auto position at market and cancels auto entries; returns how many positions were sold. */
@@ -163,10 +182,14 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     if (!s) series.set(symbol, (s = new MinuteBars()))
     const done = s.push(b)
     if (done) pending.set(symbol, done.t)
+    restream.delete(symbol)
   }
   function onQuote(symbol: string, q: Quote) {
     quotes.set(symbol, q)
-    if (q.bid != null || q.ask != null) realtimeAt = now()
+    if (q.bid != null || q.ask != null) {
+      realtimeAt = now()
+      restream.delete(symbol)
+    }
   }
 
   /** Today's lists as traded: the scanner's, with your pins and blocks, and your own list. */
@@ -197,12 +220,33 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
       }
     for (const s of want) {
       if (subs.has(s)) continue
+      if ((restream.get(s)?.at ?? 0) > now()) continue
+      // A refused stream ends there: TWS sends nothing more on it, so it is stopped and asked for again later.
+      let off: (() => void) | null = null
+      let refused = false
+      const fail = (e: Error) => {
+        if (refused) return // its bars and its quote line both report the refusal
+        if (off && subs.get(s) !== off) return // a stream already stopped or replaced
+        refused = true
+        note(`${s} data: ${e.message}`, 'warn')
+        const wait = Math.min(restream.has(s) ? restream.get(s)!.wait * 2 : RESTREAM_MS, RESTREAM_MAX_MS)
+        restream.set(s, { at: now() + wait, wait })
+        if (!off) return // refused inside the call: stopped just below
+        subs.delete(s)
+        quotes.delete(s)
+        endStream(off)
+      }
       try {
-        subs.set(s, ib.stream(s, { bar5: (b) => onBar5(s, b), quote: (q) => onQuote(s, q), error: (e) => note(`${s} data: ${e.message}`, 'warn') }))
+        off = ib.stream(s, { bar5: (b) => onBar5(s, b), quote: (q) => onQuote(s, q), error: fail })
       } catch (e) {
         note(`${s} data: ${(e as Error).message}`, 'warn')
         continue
       }
+      if (refused) {
+        endStream(off)
+        continue
+      }
+      subs.set(s, off)
       void ib
         .history1m(s)
         .then((hist) => {
@@ -216,15 +260,17 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
         .catch((e) => note(`${s} history: ${(e as Error).message}`, 'warn'))
     }
   }
-  function dropStreams() {
-    for (const off of subs.values()) {
-      try {
-        off()
-      } catch {
-        /* the connection is gone */
-      }
+  function endStream(off: () => void) {
+    try {
+      off()
+    } catch {
+      /* the connection is gone */
     }
+  }
+  function dropStreams() {
+    for (const off of subs.values()) endStream(off)
     subs.clear()
+    restream.clear()
     // Minutes and quotes from before the break may be stale or have gaps: start again from the new streams.
     series.clear()
     quotes.clear()
@@ -402,7 +448,13 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
       await stopAll('Auto daily loss stop')
     }
     for (const x of active()) {
-      if (x.timeExitSent) continue
+      if (x.timeExitSent) {
+        if (clock.open && x.status === 'open' && closeStuck(x, t)) {
+          note(`${x.symbol}: still held after its close was sent (${x.exitNote ?? 'close'}), with no sell working; selling again`, 'warn')
+          await closeTrade(x, x.exitNote ?? 'Closed')
+        }
+        continue
+      }
       if (clock.open && min >= CLOSE_ALL_MIN) await closeTrade(x, 'Closed at 3:55 pm (auto-bot)')
       else if (x.status === 'open' && t - x.openedAt >= a.limits.holdMin * 60_000) await closeTrade(x, `Time stop: held ${a.limits.holdMin} min`)
     }
@@ -411,7 +463,8 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     // With no symbols streamed no quote can arrive, so "no real-time data" would blame the wrong thing.
     const onlyData = !gate || gate.includes('real-time')
     const noBots = a.on && !Object.values(a.bots).some((b) => b.enabled)
-    const nothing = a.on && !subs.size
+    // A refused stream waiting to be asked for again is still watched: its missing data is the reason.
+    const nothing = a.on && !subs.size && !restream.size
     gateReason =
       stoppedOn() === clock.day
         ? `The auto daily loss stop (${money(a.limits.dailyLoss)}) was reached: auto-bots are off until tomorrow.`

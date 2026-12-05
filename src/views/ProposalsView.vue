@@ -23,6 +23,22 @@ async function approve(p: Proposal) {
   }
 }
 const reject = (p: Proposal) => props.act(`/proposals/${p.id}/reject`)
+/** Skips the proposals on screen now; any that arrive while it runs stay open. */
+const skipping = ref(false)
+const skipMsg = ref<{ text: string; bad: boolean } | null>(null)
+async function skipAll() {
+  skipping.value = true
+  skipMsg.value = null
+  try {
+    const r = await call<AppState & { skipped: number }>('POST', '/proposals/skip-all', { ids: openProps.value.map((p) => p.id) })
+    app.state = r
+    skipMsg.value = { text: `Skipped ${r.skipped} proposal${r.skipped === 1 ? '' : 's'}.`, bad: false }
+  } catch (e) {
+    skipMsg.value = { text: (e as Error).message, bad: true }
+  } finally {
+    skipping.value = false
+  }
+}
 const saveError = ref<string | null>(null)
 async function saveScanner(change: Partial<AppState['settings']>) {
   saveError.value = null
@@ -106,7 +122,11 @@ const age = (p: Proposal) => Math.round((Date.now() - p.createdAt) / 60000)
   </section>
 
   <section class="stack" aria-labelledby="props-h">
-    <h2 id="props-h">Proposals <span class="muted small">(waiting for you)</span></h2>
+    <div class="row">
+      <h2 id="props-h">Proposals <span class="muted small">(waiting for you)</span></h2>
+      <button v-if="openProps.length > 1" class="btn btn--sm" :disabled="skipping" @click="skipAll">{{ skipping ? 'Skipping…' : `Skip all (${openProps.length})` }}</button>
+    </div>
+    <p v-if="skipMsg" class="small" :class="{ 'note note--bad': skipMsg.bad }" role="status">{{ skipMsg.text }}</p>
     <p v-if="!openProps.length" class="muted small">None right now. Intraday proposals expire after {{ s.settings.limits.proposalTtlMin }} minutes, because the price moves on; swing proposals stay open until 3:58 pm ET.</p>
     <article v-for="p in openProps" :key="p.id" class="card stack proposal">
       <div class="row">

@@ -11,6 +11,7 @@ import { createIb } from './ib.ts'
 import { createNews, type News } from './news.ts'
 import { loadBotData, runOn } from './backtests.ts'
 import { createAdvisor } from './advisor.ts'
+import { connectAtStart, isPaperPort, rememberConnect } from './twsStartup.ts'
 
 /**
  * The local API, mounted at /api by Vite. It only answers this PC: the server listens on 127.0.0.1 and every request
@@ -27,6 +28,7 @@ import { createAdvisor } from './advisor.ts'
  *   POST /api/connect | /api/disconnect
  *   POST /api/scan                          scan now (swing bots too)
  *   POST /api/proposals/:id/approve | /reject
+ *   POST /api/proposals/skip-all  {ids}  skips those still open
  *   POST /api/halt | /api/resume | /api/flatten
  *   POST /api/trades/:id/close   {confirm: true}: cancels one trade's orders and sells its shares at market
  *   PUT  /api/own/watch  {symbol, bot|null}: a bot's exit rule watches a stock you bought outside the app
@@ -70,6 +72,7 @@ export function createApi(root: string) {
       .catch((e) => db.log('error', `Auto-bots: ${(e as Error).message}`))
       .finally(() => (autoBusy = false))
   }, 2_000)
+  connectAtStart(db, ib, engine.getSettings())
 
   const send = (res: ServerResponse, status: number, body: unknown) => {
     res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
@@ -176,16 +179,22 @@ export function createApi(root: string) {
     if (path === '/connect' && m === 'POST') {
       const s = engine.getSettings()
       ib.connect(s.port, s.clientId)
-      db.log('info', `Connecting to TWS on port ${s.port} (${s.port === 7497 || s.port === 4002 ? 'paper' : 'LIVE'})`)
+      rememberConnect(db, true)
+      db.log('info', `Connecting to TWS on port ${s.port} (${isPaperPort(s.port) ? 'paper' : 'LIVE'})`)
       return send(res, 200, state())
     }
     if (path === '/disconnect' && m === 'POST') {
       ib.disconnect()
+      rememberConnect(db, false)
       return send(res, 200, state())
     }
     if (path === '/scan' && m === 'POST') {
       const made = await engine.scan(true)
       return send(res, 200, { made, ...state() })
+    }
+    if (path === '/proposals/skip-all' && m === 'POST') {
+      const ids = Array.isArray(b.ids) ? b.ids.filter((x: unknown): x is string => typeof x === 'string').slice(0, 500) : []
+      return send(res, 200, { skipped: engine.rejectMany(ids), ...state() })
     }
     const pr = path.match(/^\/proposals\/([\w-]{8,40})\/(approve|reject)$/)
     if (pr && m === 'POST') {

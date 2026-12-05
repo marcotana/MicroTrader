@@ -59,6 +59,8 @@ describe('auto-bots: limits and the gate', () => {
     expect(autoGate({ ...g, paper: false, liveUnlocked: true, autoLive: true, netLiq: 30_000 })).toBeNull()
     expect(autoGate({ ...g, connected: false })).toMatch(/TWS/)
     expect(autoGate({ ...g, realtime: false })).toMatch(/real-time/)
+    expect(autoGate({ ...g, paper: true, realtime: false })).toMatch(/Paper Trading Account.*share real-time market data/)
+    expect(autoGate({ ...g, paper: false, liveUnlocked: true, autoLive: true, netLiq: 30_000, realtime: false })).not.toMatch(/Paper Trading/)
     expect(autoGate({ ...g, etMin: 15 * 60 + 45 })).toMatch(/3:45/)
     expect(autoGate({ ...g, etMin: 9 * 60 + 33 })).toMatch(/9:35/)
     expect(autoGate({ ...g, weekday: false })).toMatch(/9:35/)

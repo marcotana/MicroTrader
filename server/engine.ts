@@ -1042,10 +1042,34 @@ export function createEngine(
     const p = db.getProposal(id)
     if (p?.status === 'open') db.decideProposal(id, 'rejected', null)
   }
+  /** Skip all: skips these proposals if still open (the ones on the page, not any that arrived since). */
+  function rejectMany(ids: string[]): number {
+    let n = 0
+    for (const id of ids) {
+      if (db.getProposal(id)?.status !== 'open') continue
+      db.decideProposal(id, 'rejected', 'Skipped with Skip all')
+      n++
+    }
+    return n
+  }
 
   const inactiveWarned = new Set<string>()
   /** Trade id → when it was first seen open with no shares held and its own orders still working. */
   const orphanSince = new Map<string, number>()
+  /** Trades warned about once: no shares listed and no sale on record. */
+  const noSaleWarned = new Set<string>()
+  /** Today's executions as last read from TWS, and when; the sold-outside-the-app check reads them. */
+  let execsSeen: { at: number; list: IbExecution[] } | null = null
+  let execsReading = false
+  function readExecs() {
+    if (execsReading || ib.state.status !== 'connected') return
+    execsReading = true
+    const at = Date.now()
+    ib.executions()
+      .then((list) => void (execsSeen = { at, list }))
+      .catch(() => {})
+      .finally(() => (execsReading = false))
+  }
   /**
    * Trades follow TWS: a position means open; no position and no orders left means closed or cancelled.
    * A new entry is not given up just because TWS hasn't listed its orders yet: TWS can hold an order (an order
@@ -1065,13 +1089,29 @@ export function createEngine(
       const mine = ib.state.orders.filter((o) => t.orderIds.includes(o.orderId))
       const live = mine.some((o) => !/Filled|Cancel|Inactive/i.test(o.status))
       checkProtected(t, !!held, now)
-      if (held) goneSince.delete(t.id)
+      if (held) {
+        goneSince.delete(t.id)
+        noSaleWarned.delete(t.id)
+      }
       // Sold by hand in TWS: the shares are gone but the stop and target still work, and would sell shares that aren't
       // there. A short wait first, since a filled stop or target can show before its partner's cancel does.
       if (t.status === 'open' && !held && live && !t.timeExitSent && t.exitNote !== SOLD_IN_TWS) {
         const since = orphanSince.get(t.id) ?? now
         orphanSince.set(t.id, since)
         if (now - since < ORPHAN_MS) continue
+        // Shares leave by a sale, so a sale must be on record. TWS's position list alone has been wrong (3 Dec: a
+        // library bug, then held stocks missing for a while), and cancelling on it left held shares unprotected.
+        if (!execsSeen || execsSeen.at < since) {
+          readExecs()
+          continue
+        }
+        if (!execsSeen.list.some((x) => x.symbol === t.symbol && x.side === 'SELL' && x.at >= t.openedAt)) {
+          if (!noSaleWarned.has(t.id)) {
+            noSaleWarned.add(t.id)
+            log('warn', `${t.symbol}: TWS lists no shares, but has no sale of ${t.symbol} on record, so the trade's stop and target are left working. If you sold it on an earlier day, cancel them in TWS.`)
+          }
+          continue
+        }
         orphanSince.delete(t.id)
         const working = mine.filter((o) => !/Filled|Cancel|Inactive/i.test(o.status)).map((o) => o.orderId)
         cancelAll(working)
@@ -1235,7 +1275,9 @@ export function createEngine(
   async function recordFills(): Promise<number> {
     if (ib.state.status !== 'connected') return 0
     let execs
+    let readAt = 0
     try {
+      readAt = Date.now()
       execs = await ib.executions()
     } catch (e) {
       if (Date.now() - fillsWarnedAt > 3600_000) {
@@ -1244,6 +1286,7 @@ export function createEngine(
       }
       return 0
     }
+    execsSeen = { at: readAt, list: execs }
     let added = 0
     for (const x of execs) {
       const m = APP_REF.exec(x.orderRef)
@@ -1784,6 +1827,6 @@ export function createEngine(
   /** When the scanner next runs on its own, epoch ms; null while it is off or trading is halted. */
   const nextScan = (now = Date.now()) => (settings.scanner && !settings.halted ? nextScanAt(now, settings.scanEveryMin, lastScanSlot) : null)
 
-  return { portfolio, unprotected, protectTrade, ownUnprotected, dismissOwn, ownShares, ownWatch, setOwnWatch, ownExits, protectOwn, cancelOwnOrder, closeOne, nextScan, poolDayPnl, timeExits, watchedSymbols, historyBars, reversalExits, rebuildTop, checkRules, updateSettings, limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, halt, resume, flatten, syncTrades, tick, start, stop }
+  return { portfolio, unprotected, protectTrade, ownUnprotected, dismissOwn, ownShares, ownWatch, setOwnWatch, ownExits, protectOwn, cancelOwnOrder, closeOne, nextScan, poolDayPnl, timeExits, watchedSymbols, historyBars, reversalExits, rebuildTop, checkRules, updateSettings, limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, rejectMany, halt, resume, flatten, syncTrades, tick, start, stop }
 }
 export type Engine = ReturnType<typeof createEngine>

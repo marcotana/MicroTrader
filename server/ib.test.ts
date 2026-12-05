@@ -1,5 +1,92 @@
 import { describe, expect, it } from 'vitest'
-import { bracketOrders, ibEndTime, ocaExitOrders, parseExecTime, pricePositions, realtimeQuote, type IbPosition } from './ib.ts'
+import { Subject, takeLast } from 'rxjs'
+import { IBApiNext } from '@stoqey/ib'
+import { bracketOrders, fixPositionRemoval, ibEndTime, keepSubscribed, ocaExitOrders, parseExecTime, pricePositions, realtimeQuote, verifiedPositions, type IbPosition } from './ib.ts'
+
+describe('verifiedPositions: a position that disappears is checked with a fresh request', () => {
+  const pos = (...symbols: string[]) => symbols.map((symbol) => ({ symbol }))
+  function setup() {
+    const feeds: Subject<{ symbol: string }[]>[] = []
+    const applied: string[][] = []
+    let checks = 0
+    verifiedPositions(() => (feeds.push(new Subject()), feeds[feeds.length - 1]), {
+      apply: (l) => applied.push(l.map((p) => p.symbol)),
+      checking: () => void checks++,
+      error: () => {},
+      again: (fn) => fn(),
+      track: () => {},
+    })
+    return { feeds, applied, checks: () => checks }
+  }
+
+  it("doesn't trust a list missing positions: it asks TWS again and applies only the fresh list", async () => {
+    const s = setup()
+    s.feeds[0].next(pos('MSTP', 'FAST', 'LNT', 'CSX', 'PFG', 'KO', 'AMCR'))
+    // @stoqey/ib 1.6.15 drops the closed position and every one listed after it (splice without a count)
+    s.feeds[0].next(pos('MSTP', 'FAST'))
+    expect(s.applied).toEqual([['MSTP', 'FAST', 'LNT', 'CSX', 'PFG', 'KO', 'AMCR']])
+    expect(s.checks()).toBe(1)
+    await Promise.resolve()
+    expect(s.feeds).toHaveLength(2) // a fresh request
+    s.feeds[1].next(pos('MSTP', 'FAST', 'CSX', 'PFG', 'KO', 'AMCR')) // only LNT really closed
+    expect(s.applied[1]).toEqual(['MSTP', 'FAST', 'CSX', 'PFG', 'KO', 'AMCR'])
+  })
+
+  it('new positions and a confirmed close are applied as they come', async () => {
+    const s = setup()
+    s.feeds[0].next(pos('AAA'))
+    s.feeds[0].next(pos('AAA', 'BBB'))
+    expect(s.applied).toEqual([['AAA'], ['AAA', 'BBB']])
+    s.feeds[0].next(pos('BBB'))
+    await Promise.resolve()
+    s.feeds[1].next(pos('BBB'))
+    s.feeds[1].next(pos('BBB', 'CCC'))
+    expect(s.applied).toEqual([['AAA'], ['AAA', 'BBB'], ['BBB'], ['BBB', 'CCC']])
+    expect(s.checks()).toBe(1)
+  })
+})
+
+describe('keepSubscribed: an account feed that errors', () => {
+  it('reports the error and subscribes again instead of throwing, and keeps delivering', () => {
+    const feeds: Subject<number>[] = []
+    const got: number[] = []
+    const errors: string[] = []
+    const later: (() => void)[] = []
+    keepSubscribed(
+      () => (feeds.push(new Subject<number>()), feeds[feeds.length - 1]),
+      { next: (v) => got.push(v), error: (e) => errors.push(e.message), again: (fn) => later.push(fn), track: () => {} },
+    )
+    feeds[0].next(1)
+    // TWS routes "order 4 not found" (10147) to whichever request has id 4: rxjs would throw it with no error handler
+    expect(() => feeds[0].error({ error: new Error('OrderId 4 that needs to be cancelled is not found.') })).not.toThrow()
+    expect(errors).toEqual(['OrderId 4 that needs to be cancelled is not found.'])
+    later.forEach((fn) => fn())
+    expect(feeds).toHaveLength(2)
+    feeds[1].next(2)
+    expect(got).toEqual([1, 2])
+  })
+})
+
+describe('keepSubscribed: a feed that completes', () => {
+  it('is requested again, so a list TWS sends once (open orders) stays current', () => {
+    const feeds: Subject<string[]>[] = []
+    const got: string[][] = []
+    const later: (() => void)[] = []
+    keepSubscribed(
+      () => (feeds.push(new Subject<string[]>()), feeds[feeds.length - 1].pipe(takeLast(1))),
+      { next: (v) => got.push(v), error: () => {}, again: (fn) => later.push(fn), track: () => {} },
+    )
+    feeds[0].next(['2']) // a partial list while TWS is still sending: not used
+    feeds[0].next(['2', '3'])
+    expect(got).toEqual([])
+    feeds[0].complete()
+    expect(got).toEqual([['2', '3']])
+    later.splice(0).forEach((fn) => fn())
+    feeds[1].next(['2', '3', '37'])
+    feeds[1].complete()
+    expect(got).toEqual([['2', '3'], ['2', '3', '37']])
+  })
+})
 
 describe('ib', () => {
   it('parseExecTime reads TWS execution times', () => {
@@ -59,5 +146,37 @@ describe('ibEndTime', () => {
   it('is the UTC time as TWS takes it for historical data: yyyymmdd-hh:mm:ss', () => {
     expect(ibEndTime(Date.parse('2026-12-02T16:00:00Z'))).toBe('20261202-16:00:00')
     expect(ibEndTime(Date.parse('2026-11-25T09:05:07.999Z'))).toBe('20261125-09:05:07')
+  })
+})
+
+describe('fixPositionRemoval: a position that goes to zero removes only itself', () => {
+  type Pos = { contract: { conId: number; symbol: string }; pos: number }
+  // The library's own handlers, run on a stand-in subscription; nothing connects.
+  const setup = () => {
+    const a = new IBApiNext({ host: '127.0.0.1', port: 1 })
+    fixPositionRemoval(a)
+    const h = a as unknown as {
+      onPosition: (subs: Map<number, unknown>, account: string, contract: object, pos: number, avgCost: number) => void
+      onUpdatePortfolio: (subs: Map<number, unknown>, contract: object, pos: number, mp: number, mv: number, avg: number, u: number, r: number, account: string) => void
+    }
+    const sub = { endEventReceived: false, instanceId: 'getAccountUpdates', lastAllValue: undefined as any, next(v: { all: unknown }) { this.lastAllValue = v.all } }
+    const subs = new Map([[1, sub]])
+    return { h, sub, subs }
+  }
+  const c = (conId: number) => ({ conId, symbol: `S${conId}` })
+  const symbols = (list: Pos[]) => list.filter((p) => p.pos !== 0).map((p) => p.contract.symbol)
+
+  it('keeps the positions listed after a zero row that TWS sends again', () => {
+    const { h, sub, subs } = setup()
+    ;[1, 2, 3, 4, 5].forEach((id) => h.onPosition(subs, 'DU1', c(id), id === 2 ? 0 : 10, 1))
+    h.onPosition(subs, 'DU1', c(2), 0, 0)
+    expect(symbols(sub.lastAllValue.get('DU1'))).toEqual(['S1', 'S3', 'S4', 'S5'])
+  })
+
+  it('does the same for the portfolio updates', () => {
+    const { h, sub, subs } = setup()
+    ;[1, 2, 3].forEach((id) => h.onUpdatePortfolio(subs, c(id), id === 1 ? 0 : 10, 1, 1, 1, 0, 0, 'DU1'))
+    h.onUpdatePortfolio(subs, c(1), 0, 1, 0, 0, 0, 0, 'DU1')
+    expect(symbols(sub.lastAllValue.portfolio.get('DU1'))).toEqual(['S2', 'S3'])
   })
 })

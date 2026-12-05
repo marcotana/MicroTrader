@@ -3,7 +3,11 @@ import vue from '@vitejs/plugin-vue'
 import { fileURLToPath, URL } from 'node:url'
 import { createApi } from './server/api.ts'
 
-/** Mounts the local API at /api. One instance per process: the engine holds the TWS connection and the scanner. */
+/**
+ * Mounts the local API at /api. One instance per process: the engine holds the TWS connection and the scanner. It
+ * starts as soon as the server listens, not on the first request, so after a restart the bots and the TWS connection
+ * run with no page open. (Test runs build a server that never listens, so they don't start it.)
+ */
 function api(): Plugin {
   let a: ReturnType<typeof createApi> | null = null
   const get = () => (a ??= createApi(fileURLToPath(new URL('.', import.meta.url))))
@@ -11,10 +15,12 @@ function api(): Plugin {
     name: 'microtrader-api',
     configureServer(server) {
       server.middlewares.use((req, res, next) => void get().handle(req, res, next))
+      server.httpServer?.once('listening', () => void get())
       server.httpServer?.once('close', () => a?.close())
     },
     configurePreviewServer(server) {
       server.middlewares.use((req, res, next) => void get().handle(req, res, next))
+      server.httpServer?.once('listening', () => void get())
     },
   }
 }

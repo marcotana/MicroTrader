@@ -1,5 +1,5 @@
 import { BarSizeSetting, ConnectionState, IBApiNext, Instrument, LocationCode, MarketDataType, OrderAction, OrderType, ScanCode, Stock, TimeInForce, WhatToShow, type Order } from '@stoqey/ib'
-import type { Subscription } from 'rxjs'
+import { map, takeLast, timeout, config as rxConfig, type Observable, type Subscription } from 'rxjs'
 import type { DailyScan } from '../src/core/groups.ts'
 import type { Bar, Timeframe } from '../src/core/types.ts'
 
@@ -151,6 +151,102 @@ export function realtimeQuote(ticks: ReadonlyMap<number, { value?: number }>): {
   return { bid: get(1), ask: get(2), last: get(4) }
 }
 const ibError = (e: unknown) => new Error((e as { error?: Error })?.error?.message ?? String(e))
+
+// An rxjs error nobody handles is thrown on its own and ends the server, open trades unwatched. Log it instead.
+rxConfig.onUnhandledError = (e) => console.error('Unhandled TWS stream error (logged, not fatal):', e)
+
+/**
+ * Subscribes to a long-lived TWS feed and subscribes again after it errors. TWS reports some errors by order id
+ * (10147 "order to cancel not found"), and the library hands them to whichever request has that number, so any feed
+ * can be ended by an error that isn't its own; without this the feed would stop and its data go stale.
+ */
+export function keepSubscribed<T>(
+  make: () => Observable<T>,
+  on: { next: (v: T) => void; error: (e: Error) => void; again: (fn: () => void) => void; track: (s: Subscription) => void },
+) {
+  const start = () =>
+    on.track(
+      make().subscribe({
+        next: on.next,
+        error: (e) => {
+          on.error(ibError(e))
+          on.again(start)
+        },
+        // Some feeds end after one full list (open orders): asking again keeps them current.
+        complete: () => on.again(start),
+      }),
+    )
+  start()
+}
+
+/**
+ * The positions feed, checked: a list that lost a position isn't trusted. @stoqey/ib 1.6.15 removes a position that
+ * went to zero with `splice(i)`, dropping every position listed after it too; acting on that list would treat held
+ * shares as sold outside the app and cancel their stops. So when a position disappears, `checking` is called (the
+ * caller marks positions unsynced) and the feed is requested again: a fresh request starts from a clean list, which
+ * is applied whatever it holds. Ending the only subscriber drops the library's cached list, so the new one is fresh.
+ */
+export function verifiedPositions<P extends { symbol: string }>(
+  open: () => Observable<P[]>,
+  on: { apply: (list: P[]) => void; checking: () => void; error: (e: Error) => void; again: (fn: () => void) => void; track: (s: Subscription) => void },
+) {
+  let current: Subscription | null = null
+  let held: string[] | null = null
+  let checking = false
+  const start = () => {
+    current?.unsubscribe()
+    const s = open().subscribe({
+      next: (list) => {
+        const now = list.map((p) => p.symbol)
+        if (!checking && held?.some((x) => !now.includes(x))) {
+          checking = true
+          on.checking()
+          // Not from inside this callback: the old subscription must be ended before the new request is made.
+          queueMicrotask(start)
+          return
+        }
+        checking = false
+        held = now
+        on.apply(list)
+      },
+      error: (e) => {
+        on.error(ibError(e))
+        on.again(start)
+      },
+    })
+    current = s
+    on.track(s)
+  }
+  start()
+}
+/**
+ * Fixes @stoqey/ib 1.6.15's position lists. When a position it holds comes again with zero shares, the library removes
+ * it with `splice(i)`, dropping every position listed after it too. TWS sends zero rows for positions closed today, and
+ * sends them again (portfolio updates every few minutes, a repeated positions request), so held stocks vanished from
+ * the lists. Before the library's handler runs, a zero row's position is moved to the end of its list, so `splice(i)`
+ * removes that one alone. The handlers are instance fields read when a feed starts: call this before any feed.
+ */
+export function fixPositionRemoval(a: IBApiNext) {
+  type Entry = { contract: { conId?: number } }
+  type Sub = { lastAllValue?: unknown }
+  const toEnd = (list: Entry[] | undefined, conId: number | undefined) => {
+    const i = list?.findIndex((p) => p.contract.conId == conId) ?? -1
+    if (list && i >= 0 && i < list.length - 1) list.push(...list.splice(i, 1))
+  }
+  const h = a as unknown as Record<'onPosition' | 'onUpdatePortfolio', (subs: Map<number, Sub>, ...args: any[]) => void>
+  const position = h.onPosition
+  h.onPosition = (subs, account: string, contract: Entry['contract'], pos: number, ...rest) => {
+    if (!pos) for (const s of subs.values()) toEnd((s.lastAllValue as Map<string, Entry[]> | undefined)?.get(account), contract.conId)
+    position(subs, account, contract, pos, ...rest)
+  }
+  const portfolio = h.onUpdatePortfolio
+  h.onUpdatePortfolio = (subs, contract: Entry['contract'], pos: number, ...rest) => {
+    const account = rest[rest.length - 1] as string
+    if (!pos) for (const s of subs.values()) toEnd((s.lastAllValue as { portfolio?: Map<string, Entry[]> } | undefined)?.portfolio?.get(account), contract.conId)
+    portfolio(subs, contract, pos, ...rest)
+  }
+}
+
 /** A TWS bar as the app's Bar; times come as epoch seconds (YYYYMMDD for daily bars, taken at 9:30 ET). */
 function fromIbBar(b: { time?: string | number; open?: number; high?: number; low?: number; close?: number; volume?: number }): Bar {
   const t = String(b.time ?? '')
@@ -196,6 +292,7 @@ export function createIb() {
     state.status = 'connecting'
     state.error = null
     const a = new IBApiNext({ host, port, reconnectInterval: 15_000 })
+    fixPositionRemoval(a)
     api = a
     subs.push(
       a.error.subscribe((e) => {
@@ -223,31 +320,76 @@ export function createIb() {
       state.paper = !!state.account && /^D/i.test(state.account)
       // Real-time where the account has a subscription, delayed otherwise.
       a.setMarketDataType(MarketDataType.DELAYED_FROZEN)
-      subs.push(
-        a.getAccountSummary('All', 'NetLiquidation,TotalCashValue').subscribe((u) => {
+      // Each account feed comes back 2 s after an error, while this connection is still the live one.
+      const feed = <T>(name: string, make: () => Observable<T>, next: (v: T) => void) =>
+        keepSubscribed(make, {
+          next,
+          error: (e) => {
+            state.error = `${name}: ${e.message}`
+            touch()
+          },
+          again: (fn) => void setTimeout(() => api === a && state.status === 'connected' && fn(), 2_000),
+          // The orders are asked for every 2 s: ended subscriptions are let go.
+          track: (s) => void (subs = subs.filter((x) => !x.closed)).push(s),
+        })
+      feed(
+        'Account summary',
+        () => a.getAccountSummary('All', 'NetLiquidation,TotalCashValue'),
+        (u) => {
           const acct = state.account ? u.all.get(state.account) : u.all.values().next().value
           state.netLiq = num(acct?.get('NetLiquidation')?.get('USD')?.value)
           state.cash = num(acct?.get('TotalCashValue')?.get('USD')?.value)
           touch()
-        }),
-        a.getPositions().subscribe((u) => {
-          const list = state.account ? (u.all.get(state.account) ?? []) : [...u.all.values()].flat()
-          rawPositions = list
-            .filter((p) => p.pos !== 0)
-            .map((p) => ({ symbol: fromIb(p.contract.symbol), shares: p.pos, avgCost: p.avgCost ?? 0, marketPrice: null, marketValue: null, unrealized: null }))
-          state.positions = pricePositions(rawPositions, quotes)
-          gotPositions = true
-          state.synced = gotOrders
-          touch()
-        }),
-        // Market price, value and unrealised P&L per position: TWS sends them through account updates, about every 3 minutes.
-        a.getAccountUpdates(state.account ?? undefined).subscribe((u) => {
+        },
+      )
+      verifiedPositions(
+        () =>
+          a.getPositions().pipe(
+            map((u) =>
+              (state.account ? (u.all.get(state.account) ?? []) : [...u.all.values()].flat())
+                .filter((p) => p.pos !== 0)
+                .map((p) => ({ symbol: fromIb(p.contract.symbol), shares: p.pos ?? 0, avgCost: p.avgCost ?? 0, marketPrice: null, marketValue: null, unrealized: null })),
+            ),
+          ),
+        {
+          apply: (list) => {
+            rawPositions = list
+            state.positions = pricePositions(rawPositions, quotes)
+            gotPositions = true
+            state.synced = gotOrders
+            touch()
+          },
+          // Until the fresh list arrives nothing may act on positions: the engine and the bots wait while unsynced.
+          checking: () => {
+            gotPositions = false
+            state.synced = false
+            touch()
+          },
+          error: (e) => {
+            state.error = `Positions: ${e.message}`
+            touch()
+          },
+          again: (fn) => void setTimeout(() => api === a && state.status === 'connected' && fn(), 2_000),
+          track: (s) => subs.push(s),
+        },
+      )
+      // Market price, value and unrealised P&L per position: TWS sends them through account updates, about every 3 minutes.
+      feed(
+        'Account updates',
+        () => a.getAccountUpdates(state.account ?? undefined),
+        (u) => {
           const list = state.account ? (u.all.portfolio?.get(state.account) ?? []) : [...(u.all.portfolio?.values() ?? [])].flat()
           quotes = new Map(list.map((p) => [fromIb(p.contract.symbol ?? ''), { marketPrice: num(p.marketPrice), marketValue: num(p.marketValue), unrealized: num(p.unrealizedPNL) }]))
           state.positions = pricePositions(rawPositions, quotes)
           touch()
-        }),
-        a.getOpenOrders().subscribe((u) => {
+        },
+      )
+      // TWS sends the open orders once and the library then ends the feed, so it's asked for again every 2 s. Only
+      // the complete list is used: while one is arriving the library also passes on partial lists.
+      feed(
+        'Open orders',
+        () => a.getOpenOrders().pipe(takeLast(1), timeout(30_000)),
+        (u) => {
           state.orders = u.all.map((o) => ({
             orderId: o.orderId,
             parentId: o.order.parentId ?? 0,
@@ -265,16 +407,19 @@ export function createIb() {
           gotOrders = true
           state.synced = gotPositions
           touch()
-        }),
+        },
       )
-      if (state.account)
-        subs.push(
-          a.getPnL(state.account).subscribe((p) => {
+      const account = state.account
+      if (account)
+        feed(
+          'P&L',
+          () => a.getPnL(account),
+          (p) => {
             state.dayPnl = num(p.dailyPnL)
             state.unrealized = num(p.unrealizedPnL)
             state.realized = num(p.realizedPnL)
             touch()
-          }),
+          },
         )
     } catch (e) {
       state.error = (e as Error).message

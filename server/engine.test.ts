@@ -250,6 +250,18 @@ describe('engine: bot instances', () => {
     expect(db.getProposal('p1')).toMatchObject({ status: 'rejected', note: 'Bot deleted' })
   })
 
+  it('skip all skips the open proposals shown, and only those', () => {
+    const db = openDb(':memory:')
+    const e = createEngine(db, fakeIb())
+    const add = (id: string, status: 'open' | 'approved' = 'open') => db.addProposal({ id, createdAt: 1, expiresAt: Date.now() + 6e5, symbol: id.toUpperCase(), bot: 'vwap', strategy: 'vwap', style: 'intraday', barT: 1, entry: 10, stop: 9, target: 12, shares: 5, why: [], source: 'test', status, note: null, decidedAt: null })
+    add('p1')
+    add('p2')
+    add('p3', 'approved')
+    add('p4') // came after the page was drawn
+    expect(e.rejectMany(['p1', 'p2', 'p3', 'nope'])).toBe(2)
+    expect(['p1', 'p2', 'p3', 'p4'].map((id) => db.getProposal(id)?.status)).toEqual(['rejected', 'rejected', 'approved', 'open'])
+  })
+
   it('a save without bots keeps them', () => {
     const db = openDb(':memory:')
     const e = createEngine(db, fakeIb())
@@ -1339,22 +1351,46 @@ describe('engine: approval and auto pools', () => {
     return cancelled
   }
 
-  it('a trade sold by hand in TWS: its stop and target are cancelled and it closes as sold in TWS', () => {
+  it('a trade sold by hand in TWS: its stop and target are cancelled and it closes as sold in TWS', async () => {
     const db = openDb(':memory:')
     const t = approvalTrade(db)
     const ib = poolIb([])
+    ;(ib as unknown as { executions: () => Promise<IbExecution[]> }).executions = async () => [{ execId: 'h1', orderRef: '', symbol: 'AAA', side: 'SELL', shares: 100, price: 11, at: Date.now(), commission: 1 }]
     const cancelled = withCancels(ib)
     ;(ib.state as { orders: unknown[] }).orders = [order(6), order(7)]
     const e = realEngine(db, ib)
     const now = Date.now()
     e.syncTrades(now)
     expect(cancelled).toEqual([]) // a moment's gap between the position and the orders is normal
-    e.syncTrades(now + 16_000)
+    e.syncTrades(now + 16_000) // reads the executions: the sale must be on record
+    await new Promise((r) => setTimeout(r))
+    e.syncTrades(now + 17_000)
     expect(cancelled).toEqual([6, 7])
     expect(db.activeTrades()[0]).toMatchObject({ id: t.id, status: 'open', exitNote: expect.stringMatching(/Sold in TWS/) })
     ;(ib.state as { orders: unknown[] }).orders = [order(6, 'Cancelled'), order(7, 'Cancelled')]
     e.syncTrades(now + 18_000)
     expect(db.listTrades().find((x) => x.id === t.id)).toMatchObject({ status: 'closed', exitNote: expect.stringMatching(/Sold in TWS/) })
+  })
+
+  it("a position missing from TWS's list with no sale on record keeps its stop and target", async () => {
+    // 3 Dec: TWS's position list lost held stocks twice, and their stops and targets were cancelled with the shares still there
+    const db = openDb(':memory:')
+    const t = approvalTrade(db)
+    const ib = poolIb([])
+    ;(ib as unknown as { executions: () => Promise<IbExecution[]> }).executions = async () => [
+      { execId: 'b1', orderRef: '', symbol: 'AAA', side: 'BUY', shares: 100, price: 10, at: Date.now(), commission: 1 },
+      { execId: 's1', orderRef: '', symbol: 'ZZZ', side: 'SELL', shares: 10, price: 10, at: Date.now(), commission: 1 },
+    ]
+    const cancelled = withCancels(ib)
+    ;(ib.state as { orders: unknown[] }).orders = [order(6), order(7)]
+    const e = realEngine(db, ib)
+    const now = Date.now()
+    e.syncTrades(now)
+    e.syncTrades(now + 16_000)
+    await new Promise((r) => setTimeout(r))
+    for (let s = 17; s < 300; s += 20) e.syncTrades(now + s * 1000)
+    expect(cancelled).toEqual([])
+    expect(db.activeTrades()[0]).toMatchObject({ id: t.id, status: 'open', exitNote: null })
   })
 
   it('a trade still held, or being closed by the app, is not taken for one sold by hand', () => {
