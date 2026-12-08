@@ -63,6 +63,8 @@ export interface TradeRow {
   account: string
   /** Who opened it: an approved proposal, or an auto-bot with no approval step. Each has its own limits. */
   mode: TradeMode
+  /** Why the bot bought: the signal's plain-language reasons, saved when the order was placed. Read back as [] when none were. */
+  why?: string[]
 }
 export type TradeMode = 'approval' | 'auto'
 
@@ -117,6 +119,8 @@ export const MIGRATIONS = [
   `CREATE TABLE auto_bars (symbol TEXT NOT NULL, day TEXT NOT NULL, bars TEXT NOT NULL, PRIMARY KEY (symbol, day));
    CREATE TABLE auto_tests (id TEXT PRIMARY KEY, batch TEXT NOT NULL, at INTEGER NOT NULL, row TEXT NOT NULL, detail TEXT NOT NULL);
    CREATE INDEX auto_tests_at ON auto_tests (at);`,
+  `ALTER TABLE trades ADD COLUMN why TEXT NOT NULL DEFAULT '[]';
+   UPDATE trades SET why = (SELECT p.why FROM proposals p WHERE p.id = trades.id) WHERE id IN (SELECT id FROM proposals);`,
 ]
 
 type Raw = Record<string, unknown>
@@ -170,6 +174,7 @@ const trade = (r: Raw): TradeRow => ({
   exitSentAt: Number(r.time_exit_sent) > 1 ? Number(r.time_exit_sent) : null,
   account: String(r.account ?? ''),
   mode: r.mode === 'auto' ? 'auto' : 'approval',
+  why: JSON.parse(String(r.why ?? '[]')),
 })
 /** A headline as read: `symbol` is the stock whose feed it came from, null for the market feed. Scored when read back. */
 export interface NewsRow {
@@ -288,8 +293,8 @@ export function openDb(path: string) {
     },
 
     addTrade(t: TradeRow) {
-      db.prepare('INSERT INTO trades (id, symbol, bot, strategy, style, shares, lim, stop, target, order_ids, opened_at, day, status, exit_note, closed_at, time_exit_sent, account, mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
-        t.id, t.symbol, t.bot, t.strategy, t.style, t.shares, t.limit, t.stop, t.target, JSON.stringify(t.orderIds), t.openedAt, t.day, t.status, t.exitNote, t.closedAt, exitCol(t), t.account, t.mode,
+      db.prepare('INSERT INTO trades (id, symbol, bot, strategy, style, shares, lim, stop, target, order_ids, opened_at, day, status, exit_note, closed_at, time_exit_sent, account, mode, why) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        t.id, t.symbol, t.bot, t.strategy, t.style, t.shares, t.limit, t.stop, t.target, JSON.stringify(t.orderIds), t.openedAt, t.day, t.status, t.exitNote, t.closedAt, exitCol(t), t.account, t.mode, JSON.stringify(t.why ?? []),
       )
     },
     /** The trade whose id starts with an order reference's 8 characters; undefined when none or more than one match. */

@@ -31,10 +31,19 @@ Needs IIS with URL Rewrite and Application Request Routing. It tests and builds,
 `E:\Projects\microtrader\sites\main` along with `deploy\web.config`. It sets up the IIS site on 127.0.0.1 only, http and
 https, with a self-signed certificate trusted on this PC, adds the hosts entry and turns on the ARR proxy for `/api`. It
 then restarts the Node server on 127.0.0.1:5191 through the "Microtrader dev backend" scheduled task, which runs as you
-(not elevated) and also starts the server at logon. Every step checks what's already there, so it's safe to run again.
+(not elevated). Every step checks what's already there, so it's safe to run again.
+
+The task also starts the server when the computer starts, before you sign in, and checks every 5 minutes that it's
+still running (`deploy\ensure-backend.ps1`, which the deploy copies to `%ProgramData%\Microtrader`). At startup it waits
+up to 5 minutes for this drive, then tries three more times a minute apart. TWS only runs once you're signed in; until
+then the server retries the connection every 15 s. Starts and failures are logged in
+`%LOCALAPPDATA%\Microtrader\backend-launcher.log`.
 
 The deployed server and `npm run dev` each run the bots engine and connect to TWS with the same client id: run one of
-them at a time. The site refuses requests that don't come from this PC (IIS rule and the API's host check).
+them at a time. The task leaves the deployed server off while `npm run dev` is answering on port 5190, and starts it
+again within 5 minutes of you stopping that. To keep it off for longer, run `Disable-ScheduledTask "Microtrader dev backend"`
+(and `Enable-ScheduledTask` afterwards). The site refuses requests that don't come from this PC (IIS rule and the API's
+host check).
 
 ## How it works
 
@@ -138,6 +147,12 @@ them at a time. The site refuses requests that don't come from this PC (IIS rule
   every 5 minutes while the market is open and once after the close, per IBKR account, so paper and live never mix;
   `GET /api/pnl?range=1D|1W|1M|All` serves them to the Dashboard's chart. TWS only reports a day's executions that
   same day: a trade that filled while the app was off shows "Fill not recorded" and is left out of the totals.
+- Why each trade happened (`src/core/tradeWhy.ts`): under each row in Trades, a Bought line (the signal's reasons,
+  saved on the trade when the order is placed, for approval and auto-bot trades alike) and a line for how it ended.
+  A trade closed by its own bracket says "Stop hit" or "Target reached" with the sell price, read from the average
+  sell fill (at or nearer the stop is the stop); other exits keep their note ("Closed at 3:55 pm", "Sold in TWS").
+  The label is Sold once a sale is recorded, Selling while an exit is on its way, Ended when the trade closed with
+  no sale recorded, Cancelled when the entry never filled.
 - Proposals tab: the scanner (on/off, Scan now, last scan), the proposals waiting for you with Approve and send or Skip,
   and the last 20 decisions. The tab shows how many are waiting, and so does a line on the Dashboard.
 - Dashboard: tiles (P&L of all bots, today, open positions, account, outlook), the P&L chart with a line per
