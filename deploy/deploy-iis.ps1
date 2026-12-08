@@ -12,7 +12,9 @@
   5. ARR proxy: IIS serves the static files and forwards /api to the Microtrader Node server on 127.0.0.1:5191
   6. Copies dist\ into the site folder (mirrored: anything else there is deleted) plus deploy\web.config
   7. Restarts the Node server (the API, the bots engine and the TWS connection) through the
-     "Microtrader dev backend" scheduled task, so it runs as you and not elevated; the task also starts it at logon
+     "Microtrader dev backend" scheduled task, so it runs as you and not elevated. The task also starts it when the
+     computer starts, before anyone signs in, and again within a few minutes whenever it isn't running
+     (deploy\ensure-backend.ps1, copied to %ProgramData%\Microtrader so it's there even while the code drive isn't)
   8. Smoke test
 
   The site has no login and can place orders in an IBKR account, so it is bound to this computer only, web.config
@@ -83,15 +85,21 @@ try {
             Step "Installing packages (npm ci)"
             # npm ci deletes node_modules, and Windows won't delete a native module a running process has loaded.
             # Stop the deployed server first (it is restarted below); anything else from this folder must be closed by hand.
+            # The task is switched off meanwhile, or it would start the server again in the middle of the install.
+            $paused = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            if ($paused) { $paused | Disable-ScheduledTask | Out-Null }
+            $off = "The deployed server was stopped and its task is disabled, so it stays off until the next deploy."
             & (Join-Path $PSScriptRoot "start-backend.ps1") -Port $BackendPort -StopOnly
             $modules = [regex]::Escape((Join-Path $root "node_modules"))
             $users = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -match $modules })
             if ($users.Count) {
                 $list = ($users | ForEach-Object { "  PID $($_.ProcessId): $($_.CommandLine)" }) -join "`n"
-                throw "These processes use $root\node_modules, so npm ci can't replace it. Stop them (for example npm run dev, or vitest), then deploy again. The deployed server was stopped and stays off until then.`n$list"
+                throw "These processes use $root\node_modules, so npm ci can't replace it. Stop them (for example npm run dev, or vitest), then deploy again. $off`n$list"
             }
             npm ci --no-audit --no-fund
-            if ($LASTEXITCODE) { throw "npm ci failed" }
+            if ($LASTEXITCODE) { throw "npm ci failed. $off" }
+            # Installed: the task may start the server again while the tests and the build run.
+            if ($paused) { $paused | Enable-ScheduledTask | Out-Null }
         }
         if (-not $SkipTests) {
             Step "Running the tests"
@@ -204,13 +212,26 @@ if (-not ($vars | Where-Object name -eq "HTTP_X_FORWARDED_PROTO")) {
 # ---------------------------------------------------------------- Node server (api + bots engine)
 Step "Restarting the Microtrader server as $runAs"
 $start = Join-Path $PSScriptRoot "start-backend.ps1"
-$action = New-ScheduledTaskAction -Execute "powershell.exe" `
-    -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$start`" -Port $BackendPort" -WorkingDirectory $root
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $runAs
-$principal = New-ScheduledTaskPrincipal -UserId $runAs -LogonType Interactive -RunLevel Limited   # never elevated
-$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings `
-    -Description "Microtrader api on 127.0.0.1:$BackendPort for https://$HostName (code: $root)" -Force | Out-Null
+# The task runs a copy of ensure-backend.ps1 on the system drive, with that folder as its working directory: when
+# Windows starts, the drive with the code may not be ready, and a task whose script or working directory is missing
+# fails at once (0x8007010B) instead of waiting. The copy waits for the code folder, then runs start-backend.ps1.
+$launcherDir = Join-Path $env:ProgramData "Microtrader"
+$launcher = Join-Path $launcherDir "ensure-backend.ps1"
+New-Item -ItemType Directory -Force -Path $launcherDir | Out-Null
+Copy-Item (Join-Path $PSScriptRoot "ensure-backend.ps1") $launcher -Force
+$action = New-ScheduledTaskAction -Execute "powershell.exe" -WorkingDirectory $launcherDir `
+    -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$launcher`" -Repo `"$root`" -Port $BackendPort"
+# When the computer starts, and every 5 minutes from then on (the launcher does nothing while the server answers).
+$triggers = @(
+    (New-ScheduledTaskTrigger -AtStartup),
+    (New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 5))
+)
+# S4U: runs whether or not you're signed in, with no password stored. Never elevated.
+$principal = New-ScheduledTaskPrincipal -UserId $runAs -LogonType S4U -RunLevel Limited
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -StartWhenAvailable -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $triggers -Principal $principal -Settings $settings `
+    -Description "Microtrader api on 127.0.0.1:$BackendPort for https://$HostName (code: $root). Starts it with the computer and whenever it isn't running." -Force | Out-Null
 
 # Stop the old server from here: one started from an elevated shell can't be stopped by the non-elevated task.
 & $start -Port $BackendPort -StopOnly
@@ -231,7 +252,7 @@ $info = Get-ScheduledTaskInfo -TaskName $taskName
 if ($info.LastTaskResult -ne 0) {
     $errLog = Join-Path $root "data\logs\backend.err.log"
     $tail = if (Test-Path $errLog) { (Get-Content $errLog -Tail 20) -join "`n" } else { "(no $errLog)" }
-    throw "The Microtrader server didn't start (task result $($info.LastTaskResult)).`n$tail"
+    throw "The Microtrader server didn't start (task result $($info.LastTaskResult)). The launcher's own log is %LOCALAPPDATA%\Microtrader\backend-launcher.log, in the profile of $runAs.`n$tail"
 }
 Write-Host "Server listening on 127.0.0.1:$BackendPort"
 
@@ -267,6 +288,6 @@ if (-not $ok) {
 
 Write-Host "`nMicrotrader is deployed: $url" -ForegroundColor Green
 Write-Host "  Site folder : $SitePath"
-Write-Host "  Server      : 127.0.0.1:$BackendPort, task '$taskName' (as $runAs, also at logon)"
+Write-Host "  Server      : 127.0.0.1:$BackendPort, task '$taskName' (as $runAs; starts with the computer, checked every 5 minutes)"
 Write-Host "  Database    : $root\data\microtrader.db   (back it up)"
 Write-Host "  Firefox only: set security.enterprise_roots.enabled = true in about:config to trust the certificate."
