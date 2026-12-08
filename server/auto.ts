@@ -358,7 +358,7 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
       const ref = refOf({ id })
       try {
         const orderIds = await ib.placeBracket({ symbol, shares: check.shares, limit, stop, target, swing: false, ref })
-        db.addTrade({ id, symbol, bot: botId, strategy: bot.strategy, style: 'intraday', shares: check.shares, limit, stop, target, orderIds, openedAt: t, day: marketClock(t).day, status: 'working', exitNote: null, closedAt: null, timeExitSent: false, account: ib.state.account ?? '', mode: 'auto' })
+        db.addTrade({ id, symbol, bot: botId, strategy: bot.strategy, style: 'intraday', shares: check.shares, limit, stop, target, orderIds, openedAt: t, day: marketClock(t).day, status: 'working', exitNote: null, closedAt: null, timeExitSent: false, account: ib.state.account ?? '', mode: 'auto', why: sig.why })
         note(`${tag()} ${bot.name}: buy ${check.shares} ${symbol} at up to ${money(limit)}, stop ${money(stop)}, target ${money(target)} (aims for ${money(check.net)} after fees). ${sig.why.join('; ')}`)
       } catch (e) {
         note(`${bot.name}: ${symbol} order failed: ${(e as Error).message}`, 'error')

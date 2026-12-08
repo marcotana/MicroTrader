@@ -5,6 +5,7 @@ import { checkOrder, proposalExpiry, sizeShares } from '../src/core/risk.ts'
 import { DAILY_SEEDS, INDEX_SOURCES, isAutoList, SECTORS, TOP_SIZES, checkBudget, cleanSymbols, intradayLoad, rankByDollarVolume, resolveUniverse, sectorGroupId, type DailyScan, type Group, type TopSpec, type Universe } from '../src/core/groups.ts'
 import { MARKET_SYMBOL, MY_WATCHLIST, START_WATCHLIST, botName, cleanSettings, migrateLegacy, type BotSettings, type Settings } from '../src/core/settings.ts'
 import { emptyPnl, summarize, tradeResult, type BotPnl, type TradeResult } from '../src/core/pnl.ts'
+import { BRACKET_FILLED } from '../src/core/tradeWhy.ts'
 import { WINDOW_LABEL, capUses, inMarket, spentSince, washBlocks, windowEnd, windowKey, windowLoss, windowStart, type CapUse, type LimitTrade } from '../src/core/limits.ts'
 import type { LossRule, LossWindow } from '../src/core/settings.ts'
 import type { ProposalRow, TradeMode, TradeRow } from './db.ts'
@@ -1002,7 +1003,7 @@ export function createEngine(
     const limit = req.limit
     try {
       const orderIds = await ib.placeBracket(req)
-      db.addTrade({ id: p.id, symbol: p.symbol, bot: p.bot, strategy: p.strategy, style: p.style, shares: p.shares, limit, stop: p.stop, target: p.target, orderIds, openedAt: now, day: clock.day, status: 'working', exitNote: null, closedAt: null, timeExitSent: false, account: ib.state.account ?? '', mode: 'approval' })
+      db.addTrade({ id: p.id, symbol: p.symbol, bot: p.bot, strategy: p.strategy, style: p.style, shares: p.shares, limit, stop: p.stop, target: p.target, orderIds, openedAt: now, day: clock.day, status: 'working', exitNote: null, closedAt: null, timeExitSent: false, account: ib.state.account ?? '', mode: 'approval', why: p.why })
       db.decideProposal(id, 'approved', `Bracket sent: buy ${p.shares} at ≤ $${limit.toFixed(2)}`)
       log('order', `${ib.state.paper ? 'PAPER' : 'LIVE'} buy ${p.shares} ${p.symbol} limit $${limit.toFixed(2)}, stop $${p.stop.toFixed(2)}, target $${p.target.toFixed(2)} (orders ${orderIds.join(', ')})`)
       return { ok: true, blocks: [], warnings: g.warnings }
@@ -1143,7 +1144,7 @@ export function createEngine(
         log('order', `${t.symbol} entry filled`)
       } else if (!held && !live) {
         const status = t.status === 'open' ? 'closed' : 'cancelled'
-        let note = t.exitNote ?? (status === 'closed' ? 'Stop or target filled' : 'Entry never filled')
+        let note = t.exitNote ?? (status === 'closed' ? BRACKET_FILLED : 'Entry never filled')
         // Gone with nothing sold: a merger or a delisting took the shares. A short wait first, for a fill on its way.
         if (status === 'closed' && t.exitNote == null && !soldAny(t, mine)) {
           const since = goneSince.get(t.id) ?? now

@@ -44,6 +44,8 @@ export interface Trade {
   timeExitSent: boolean
   /** Opened by an approved proposal, or by an auto-bot */
   mode: 'approval' | 'auto'
+  /** Why the bot bought: the signal's reasons, saved with the order. Empty for a trade from before they were saved. */
+  why: string[]
 }
 export interface IbView {
   status: 'off' | 'connecting' | 'connected'

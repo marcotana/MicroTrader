@@ -118,6 +118,34 @@ describe('db', () => {
     expect(db.tradeByRef('ab12cd34')).toBeUndefined() // two match: neither is trusted
   })
 
+  it("keeps a trade's reasons", () => {
+    const db = openDb(':memory:')
+    db.addTrade({ ...trade('t1'), why: ['A', 'B'] })
+    db.addTrade(trade('t2'))
+    const why = () => Object.fromEntries(db.listTrades().map((t) => [t.id, t.why]))
+    expect(why()).toEqual({ t1: ['A', 'B'], t2: [] })
+    db.updateTrade('t1', { status: 'closed' })
+    expect(why().t1).toEqual(['A', 'B'])
+  })
+
+  it("copies a proposal's reasons onto its trade", () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mt-db-'))
+    const path = join(dir, 'microtrader.db')
+    const old = new DatabaseSync(path)
+    const before = MIGRATIONS.findIndex((m) => m.includes('ADD COLUMN why'))
+    expect(before).toBeGreaterThan(0)
+    old.exec(`${MIGRATIONS.slice(0, before).join(' ')} PRAGMA user_version = ${before};`)
+    old.exec(`INSERT INTO proposals (id, created_at, expires_at, symbol, bot, strategy, style, bar_t, entry, stop, target, shares, why, source, status)
+              VALUES ('p1', 1, 2, 'AAA', 'rsi2', 'rsi2', 'swing', 1, 10, 9, 12, 5, '["Above its 200-day average"]', 'test', 'approved');
+              INSERT INTO trades (id, symbol, bot, strategy, style, shares, lim, stop, target, order_ids, opened_at, day, status)
+              VALUES ('p1', 'AAA', 'rsi2', 'rsi2', 'swing', 5, 10, 9, 12, '[]', 1, '2026-12-01', 'open'),
+                     ('t2', 'BBB', 'rsi2', 'rsi2', 'swing', 5, 10, 9, 12, '[]', 2, '2026-12-01', 'open');`)
+    old.close()
+    const db = openDb(path)
+    expect(Object.fromEntries(db.listTrades().map((t) => [t.id, t.why]))).toEqual({ p1: ['Above its 200-day average'], t2: [] })
+    db.close()
+  })
+
   it('counts the trades of a day, leaving out cancelled ones that never filled', () => {
     const db = openDb(':memory:')
     db.addTrade(trade('t-open'))

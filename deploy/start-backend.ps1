@@ -1,9 +1,11 @@
 <#
   Starts (or restarts) the Microtrader Node server that IIS forwards /api to: the API, the bots engine and the TWS connection.
   It's `vite preview` on 127.0.0.1 only, serving the same API as `npm run dev`. Run one or the other, not both: each connects to TWS with the same client id.
-  Runs as the "Microtrader dev backend" scheduled task, as you and not elevated: at logon, and when deploy-iis.ps1 starts
-  the task after a deploy. -StopOnly stops the running server and returns; deploy-iis.ps1 uses it (elevated) first, so
-  a server that an elevated shell started can't block the new one.
+  The "Microtrader dev backend" scheduled task runs it through deploy\ensure-backend.ps1, as you and not elevated: when
+  the computer starts, when the server is found not running, and when deploy-iis.ps1 starts the task after a deploy.
+  -StopOnly stops the running server and returns; deploy-iis.ps1 uses it (elevated) first, so a server that an elevated
+  shell started can't block the new one. The task starts a stopped server again within a few minutes: disable the task
+  to keep it off.
   Logs: data\logs\backend.log and backend.err.log
 
   Throws unless the old server is gone and the new process is the one serving the port. Windows can report
