@@ -1,5 +1,6 @@
 <script setup lang="ts">
-// One advisor answer: its summary, and each suggestion with its held-out backtest and Apply / Dismiss.
+// One advisor answer: its summary, and each suggestion with its test (a held-out backtest, or for an auto-bot a replay
+// of the days the AI read) and Apply / Dismiss.
 import { computed, ref } from 'vue'
 import { signed, usd, type AdviceRecord, type AdviceSuggestion } from '../api'
 import type { BtStats } from '../core/backtest'
@@ -70,7 +71,8 @@ const CONF: Record<string, string> = { low: 'Low confidence', medium: 'Medium co
       <p class="small">{{ s.reason }}</p>
       <div v-if="s.test" class="test">
         <p :id="`cap-${rec.id}-${i}`" class="small muted cap">
-          Backtest on {{ day(s.test.from) }} – {{ day(s.test.to) }}, {{ s.test.symbols }} stocks, a stretch the AI wasn’t shown:
+          <template v-if="s.test.seen">Replayed on 1-minute bars, {{ day(s.test.from) }} – {{ day(s.test.to) }}, {{ s.test.symbols }} stocks. These are the days the AI read, so this shows what the change does there, not whether it holds up on other days:</template>
+          <template v-else>Backtest on {{ day(s.test.from) }} – {{ day(s.test.to) }}, {{ s.test.symbols }} stocks, a stretch the AI wasn’t shown:</template>
           <strong :class="better(s) === 'better' ? 'gain' : better(s) === 'worse' ? 'loss' : ''">{{ better(s) === 'same' ? 'no difference in total' : better(s) === 'better' ? 'a higher total' : 'a lower total' }}</strong>
         </p>
         <div class="scroll">

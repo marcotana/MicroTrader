@@ -10,6 +10,7 @@ import { createEngine, marketClock } from './engine.ts'
 import { createIb } from './ib.ts'
 import { createNews, type News } from './news.ts'
 import { loadBotData, runOn } from './backtests.ts'
+import { bgTasks } from '../src/core/tasks.ts'
 import { createAdvisor } from './advisor.ts'
 import { connectAtStart, isPaperPort, rememberConnect } from './twsStartup.ts'
 
@@ -58,11 +59,11 @@ export function createApi(root: string) {
   let news: News | null = null
   const engine = createEngine(db, ib, { gate: () => news!.gate() })
   news = createNews(db, { settings: engine.getSettings, watched: engine.watchedSymbols })
-  const advisor = createAdvisor(db, engine, news)
-  engine.start()
-  news.start()
   // The auto-bots run on their own 2-second loop; a slow tick (TWS answering late) is never overlapped.
   const auto = createAuto(db, ib, engine)
+  const advisor = createAdvisor(db, engine, news, { auto: { keptRuns: auto.keptRuns, update: (patch) => updateAuto(db, ib, engine, patch) } })
+  engine.start()
+  news.start()
   let autoBusy = false
   const autoTimer = setInterval(() => {
     if (autoBusy) return
@@ -87,6 +88,9 @@ export function createApi(root: string) {
     return s ? JSON.parse(s) : {}
   }
 
+  /** The bots being backtested for the Backtest page right now, by name. */
+  const backtesting: string[] = []
+
   function state() {
     return {
       settings: engine.getSettings(),
@@ -107,6 +111,7 @@ export function createApi(root: string) {
         return r ? [[id, r]] : []
       })),
       autoTesting: auto.testProgress(),
+      tasks: bgTasks({ autoTest: auto.testProgress(), backtests: backtesting, advisor: advisor.job.running, ...engine.working(), scanning: engine.status.scanning, news: news!.status.refreshing }),
       autoTestError: auto.testError(),
       portfolio: engine.portfolio(),
       ownWatch: engine.ownWatch(),
@@ -251,7 +256,15 @@ export function createApi(root: string) {
       const r = t.mode === 'auto' ? await auto.closeOne(t.id) : await engine.closeOne(t.id)
       return send(res, 200, { result: r, ...state() })
     }
-    if (path === '/backtest' && m === 'POST') return send(res, 200, await runBacktest(b))
+    if (path === '/backtest' && m === 'POST') {
+      const name = engine.getSettings().bots[String(b.bot)]?.name ?? String(b.bot)
+      backtesting.push(name)
+      try {
+        return send(res, 200, await runBacktest(b))
+      } finally {
+        backtesting.splice(backtesting.indexOf(name), 1)
+      }
+    }
     if (path === '/auto' && m === 'PUT') return send(res, 200, { settings: updateAuto(db, ib, engine, b) })
     if (path === '/auto/live' && m === 'POST') {
       setAutoLive(db, ib, engine, b)

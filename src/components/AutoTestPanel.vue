@@ -4,7 +4,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { app, call, refresh, signed, time, usd } from '../api'
 import { AUTO_LIST_LABEL } from '../core/auto'
-import { AUTO_TEST_PERIODS, type AutoTestDetail, type AutoTestExit, type AutoTestRow, type AutoTestSymbols } from '../core/autoBacktest'
+import { AUTO_TEST_PERIODS, type AutoTestDetail, type AutoTestExit, type AutoTestRow, type AutoTestSymbols, type HoldRow } from '../core/autoBacktest'
 import type { Series } from '../core/chart'
 import LineChart from './LineChart.vue'
 
@@ -127,6 +127,16 @@ const exits = (d: AutoTestDetail) => {
   }
   return (Object.keys(EXIT) as AutoTestExit[]).filter((k) => n[k]).map((k) => ({ k, ...n[k]! }))
 }
+/** What the hold limits compared say, in a sentence: the best one, and whether any of them makes money. */
+const holdVerdict = (holds: HoldRow[]) => {
+  const cur = holds.find((h) => h.current)
+  const best = holds.reduce((x, y) => (y.net > x.net ? y : x))
+  if (!cur || !holds.some((h) => h.trades)) return ''
+  const gain = best.net - cur.net
+  const lead = best.current || gain < 0.005 ? `${cur.holdMin} minutes, the limit this run used, did best` : `${best.holdMin} minutes did best, ${usd(gain)} better than the ${cur.holdMin} this run used`
+  return `${lead}. ${best.net > 0 ? '' : 'No hold limit made this run profitable: the losses come from somewhere else. '}Trades a longer limit no longer sells end at their stop, their target or 3:55 pm instead.`
+}
+const exitCell = (h: HoldRow, k: AutoTestExit) => (h.exits[k] ? `${h.exits[k]!.count} · ${signed(h.exits[k]!.net)}` : '–')
 const curve = (r: AutoTestRow, d: AutoTestDetail): { series: Series[]; from: number; to: number } | null => {
   if (!d.tradeList.length) return null
   let total = 0
@@ -270,6 +280,28 @@ async function del(batch: string) {
                                 <tbody><tr v-for="x in exits(d)" :key="x.k"><td class="txt">{{ EXIT[x.k] }}</td><td>{{ x.count }}</td><td :class="tone(x.net)">{{ signed(x.net) }}</td></tr></tbody>
                               </table>
                             </div>
+                            <div v-if="d.holds" class="stack">
+                              <div class="scroll">
+                                <table class="num inner">
+                                  <caption class="small">The same days at other hold limits (trades · net after fees)</caption>
+                                  <thead><tr><th>Hold limit</th><th>Result</th><th>Trades</th><th>Won</th><th>Sold at the limit</th><th>Stop</th><th>Target</th><th>3:55 pm</th></tr></thead>
+                                  <tbody>
+                                    <tr v-for="h in d.holds" :key="h.holdMin" :class="{ now: h.current }">
+                                      <td class="txt">{{ h.holdMin }} min<span v-if="h.current" class="muted"> (this run)</span></td>
+                                      <td :class="tone(h.net)">{{ signed(h.net) }}</td>
+                                      <td>{{ h.trades }}</td>
+                                      <td>{{ h.wins }}</td>
+                                      <td>{{ exitCell(h, 'hold') }}</td>
+                                      <td>{{ exitCell(h, 'stop') }}</td>
+                                      <td>{{ exitCell(h, 'target') }}</td>
+                                      <td>{{ exitCell(h, 'close') }}</td>
+                                    </tr>
+                                  </tbody>
+                                </table>
+                              </div>
+                              <p v-if="holdVerdict(d.holds)" class="small">{{ holdVerdict(d.holds) }} Set the hold limit under Auto → Limits; it applies to every auto-bot.</p>
+                            </div>
+                            <p v-else class="small muted">This run was saved before hold limits were compared. Run the test again to see the same days at other hold limits.</p>
                             <div class="scroll trades">
                               <table class="num inner">
                                 <caption class="small">Trades<template v-if="d.tradeList.length > SHOW_TRADES"> (first {{ SHOW_TRADES }} of {{ d.tradeList.length }})</template>, New York time</caption>
@@ -377,6 +409,9 @@ caption {
   text-align: left;
   font-weight: 600;
   padding-bottom: 4px;
+}
+tr.now td {
+  font-weight: 600;
 }
 .bar {
   display: flex;

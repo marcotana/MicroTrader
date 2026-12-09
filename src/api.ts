@@ -6,6 +6,7 @@ import type { LossRule, Settings } from './core/settings'
 import type { BotPnl, TradeResult } from './core/pnl'
 import type { CryptoMood, Headline, Outlook } from './core/news'
 import type { Suggestion } from './core/advice'
+import type { BgTask } from './core/tasks'
 
 export type { Group }
 
@@ -118,6 +119,8 @@ export interface AppState {
   autoBacktests: Record<string, AutoBacktestRow>
   /** The auto-bot test batch running now, if any: reading history from TWS, then replaying each run */
   autoTesting: { batch: string; stage: 'history' | 'replay'; done: number; total: number; runs: number; label: string } | null
+  /** Background work running on the server now: tests, backtests, the advisor, scans and list rebuilds */
+  tasks: BgTask[]
   /** The last test batch that failed, until one succeeds */
   autoTestError: { at: number; msg: string } | null
   /** Positions split between the app's trades and your own shares, with their working orders */
@@ -174,7 +177,8 @@ export interface AdviceSuggestion extends Suggestion {
   change: { who: string; what: string; from: string; to: string }
   status: 'open' | 'applied' | 'dismissed' | 'invalid'
   note: string | null
-  test: { from: number; to: number; symbols: number; before: BtStats; after: BtStats } | null
+  /** `seen`: an auto-bot replay on the days the AI read, not a stretch it wasn't shown */
+  test: { from: number; to: number; symbols: number; before: BtStats; after: BtStats; seen?: boolean } | null
   testNote: string | null
   decidedAt: number | null
 }

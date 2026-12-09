@@ -4,6 +4,8 @@ import { cleanSymbols } from './groups'
 import { OUTLOOK_LABEL, type Outlook } from './news'
 import type { BtStats } from './backtest'
 import type { Limits, Profile } from './types'
+import { AUTO_LIMIT_RANGES, AUTO_STRATEGY_INFO, autoStrategyInfo, type AutoLimits } from './auto'
+import type { AutoTestExit, HoldRow } from './autoBacktest'
 
 /**
  * The AI advisor's side that needs no network: the answer format, what each suggestion changes, whether a change
@@ -11,11 +13,11 @@ import type { Limits, Profile } from './types'
  * save, so an answer can't set anything a person couldn't.
  */
 
-export const SUGGESTION_KINDS = ['param', 'risk', 'style', 'enabled', 'groups', 'exit', 'botCap', 'limit'] as const
+export const SUGGESTION_KINDS = ['param', 'risk', 'style', 'enabled', 'groups', 'exit', 'botCap', 'limit', 'autoParam', 'autoEnabled', 'autoLimit'] as const
 export type SuggestionKind = (typeof SUGGESTION_KINDS)[number]
 export interface Suggestion {
   kind: SuggestionKind
-  /** Bot id; '' for a limit */
+  /** Bot id (an auto-bot's for autoParam and autoEnabled); '' for a limit or an auto limit */
   bot: string
   /** Which number, list, exit, cap or limit; '' when the kind has only one */
   key: string
@@ -74,6 +76,37 @@ const LIMIT_LABEL: Record<keyof Limits, string> = {
   newPerWeek: 'New money per week',
   newPerMonth: 'New money per month',
 }
+/** The auto limits: the label, then how it reads inside a sentence. */
+const AUTO_LIMIT_LABEL: Record<keyof AutoLimits, [string, string]> = {
+  maxTotal: ['Most in auto positions at once', 'the most in auto positions at once'],
+  maxPosition: ['Largest auto position', 'the largest auto position'],
+  riskPerTrade: ['Most an auto trade may lose', 'the most an auto trade may lose'],
+  dailyLoss: ['Auto daily loss stop', 'the auto daily loss stop'],
+  perHour: ['Auto trades per hour', 'the auto trades allowed per hour'],
+  perDay: ['Auto trades per day', 'the auto trades allowed per day'],
+  maxOpen: ['Most open auto positions', 'the most open auto positions'],
+  pauseMin: ['Pause after a losing auto trade, minutes', 'the pause after a losing auto trade'],
+  minNet: ['Smallest profit an auto trade must aim for', 'the smallest profit an auto trade must aim for'],
+  holdMin: ['Hold limit, minutes', 'the hold limit'],
+}
+const AUTO_MONEY = new Set<string>(['maxTotal', 'maxPosition', 'riskPerTrade', 'dailyLoss', 'minNet'])
+/** Auto limits that change what a replay of past days does; the rest (counts, the daily stop, the pause) are not replayed. */
+const AUTO_REPLAYED = new Set<string>(['holdMin', 'minNet', 'riskPerTrade', 'maxPosition', 'maxTotal'])
+const isAutoKind = (k: SuggestionKind) => k === 'autoParam' || k === 'autoEnabled' || k === 'autoLimit'
+const autoLimitKey = (k: string): keyof AutoLimits | null => (Object.hasOwn(AUTO_LIMIT_LABEL, k) ? (k as keyof AutoLimits) : null)
+
+/**
+ * An auto suggestion as PUT /api/auto takes it (auto settings change only there), or null for any other kind. Call it
+ * only for a suggestion applySuggestion accepted.
+ */
+export function autoPatch(sg: Suggestion): Record<string, unknown> | null {
+  const v = sg.value.trim()
+  if (sg.kind === 'autoLimit') return { limits: { [sg.key]: Number(v) } }
+  if (sg.kind === 'autoParam') return { bots: { [sg.bot]: { params: { [sg.key]: Number(v) } } } }
+  if (sg.kind === 'autoEnabled') return { bots: { [sg.bot]: { enabled: v.toLowerCase() === 'true' } } }
+  return null
+}
+
 const NULLABLE_LIMITS: (keyof Limits)[] = ['newPerDay', 'newPerWeek', 'newPerMonth']
 const CAP_LABEL: Record<keyof BotCaps, string> = {
   budget: 'budget',
@@ -110,6 +143,32 @@ export function applySuggestion(s: Settings, sg: Suggestion, knownGroups: Readon
     const clean = cleanSettings(next, knownGroups)
     if (!near(clean.limits[key], next.limits[key])) return `That is outside the allowed range for ${LIMIT_LABEL[key].toLowerCase()}.`
     return clean
+  }
+  if (isAutoKind(sg.kind)) {
+    if (sg.kind === 'autoLimit') {
+      const key = autoLimitKey(sg.key)
+      if (!key) return `"${sg.key}" is not an auto limit the advisor may change.`
+      const n = num(v)
+      if (n == null) return `"${v}" is not a number.`
+      next.auto.limits[key] = n
+      const clean = cleanSettings(next, knownGroups)
+      const [lo, hi] = AUTO_LIMIT_RANGES[key]
+      return near(clean.auto.limits[key], n) ? clean : `That is outside the allowed range for ${AUTO_LIMIT_LABEL[key][1]} (${lo} to ${hi}).`
+    }
+    const ab = Object.hasOwn(next.auto.bots, sg.bot) ? next.auto.bots[sg.bot] : undefined
+    if (!ab) return `There is no auto-bot "${sg.bot}".`
+    if (sg.kind === 'autoEnabled') {
+      if (!/^(true|false)$/i.test(v)) return `"${v}" is not true or false.`
+      ab.enabled = v.toLowerCase() === 'true'
+      return cleanSettings(next, knownGroups)
+    }
+    const q = autoStrategyInfo(ab.strategy)?.params.find((x) => x.key === sg.key)
+    if (!q) return `${ab.name} has no number called "${sg.key}".`
+    const n = num(v)
+    if (n == null) return `"${v}" is not a number.`
+    ab.params = { ...ab.params, [q.key]: n }
+    const clean = cleanSettings(next, knownGroups)
+    return near(clean.auto.bots[sg.bot].params[q.key], n) ? clean : `That is outside the range of ${q.label.toLowerCase()} (${q.min} to ${q.max}).`
   }
   const bs = Object.hasOwn(next.bots, sg.bot) ? next.bots[sg.bot] : undefined
   if (!bs) return `There is no bot "${sg.bot}".`
@@ -212,6 +271,24 @@ export function loosens(before: Settings, after: Settings, sg: Suggestion): stri
     }
     return null
   }
+  if (sg.kind === 'autoLimit') {
+    const key = autoLimitKey(sg.key)
+    if (!key) return null
+    const a = before.auto.limits[key]
+    const b = after.auto.limits[key]
+    const f = (x: number) => (AUTO_MONEY.has(key) ? usd(x) : String(x))
+    // A shorter pause and a smaller profit to aim for let more trades through; the hold limit is not a risk limit.
+    if (key === 'pauseMin') return b < a ? `This lowers ${AUTO_LIMIT_LABEL[key][1]} from ${a} to ${b} minutes.` : null
+    if (key === 'minNet') return b < a ? `This lowers ${AUTO_LIMIT_LABEL[key][1]} from ${f(a)} to ${f(b)}.` : null
+    if (key === 'holdMin') return null
+    return b > a ? `This raises ${AUTO_LIMIT_LABEL[key][1]} from ${f(a)} to ${f(b)}.` : null
+  }
+  if (sg.kind === 'autoEnabled') {
+    const was = Object.hasOwn(before.auto.bots, sg.bot) ? before.auto.bots[sg.bot] : undefined
+    const now = Object.hasOwn(after.auto.bots, sg.bot) ? after.auto.bots[sg.bot] : undefined
+    return was && now && now.enabled && !was.enabled ? `This switches ${was.name} on: it buys and sells on its own, with no approval step.` : null
+  }
+  if (sg.kind === 'autoParam') return null
   if (!Object.hasOwn(before.bots, sg.bot) || !Object.hasOwn(after.bots, sg.bot)) return null
   const was = before.bots[sg.bot]
   const now = after.bots[sg.bot]
@@ -252,7 +329,10 @@ export function loosens(before: Settings, after: Settings, sg: Suggestion): stri
 }
 
 /** Whether the change alters how a bot trades on past prices, so it can be backtested. */
-export const testable = (sg: Pick<Suggestion, 'kind'>) => sg.kind === 'param' || sg.kind === 'risk' || sg.kind === 'groups' || sg.kind === 'exit'
+export const testable = (sg: Pick<Suggestion, 'kind' | 'key'>) =>
+  sg.kind === 'param' || sg.kind === 'risk' || sg.kind === 'groups' || sg.kind === 'exit' || sg.kind === 'autoParam' || (sg.kind === 'autoLimit' && AUTO_REPLAYED.has(sg.key))
+/** Whether the change is to the auto-bots: applied through the auto settings and replayed on 1-minute history. */
+export const forAuto = (sg: Pick<Suggestion, 'kind'>) => isAutoKind(sg.kind)
 
 /** Who a change is for, what it changes, and from what to what, for the page. */
 export function describeChange(s: Settings, sg: Suggestion): { who: string; what: string; from: string; to: string } {
@@ -263,6 +343,18 @@ export function describeChange(s: Settings, sg: Suggestion): { who: string; what
     const cur = known ? s.limits[key] : null
     const f = (x: number | null | string) => (x == null || x === 'none' ? 'no cap' : MONEY_LIMITS.has(key) ? usd(Number(x)) : String(x))
     return { who: 'All bots', what: known ? LIMIT_LABEL[key] : sg.key, from: f(cur ?? null), to: f(v.toLowerCase() === 'none' ? null : v) }
+  }
+  if (sg.kind === 'autoLimit') {
+    const key = autoLimitKey(sg.key)
+    const f = (x: number | string) => (key && AUTO_MONEY.has(key) && num(String(x)) != null ? usd(Number(x)) : String(x))
+    return { who: 'Auto-bots', what: key ? AUTO_LIMIT_LABEL[key][0] : sg.key, from: key ? f(s.auto.limits[key]) : '–', to: f(v) }
+  }
+  if (sg.kind === 'autoParam' || sg.kind === 'autoEnabled') {
+    const ab = Object.hasOwn(s.auto.bots, sg.bot) ? s.auto.bots[sg.bot] : undefined
+    const on = (x: boolean) => (x ? 'on' : 'off')
+    if (sg.kind === 'autoEnabled') return { who: ab?.name ?? sg.bot, what: 'On or off', from: on(!!ab?.enabled), to: on(v.toLowerCase() === 'true') }
+    const q = ab ? autoStrategyInfo(ab.strategy)?.params.find((x) => x.key === sg.key) : undefined
+    return { who: ab?.name ?? sg.bot, what: q?.label ?? sg.key, from: String(ab?.params[sg.key] ?? '–'), to: v }
   }
   const bs = Object.hasOwn(s.bots, sg.bot) ? s.bots[sg.bot] : undefined
   const who = bs?.name ?? sg.bot
@@ -327,6 +419,24 @@ export interface LiveResult {
   /** By exit note: how many and their P&L */
   reasons: Record<string, { n: number; pnl: number }>
 }
+/** An auto-bot's latest 20-day test of its saved numbers on its own list, as the model reads it. */
+export interface AutoTestSummary {
+  at: number
+  bot: string
+  from: string
+  to: string
+  symbols: number
+  net: number
+  fees: number
+  trades: number
+  wins: number
+  worstDay: number
+  maxDrawdown: number
+  params: Record<string, number>
+  exits: Partial<Record<AutoTestExit, { count: number; net: number }>>
+  /** The same days at other hold limits; null on a test saved before they were compared */
+  holds: HoldRow[] | null
+}
 export interface AdviceContext {
   now: number
   /** null when TWS was never connected */
@@ -343,10 +453,13 @@ export interface AdviceContext {
   /** The last day's scored headlines */
   headlines: { at: number; symbol: string | null; title: string; score: number }[]
   earlier: { at: number; summary: string; suggestions: { text: string; status: string; since?: { trades: number; pnl: number } }[] }[]
+  /** The auto-bots' tests; their live results are in `results` under their own ids */
+  auto?: { tests: AutoTestSummary[] }
 }
 
 export const INSTRUCTIONS = `You are advising the owner of a small, self-hosted stock trading app connected to Interactive Brokers. The owner is
-not a professional trader. Their bots propose trades; nothing is bought until the owner approves each proposal. Your
+not a professional trader. Their bots propose trades; nothing is bought until the owner approves each proposal. A
+separate set of auto-bots trades on its own, inside its own limits (described under AUTO-BOTS). Your
 advice is shown inside the app. You only suggest: the owner applies each change with a button, and the app checks it
 like a change made by hand.
 
@@ -363,6 +476,19 @@ How the app trades:
   (Bullish, Neutral, Cautious, Risk-off) halves sizes and pauses Aggressive bots under Cautious, and stops new proposals
   under Risk-off.
 - Backtests replay a bot over past bars with slippage and commissions; they are an approximation.
+
+How the auto-bots trade:
+- They are separate from the bots above, with their own limits, and need no approval. They read 1-minute bars of the
+  day's busiest stocks in two price bands (and the owner's own list), from 9:35 am to 3:45 pm ET, long only, each entry
+  a bracket sized by the auto limits. An entry is skipped unless the target clears fees and spread by "minNet".
+- A position ends at its stop, at its target, at the hold limit (sold at market after holdMin minutes), or at 3:55 pm.
+- A test replays a bot's saved numbers on its own list over the last 20 trading days, with fees and half the spread
+  limit taken off. Each test also shows the same days replayed at other hold limits: when a longer limit only moves
+  trades from "hold limit" to "stop", the hold limit is not the problem, and you should say so.
+- Unlike the bots above, there is no unseen stretch for the auto-bots: a suggested change is replayed on the same 20
+  days you are shown, and the owner is told that. Be more careful for it: a number tuned to those 20 days proves
+  nothing. When every bot loses at every setting, say that plainly instead of suggesting a tweak, and consider
+  suggesting the losing bots be switched off.
 
 How to judge the evidence:
 - You are shown only the newest stretch of history (the last 10 days for intraday bots, live results and earlier advice
@@ -389,6 +515,10 @@ supported. Each suggestion is one change:
 - kind "botCap": bot, key = budget, perDay, perWeek, perMonth, maxOpen or maxTradesDay, value = a number or none.
 - kind "limit": bot = "", key = maxPosition, maxTotal, dailyLoss, riskPerTrade, maxTradesPerDay, proposalTtlMin,
   maxDriftPct, newPerDay, newPerWeek or newPerMonth, value = a number (or none for the newPer caps).
+- kind "autoParam": bot = the auto-bot's id, key = the number's key, value = the new number.
+- kind "autoEnabled": bot = the auto-bot's id, key = "", value = true or false.
+- kind "autoLimit": bot = "", key = maxTotal, maxPosition, riskPerTrade, dailyLoss, perHour, perDay, maxOpen, pauseMin,
+  minNet or holdMin, value = a number inside the range shown. Auto limits apply to every auto-bot.
 reason: the evidence in one to three sentences, with the numbers. confidence: low, medium or high. Use plain words, no
 markdown. This is not a promise of profit; do not suggest trading real money unless the evidence clearly supports it.`
 
@@ -455,6 +585,37 @@ export function buildPrompt(c: AdviceContext): string {
     add(
       `- ${day(t.at)} ${t.bot}, period ${t.period}, ${t.symbols} stocks: ${o.trades} trades, win rate ${Math.round(o.winRate * 100)}%, total ${money(o.total)}, per trade ${money(o.expectancy)}, profit factor ${o.profitFactor == null ? 'n/a' : o.profitFactor.toFixed(2)}, deepest fall $${o.maxDrawdown.toFixed(2)}; numbers ${Object.entries(t.params).map(([k, v]) => `${k}=${v}`).join(', ')}`,
     )
+  }
+  add('')
+
+  const a = s.auto
+  const EXIT_NAME: Record<AutoTestExit, string> = { target: 'target', stop: 'stop', hold: 'hold limit', close: '3:55 pm', end: 'data ended' }
+  add(`AUTO-BOTS (${a.on ? 'switched ON' : 'switched off'} as a whole; ${a.live ? 'may trade live' : 'paper only'})`)
+  for (const st of AUTO_STRATEGY_INFO) add(`- strategy ${st.id} "${st.name}": ${st.summary}`, `    numbers: ${st.params.map((q) => `${q.key} "${q.label}" ${q.min} to ${q.max} step ${q.step}`).join('; ')}`)
+  add('AUTO-BOTS NOW (id: settings)')
+  for (const [id, b] of Object.entries(a.bots))
+    add(`- ${id} "${b.name}" strategy ${b.strategy}, list ${b.list}, ${b.enabled ? 'ON' : 'off'}, size share ${b.sizeMult}; numbers: ${Object.entries(b.params).map(([k, v]) => `${k}=${v}`).join(', ')}`)
+  add(`AUTO LIMITS (value, then its range): ${(Object.keys(AUTO_LIMIT_LABEL) as (keyof AutoLimits)[]).map((k) => `${k} ${a.limits[k]} (${AUTO_LIMIT_RANGES[k][0]} to ${AUTO_LIMIT_RANGES[k][1]})`).join(', ')}; fee plan ${a.fees.plan}`)
+  add('AUTO-BOT LIVE RESULTS (closed trades in this account)')
+  for (const id of Object.keys(a.bots)) {
+    const r = c.results[id]
+    const parts = (r?.periods ?? []).map((x) => `last ${x.days} days ${res(x.r)}`)
+    add(`- ${id}: ${parts.length ? parts.join('. ') : 'no results'}. Open now: ${r?.open ?? 0}.`)
+  }
+  add('AUTO-BOT TESTS (each bot\'s latest 20-day test of its saved numbers on its own list)')
+  for (const id of Object.keys(a.bots)) {
+    const t = c.auto?.tests.find((x) => x.bot === id)
+    if (!t) {
+      add(`- ${id}: no 20-day test has been run.`)
+      continue
+    }
+    add(
+      `- ${id}, run ${day(t.at)}, ${t.from} to ${t.to}, ${t.symbols} stocks: ${t.trades} trades, ${t.wins} won, net ${money(t.net)} after $${t.fees.toFixed(2)} fees, worst day ${money(t.worstDay)}, deepest fall $${t.maxDrawdown.toFixed(2)}; numbers ${Object.entries(t.params).map(([k, v]) => `${k}=${v}`).join(', ')}`,
+      `    by exit: ${Object.entries(t.exits).map(([k, x]) => `${EXIT_NAME[k as AutoTestExit] ?? k} ${x.count} (${money(x.net)})`).join('; ') || 'no trades'}`,
+    )
+    if (t.holds)
+      add(`    the same days at other hold limits: ${t.holds.map((h) => `${h.holdMin} min${h.current ? ' (in use)' : ''} ${money(h.net)} (${h.trades} trades, ${h.exits.hold?.count ?? 0} sold at the limit)`).join('; ')}`)
+    else add('    (run before hold limits were compared)')
   }
   add('')
 

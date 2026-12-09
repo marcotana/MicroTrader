@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { defaultAuto, roundTrip } from './auto'
-import { backtestAuto, backtestAutoDetail } from './autoBacktest'
+import { backtestAuto, backtestAutoDetail, holdSweep } from './autoBacktest'
 import type { AutoStrategy } from './autoStrategies'
 import type { Bar } from './types'
 
@@ -98,6 +98,31 @@ describe('auto backtest: detail for the Test tab', () => {
     const r = backtestAutoDetail([{ symbol: 'AAA', day: '2026-12-01', bars: day }, { symbol: 'BBB', day: '2026-12-01', bars: [] }], fireAt(0), {}, a, 'a-mid')
     expect(r.buyHold).toBeCloseTo(5) // 20 to 21; the bars outside the window and the empty day don't count
     expect(backtestAutoDetail([], fireAt(0), {}, a, 'a-mid')).toMatchObject({ buyHold: null, maxDrawdown: 0, tradeList: [], days: [] })
+  })
+})
+
+describe('auto backtest: hold limits compared', () => {
+  // Flat for 12 minutes after the buy, then a climb through the target at 10:13.
+  const slow = [...Array.from({ length: 13 }, (_, i) => flat(ET(10, i))), { t: ET(10, 13), o: 20, h: 20.2, l: 20, c: 20.18, v: 1000 }, ...Array.from({ length: 60 }, (_, i) => flat(ET(10, 14) + i * 60_000, 20.18))]
+  const runs = [{ symbol: 'AAA', day: '2026-12-01', bars: slow }]
+
+  it('replays the same days at each hold limit, with the exits each one gives', () => {
+    const rows = holdSweep(runs, fireAt(ET(10, 0)), {}, a, 'a-mid')
+    expect(rows.map((r) => r.holdMin)).toEqual([5, 10, 15, 20, 30, 45, 60])
+    expect(rows.filter((r) => r.current).map((r) => r.holdMin)).toEqual([20])
+    const at = (m: number) => rows.find((r) => r.holdMin === m)!
+    expect(at(5)).toMatchObject({ trades: 1, wins: 0, exits: { hold: { count: 1 } } })
+    expect(at(5).net).toBeLessThan(0)
+    expect(at(15)).toMatchObject({ trades: 1, wins: 1, exits: { target: { count: 1 } } })
+    expect(at(15).net).toBe(at(60).net)
+    expect(at(20).net).toBeCloseTo(backtestAutoDetail(runs, fireAt(ET(10, 0)), {}, a, 'a-mid').net, 2)
+    expect(at(15).exits.target!.net).toBe(at(15).net)
+  })
+
+  it('adds the hold limit in use when it is not one of the usual ones', () => {
+    const rows = holdSweep(runs, fireAt(ET(10, 0)), {}, { ...a, limits: { ...a.limits, holdMin: 12 } }, 'a-mid')
+    expect(rows.map((r) => r.holdMin)).toEqual([5, 10, 12, 15, 20, 30, 45, 60])
+    expect(rows.find((r) => r.current)!.holdMin).toBe(12)
   })
 })
 
