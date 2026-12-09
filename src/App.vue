@@ -13,6 +13,7 @@ import AdvisorView from './views/AdvisorView.vue'
 import TradesView from './views/TradesView.vue'
 import PortfolioView from './views/PortfolioView.vue'
 import SettingsView from './views/SettingsView.vue'
+import TaskPills from './components/TaskPills.vue'
 
 const tabs = [
   { id: 'dash', label: 'Dashboard' },
@@ -90,6 +91,7 @@ async function act(path: string, body: unknown = {}) {
         <span v-if="s.ib.status === 'connected'" class="pill" :class="s.ib.paper ? 'pill--warn' : 'pill--loss'">{{ s.ib.paper ? 'PAPER' : 'LIVE' }}</span>
         <span class="pill">{{ s.clock.open ? 'Market open' : 'Market closed' }} · {{ s.clock.label }}</span>
         <span v-if="s.ib.dayPnl != null" class="pill num" :class="s.ib.dayPnl > 0 ? 'pill--gain' : s.ib.dayPnl < 0 ? 'pill--loss' : ''">Today {{ signed(s.ib.dayPnl) }}</span>
+        <TaskPills :page="tab" :sub="sub" @go="go" />
       </template>
       <span class="grow" />
       <template v-if="s">

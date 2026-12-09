@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { ALL_AUTO_LISTS, AUTO_LISTS, autoBlocks, autoGate, effectiveLists, entryCheck, liveReady, type AutoListId, type AutoSettings, type AutoState, type ScannerListId } from '../src/core/auto.ts'
-import { AUTO_TEST_MAX_SYMBOLS, AUTO_TEST_PERIODS, backtestAutoDetail, type AutoTestRow, type AutoTestRun, type AutoTestSymbols } from '../src/core/autoBacktest.ts'
+import { AUTO_TEST_MAX_SYMBOLS, AUTO_TEST_PERIODS, backtestAutoDetail, holdSweep, type AutoTestRow, type AutoTestRun, type AutoTestSymbols } from '../src/core/autoBacktest.ts'
 import { cleanSymbols } from '../src/core/groups.ts'
 import { MinuteBars } from '../src/core/autoBars.ts'
 import { autoStrategy } from '../src/core/autoStrategies.ts'
@@ -50,6 +50,11 @@ const CLOSE_AGAIN_MS = 60_000
  * that filled to show in the positions.
  */
 const RESELL_AFTER_MS = 2 * 60_000
+/**
+ * The backup stop: a price under a trade's stop for this long, with the shares still held, means TWS's stop order did
+ * not sell (it happens on paper accounts, and when the order was lost), so the app sells at market itself.
+ */
+const STOP_GRACE_MS = 15_000
 const FEED_MAX = 50
 const STOPPED_KEY = 'autoStoppedOn'
 
@@ -60,8 +65,8 @@ const refOf = (t: Pick<TradeRow, 'id'>) => `mt:auto:${t.id.slice(0, 8)}`
 /**
  * The auto-bots: they stream real-time bars for today's two auto lists, build 1-minute bars, run each enabled bot's
  * strategy 2 s after a minute closes and send the entries that pass the gate, the auto limits and the fee check, with
- * no approval step. Exits: the bracket's stop and target, a time stop after the hold limit, everything at 3:55 pm, and
- * everything when the auto daily loss stop is reached. The approval engine keeps their trades in step with TWS.
+ * no approval step. Exits: the bracket's stop and target, a backup stop when TWS's stop did not sell, a time stop after
+ * the hold limit, everything at 3:55 pm, and everything when the auto daily loss stop is reached. The approval engine keeps their trades in step with TWS.
  */
 export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 'saveSettings' | 'poolDayPnl' | 'groupMap'>, opts: { now?: () => number } = {}) {
   const now = opts.now ?? Date.now
@@ -72,6 +77,10 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
   const restream = new Map<string, { at: number; wait: number }>()
   /** Symbol → start of the finished minute waiting to be read. */
   const pending = new Map<string, number>()
+  /** Symbol → its latest traded price (a quote's last, or a 5-second bar's close) and when it arrived. */
+  const lastPx = new Map<string, { price: number; at: number }>()
+  /** Trade id → since when its price has been under its stop. */
+  const underStop = new Map<string, number>()
   let realtimeAt = 0
   let skipped: Record<Skip, number> = { fees: 0, spread: 0, size: 0, limits: 0 }
   let skippedDay = ''
@@ -142,6 +151,28 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     return !ib.state.orders.some((o) => o.ref === `${refOf(t)}:close` && o.action === 'SELL' && !/Filled|Cancel|Inactive/i.test(o.status))
   }
 
+  /**
+   * The backup stop for one open trade: true when it was sold. Only prices that arrived after the buy count, and the
+   * price must be under the stop (not at it, where TWS's own stop is filling) for STOP_GRACE_MS.
+   */
+  async function backupStop(x: TradeRow, t: number): Promise<boolean> {
+    const px = lastPx.get(x.symbol)
+    if (!px || px.at < x.openedAt || px.price >= x.stop || heldShares(x.symbol) <= 0) {
+      underStop.delete(x.id)
+      return false
+    }
+    const since = underStop.get(x.id)
+    if (since == null) {
+      underStop.set(x.id, t)
+      return false
+    }
+    if (t - since < STOP_GRACE_MS) return false
+    underStop.delete(x.id)
+    const order = ib.state.orders.find((o) => x.orderIds.includes(o.orderId) && o.type === 'STP')
+    note(`${x.symbol} traded at ${money(px.price)}, under its ${money(x.stop)} stop, for ${Math.round((t - since) / 1000)} s and TWS has not sold (its stop order: ${order ? order.status : 'not listed by TWS'}); selling at market`, 'warn')
+    return closeTrade(x, `Backup stop: TWS did not sell at ${money(x.stop)}`)
+  }
+
   /** Sells every auto position at market and cancels auto entries; returns how many positions were sold. */
   async function stopAll(why: string): Promise<number> {
     let sold = 0
@@ -181,11 +212,13 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     let s = series.get(symbol)
     if (!s) series.set(symbol, (s = new MinuteBars()))
     const done = s.push(b)
+    lastPx.set(symbol, { price: b.c, at: now() })
     if (done) pending.set(symbol, done.t)
     restream.delete(symbol)
   }
   function onQuote(symbol: string, q: Quote) {
     quotes.set(symbol, q)
+    if (q.last != null && q.last > 0) lastPx.set(symbol, { price: q.last, at: now() })
     if (q.bid != null || q.ask != null) {
       realtimeAt = now()
       restream.delete(symbol)
@@ -216,6 +249,7 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
         subs.delete(s)
         series.delete(s)
         quotes.delete(s)
+        lastPx.delete(s)
         pending.delete(s)
       }
     for (const s of want) {
@@ -274,6 +308,7 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     // Minutes and quotes from before the break may be stale or have gaps: start again from the new streams.
     series.clear()
     quotes.clear()
+    lastPx.clear()
     pending.clear()
   }
 
@@ -457,6 +492,7 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
       }
       if (clock.open && min >= CLOSE_ALL_MIN) await closeTrade(x, 'Closed at 3:55 pm (auto-bot)')
       else if (x.status === 'open' && t - x.openedAt >= a.limits.holdMin * 60_000) await closeTrade(x, `Time stop: held ${a.limits.holdMin} min`)
+      else if (x.status === 'open' && clock.open) await backupStop(x, t)
     }
 
     const gate = autoGate({ paper: ib.state.paper, liveUnlocked: s.liveUnlocked, autoLive: a.live, netLiq: ib.state.netLiq, halted: s.halted, connected, realtime: t - realtimeAt < REALTIME_MS, etMin: min, weekday: dow >= 1 && dow <= 5 })
@@ -520,6 +556,56 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     return { bots: ids, draft, symbols: { mode: sy.mode, list }, periods: [...periods] }
   }
 
+  /** The last `n` weekdays before `t0`'s day, newest first, with how many calendar days back each is. */
+  function daysBack(t0: number, n: number): { day: string; back: number }[] {
+    const days: { day: string; back: number }[] = []
+    for (let d = 1; days.length < n && d < 60; d++) {
+      const { dow } = et(t0 - d * 864e5)
+      if (dow >= 1 && dow <= 5) days.push({ day: marketClock(t0 - d * 864e5).day, back: d })
+    }
+    return days
+  }
+
+  /**
+   * A bot's symbol-days from the 1-minute history already kept, for replaying a suggested change next to the bot as it
+   * is. With `period` 20 these are the symbol-days of its latest 20-day test of its saved numbers on its own list, so
+   * the replay covers exactly what that test did. Otherwise, and for tests saved before they recorded their
+   * symbol-days, each of the last `period` trading days' saved list (today's when none was saved) with today's pins and
+   * blocks. Nothing is asked of TWS, so days no test has read are simply missing.
+   */
+  function keptRuns(botId: string, period = 20): { runs: AutoTestRun[]; from: string; to: string; symbols: number } {
+    const a = engine.getSettings().auto
+    const bot = a.bots[botId]
+    const runs: AutoTestRun[] = []
+    const seen = new Set<string>()
+    if (!bot) return { runs, from: '', to: '', symbols: 0 }
+    const done = () => ({ runs, from: runs[0]?.day ?? '', to: runs[runs.length - 1]?.day ?? '', symbols: seen.size })
+    const last = period === 20 ? db.listAutoTests().find((r) => r.bot === botId && r.period === 20 && !r.draft && r.mode === 'own' && r.list === bot.list) : undefined
+    const universe = last && db.autoTestDetail(last.id)?.universe
+    if (universe) {
+      for (const [symbol, day] of universe) {
+        const b = db.autoBars(symbol, day)
+        if (!b?.length) continue
+        seen.add(symbol)
+        runs.push({ symbol, day, bars: b })
+      }
+      runs.sort((x, y) => (x.day < y.day ? -1 : x.day > y.day ? 1 : 0))
+      return done()
+    }
+    const t0 = now()
+    const list = bot.list
+    const todays = db.autoListsOn(marketClock(t0).day)[list] ?? engine.groupMap().get(list)?.symbols ?? []
+    const span = daysBack(t0, period).reverse()
+    for (const { day } of span)
+      for (const symbol of effectiveLists(list === 'a-mine' ? {} : { [list]: db.autoListsOn(day)[list] ?? todays }, a.lists)[list]) {
+        const b = db.autoBars(symbol, day)
+        if (!b?.length) continue
+        seen.add(symbol)
+        runs.push({ symbol, day, bars: b })
+      }
+    return done()
+  }
+
   /**
    * Runs a test batch: every bot (and the unsaved numbers, if any) over every period, on the last trading days before
    * today. Each day uses that day's saved list (today's when none was saved, counted as a fallback day), with today's
@@ -535,12 +621,7 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
     const t0 = now()
     const today = marketClock(t0).day
     const longest = Math.max(...spec.periods)
-    /** Newest first, with how many calendar days back each is. */
-    const days: { day: string; back: number }[] = []
-    for (let d = 1; days.length < longest && d < 60; d++) {
-      const { dow } = et(t0 - d * 864e5)
-      if (dow >= 1 && dow <= 5) days.push({ day: marketClock(t0 - d * 864e5).day, back: d })
-    }
+    const days = daysBack(t0, longest)
     const jobs = [
       ...spec.bots.map((id) => ({ id, draft: false, params: { ...a.bots[id].params } })),
       ...(spec.draft ? [{ id: spec.draft.bot, draft: true, params: spec.draft.params }] : []),
@@ -636,7 +717,7 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
             net: round2(r.net), gross: round2(r.gross), fees: round2(r.fees), trades: r.trades, wins: r.wins, worstDay: round2(r.worstDay),
             maxDrawdown: round2(r.maxDrawdown), buyHold: r.buyHold == null ? null : round2(r.buyHold), budget: a.limits.maxTotal, fallbackDays, missing: failed.length, counts,
           }
-          db.addAutoTest(row, { tradeList: r.tradeList, days: r.days })
+          db.addAutoTest(row, { tradeList: r.tradeList, days: r.days, holds: holdSweep(runs, strat, j.params, a, bot.list), universe: runs.map((r) => [r.symbol, r.day]) })
           if (counts) db.putAutoBacktest({ bot: j.id, at, net: row.net, gross: row.gross, fees: row.fees, trades: row.trades, wins: row.wins, worstDay: row.worstDay, fallbackDays })
           rows.push(row)
           testing.done++
@@ -685,7 +766,7 @@ export function createAuto(db: Db, ib: Ib, engine: Pick<Engine, 'getSettings' | 
 
   const testProgress = () => testing && { ...testing }
   return {
-    tick, onBar5, onQuote, stopAll, haltAll, closeOne, status, backtest, checkTests, runTests, testProgress,
+    tick, onBar5, onQuote, stopAll, haltAll, closeOne, status, backtest, checkTests, runTests, keptRuns, testProgress,
     testError: () => lastTestError,
     backtestProgress: testProgress,
     backtestErrors: () => ({ ...btErrors }),

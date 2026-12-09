@@ -1,6 +1,14 @@
-<script setup lang="ts">
+<script lang="ts">
 import { computed, ref } from 'vue'
 import { app, call, signed, time, usd, type BacktestResult } from '../api'
+
+// Kept outside the page so a run goes on, and its results stay, while you look at another tab.
+const results = ref<Record<string, BacktestResult>>({})
+const running = ref<string | null>(null)
+const error = ref<string | null>(null)
+</script>
+
+<script setup lang="ts">
 import { PROFILE_LABEL, strategyById } from '../core/strategies'
 import { INTRADAY_PERIODS, PERIOD_LABEL, SWING_PERIODS, type BtPeriod, type BtStats } from '../core/backtest'
 
@@ -14,9 +22,6 @@ const s = computed(() => app.state!)
 const BOTS = computed(() =>
   Object.entries(s.value.settings.bots).map(([id, bs]) => ({ id, name: bs.name, enabled: bs.enabled, timeframe: strategyById(bs.strategy)?.timeframe, sub: `${PROFILE_LABEL[bs.profile]} · ${strategyById(bs.strategy)?.name ?? bs.strategy}` })),
 )
-const results = ref<Record<string, BacktestResult>>({})
-const running = ref<string | null>(null)
-const error = ref<string | null>(null)
 const open = ref<string | null>(null)
 const intradayPeriod = ref<BtPeriod>('10d')
 const swingPeriod = ref<BtPeriod>('2y')

@@ -5,7 +5,9 @@ import { openDb } from './db.ts'
 import { createEngine } from './engine.ts'
 import { createNews } from './news.ts'
 import type { Ib } from './ib.ts'
-import { askClaude, askCompat, createAdvisor, listModels, extractJson, type AdviceRecord, type AskReply, type AskRequest } from './advisor.ts'
+import { askClaude, askCompat, autoStats, createAdvisor, listModels, extractJson, type AdviceRecord, type AdvisorAuto, type AskReply, type AskRequest } from './advisor.ts'
+import { updateAuto } from './auto.ts'
+import type { AutoTestRow } from '../src/core/autoBacktest.ts'
 
 const KEY = 'sk-ant-test-0123456789abcdef'
 const fakeIb = () => ({ state: { status: 'off', positions: [], orders: [], paper: true }, scan: async () => [], bars: async () => { throw new Error('no TWS') }, price: async () => null }) as unknown as Ib
@@ -22,7 +24,7 @@ function daily(n: number): Bar[] {
 const answer = (suggestions: object[], o: object = {}) => JSON.stringify({ summary: 'Mostly flat.', enoughData: true, unknowns: 'Too early.', suggestions, ...o })
 const sg = (o: object) => ({ kind: 'risk', bot: 'rsi2', key: '', value: '0.5', reason: 'Smaller losses.', confidence: 'medium', ...o })
 
-function setup(reply: (r: AskRequest) => Promise<AskReply> | AskReply = () => ({ text: answer([]), model: 'claude-opus-5-5', inputTokens: 10, outputTokens: 5 })) {
+function setup(reply: (r: AskRequest) => Promise<AskReply> | AskReply = () => ({ text: answer([]), model: 'claude-opus-5-5', inputTokens: 10, outputTokens: 5 }), auto?: AdvisorAuto) {
   const db = openDb(':memory:')
   db.putGroup(custom('c-x', ['AAA', 'BBB']))
   const e = createEngine(db, fakeIb(), { fetchBars: async () => daily(1900) })
@@ -30,7 +32,7 @@ function setup(reply: (r: AskRequest) => Promise<AskReply> | AskReply = () => ({
   e.saveSettings({ ...s, bots: { ...s.bots, rsi2: { ...s.bots.rsi2, groups: ['c-x'] } } })
   const news = createNews(db, { settings: e.getSettings, watched: () => ({ held: [], scanned: [] }) }, { fetch: (async () => new Response('')) as unknown as typeof fetch, pace: 0 })
   const asked: AskRequest[] = []
-  const a = createAdvisor(db, e, news, { ask: async (r) => (asked.push(r), reply(r)), models: async () => null })
+  const a = createAdvisor(db, e, news, { ask: async (r) => (asked.push(r), reply(r)), models: async () => null, auto })
   return { db, e, a, asked }
 }
 async function ask(a: ReturnType<typeof setup>['a']) {
@@ -347,5 +349,106 @@ describe('advisor: the other AI services', () => {
     a.start({ provider: 'xai' })
     await a.job.last
     expect(asked[0]).toMatchObject({ provider: 'xai', key: 'xai-0123456789abcdef' })
+  })
+})
+
+describe('advisor: auto-bots', () => {
+  const MID = 'a-microbreakout-mid'
+  /** New York time on Tuesday 1 December 2026 (EST). */
+  const ET = (h: number, m = 0) => Date.parse(`2026-12-01T${String(h + 5).padStart(2, '0')}:${String(m).padStart(2, '0')}:00Z`)
+  /** A 25-minute climb, a breakout minute on heavy volume, then 40 flat minutes: one micro-breakout buy that neither stops nor reaches its target. */
+  const bars: Bar[] = [
+    ...Array.from({ length: 25 }, (_, i) => ({ t: ET(10) + i * 60_000, o: 10 + i * 0.01, h: 10.02 + i * 0.01, l: 9.98 + i * 0.01, c: 10 + i * 0.01, v: 100 })),
+    { t: ET(10, 25), o: 10.3, h: 10.42, l: 10.25, c: 10.4, v: 250 },
+    ...Array.from({ length: 40 }, (_, i) => ({ t: ET(10, 26) + i * 60_000, o: 10.4, h: 10.41, l: 10.39, c: 10.4, v: 20 })),
+  ]
+  /** Only this one bot has history kept. */
+  const kept = (id: string) => (id === MID ? { runs: [{ symbol: 'AAA', day: '2026-12-01', bars }], from: '2026-12-01', to: '2026-12-01', symbols: 1 } : { runs: [], from: '', to: '', symbols: 0 })
+  const withAuto = (suggestions: object[], keptRuns: AdvisorAuto['keptRuns'] = kept) => {
+    const patches: Record<string, unknown>[] = []
+    const x = setup(() => ({ text: answer(suggestions), model: 'claude-opus-5-5', inputTokens: 10, outputTokens: 5 }), {
+      keptRuns,
+      update: (p) => (patches.push(p), updateAuto(x.db, fakeIb(), x.e, p)),
+    })
+    x.a.setKey('claude', KEY)
+    return { ...x, patches }
+  }
+  const row = (o: Partial<AutoTestRow>): AutoTestRow => ({
+    id: 't1', batch: 'b1', at: Date.now() - 864e5, bot: MID, botName: 'Micro breakout, busy $10 to $30', strategy: 'microBreakout', list: 'a-mid', draft: false, params: { range: 15, volMult: 2, rr: 1.5 }, period: 20,
+    from: '2026-11-06', to: '2026-12-03', mode: 'own', extra: [], symbols: 31, net: -525.04, gross: -200, fees: 325.04, trades: 181, wins: 74, worstDay: -125, maxDrawdown: 600, buyHold: 0.2, budget: 5000, fallbackDays: 0, missing: 0, counts: true, ...o,
+  })
+
+  it('reads each auto-bot’s latest 20-day test of its saved numbers, with its exits and the hold limits compared', async () => {
+    const { a, db, asked } = withAuto([])
+    const t = (exit: 'hold' | 'stop', net: number) => ({ symbol: 'AAA', day: '2026-12-01', t: 1, tOut: 2, buy: 10, sell: 9.9, shares: 10, net, exit })
+    db.addAutoTest(row({ id: 'older', at: Date.now() - 5 * 864e5, net: -1 }), { tradeList: [], days: [] })
+    db.addAutoTest(row({}), { tradeList: [t('hold', -4), t('hold', -5), t('stop', -15)], days: [], holds: [{ holdMin: 20, current: true, net: -525.04, trades: 181, wins: 74, exits: { hold: { count: 37, net: -168 } } }] })
+    db.addAutoTest(row({ id: 'draft', at: Date.now(), draft: true, net: 999 }), { tradeList: [], days: [] })
+    db.addAutoTest(row({ id: 'short', at: Date.now(), period: 5, net: 888 }), { tradeList: [], days: [] })
+    const st = await ask(a)
+    const p = asked[0].prompt
+    expect(p).toContain('AUTO-BOTS NOW')
+    expect(p).toContain(`- ${MID}, run `)
+    expect(p).toContain('181 trades, 74 won, net -$525.04')
+    expect(p).toContain('by exit: hold limit 2 (-$9.00); stop 1 (-$15.00)')
+    expect(p).toContain('20 min (in use) -$525.04 (181 trades, 37 sold at the limit)')
+    expect(p).not.toContain('$999')
+    expect(p).not.toContain('$888')
+    expect(p).toContain('- a-vwapreclaim-penny: no 20-day test has been run.')
+    // The test's trades count as evidence.
+    expect((st.history as AdviceRecord[])[0].evidence).toBe(181)
+  })
+
+  it('reads the auto-bots’ own closed trades by exit', async () => {
+    const { a, db, asked } = withAuto([])
+    const id = '0000aaaa-0000-4000-8000-000000000000'
+    db.addTrade({ id, symbol: 'STAK', bot: MID, strategy: 'microBreakout', style: 'intraday', shares: 150, limit: 2.15, stop: 2.1, target: 2.19, orderIds: [1, 2, 3], openedAt: Date.now() - 3600_000, day: '2026-12-08', status: 'closed', exitNote: 'Time stop: held 20 min', closedAt: Date.now() - 2400_000, timeExitSent: true, account: '', mode: 'auto' })
+    db.addFill({ execId: 'b', tradeId: id, side: 'BUY', shares: 150, price: 2.14, at: Date.now() - 3600_000, commission: 1 })
+    db.addFill({ execId: 's', tradeId: id, side: 'SELL', shares: 150, price: 1.86, at: Date.now() - 2400_000, commission: 1 })
+    await ask(a)
+    expect(asked[0].prompt).toContain(`- ${MID}: last 7 days 1 closed, 0 won, -$44.00; by exit: Time stop: held 20 min 1 (-$44.00)`)
+  })
+
+  it('replays an auto change on the kept 1-minute history, and says the AI has seen those days', async () => {
+    const hold = { kind: 'autoLimit', bot: '', key: 'holdMin', value: '5', reason: 'Most time stops lose.', confidence: 'low' }
+    const { a } = withAuto([hold, { ...hold, kind: 'autoParam', bot: MID, key: 'volMult', value: '4' }, { ...hold, kind: 'autoEnabled', bot: MID, key: '', value: 'true' }, { ...hold, key: 'perDay', value: '50' }])
+    const [limit, param, on, perDay] = ((await ask(a)).history as AdviceRecord[])[0].suggestions
+    expect(limit.change).toEqual({ who: 'Auto-bots', what: 'Hold limit, minutes', from: '20', to: '5' })
+    expect(limit.test).toMatchObject({ seen: true, symbols: 1, before: { trades: 1 }, after: { trades: 1 } })
+    expect(new Date(limit.test!.from).toISOString().slice(0, 10)).toBe('2026-12-01')
+    // Sold after 5 minutes instead of 20: the same flat price, so the same small loss to spread and fees.
+    expect(limit.test!.before.avgHoldBars).toBeGreaterThan(limit.test!.after.avgHoldBars)
+    expect(limit.test!.before.total).toBeLessThan(0)
+    // A breakout bar must now have 4 times the usual volume: this one has 2.5.
+    expect(param.test).toMatchObject({ seen: true, before: { trades: 1 }, after: { trades: 0 } })
+    expect(on).toMatchObject({ status: 'open', test: null, testNote: 'Not tested: this change does not alter how a bot trades on past prices.' })
+    expect(perDay.test).toBeNull()
+  })
+
+  it('says so when no 1-minute history is kept', async () => {
+    const { a } = withAuto([{ kind: 'autoLimit', bot: '', key: 'holdMin', value: '30', reason: 'r', confidence: 'low' }], () => ({ runs: [], from: '', to: '', symbols: 0 }))
+    const [s] = ((await ask(a)).history as AdviceRecord[])[0].suggestions
+    expect(s).toMatchObject({ status: 'open', test: null, testNote: "Couldn't replay: no 1-minute history is kept for the last 20 days. Run a 20-day test under Auto → Backtest first." })
+  })
+
+  it('applies an auto change through the auto settings; switching a bot on asks first', async () => {
+    const base = { bot: '', key: 'holdMin', value: '30', reason: 'r', confidence: 'low' }
+    const { a, e, patches } = withAuto([{ ...base, kind: 'autoLimit' }, { ...base, kind: 'autoEnabled', bot: MID, key: '', value: 'true' }])
+    const [rec] = (await ask(a)).history as AdviceRecord[]
+    await a.apply(rec.id, 0)
+    expect(patches).toEqual([{ limits: { holdMin: 30 } }])
+    expect(e.getSettings().auto.limits.holdMin).toBe(30)
+    await expect(a.apply(rec.id, 1)).rejects.toThrow('This switches Micro breakout, busy $10 to $30 on: it buys and sells on its own, with no approval step. Apply again to confirm.')
+    expect(e.getSettings().auto.bots[MID].enabled).toBe(false)
+    const st = await a.apply(rec.id, 1, true)
+    expect(e.getSettings().auto.bots[MID].enabled).toBe(true)
+    expect(e.getSettings().auto.on).toBe(false) // the master switch stays the owner's
+    expect((st.history as AdviceRecord[])[0].suggestions.map((s) => s.status)).toEqual(['applied', 'applied'])
+  })
+
+  it('totals a replay like a backtest', () => {
+    const t = (net: number, tOut: number) => ({ symbol: 'A', day: 'd', t: tOut - 120_000, tOut, buy: 1, sell: 1, shares: 1, net, exit: 'hold' as const })
+    expect(autoStats([t(10, 3e6), t(-4, 1e6), t(-6, 2e6)])).toMatchObject({ trades: 3, total: 0, profitFactor: 1, maxDrawdown: 10, avgHoldBars: 2 })
+    expect(autoStats([])).toMatchObject({ trades: 0, winRate: 0, total: 0, profitFactor: null, maxDrawdown: 0 })
   })
 })

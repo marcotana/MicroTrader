@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import Anthropic from '@anthropic-ai/sdk'
-import { ADVICE_SCHEMA, INSTRUCTIONS, applySuggestion, buildPrompt, describeChange, loosens, parseAdvice, testable, type AdviceContext, type LiveResult, type Suggestion } from '../src/core/advice.ts'
+import { ADVICE_SCHEMA, INSTRUCTIONS, applySuggestion, autoPatch, buildPrompt, describeChange, forAuto, loosens, parseAdvice, testable, type AdviceContext, type AutoTestSummary, type LiveResult, type Suggestion } from '../src/core/advice.ts'
+import { backtestAutoDetail, exitTotals, type AutoTestRun, type AutoTestTrade } from '../src/core/autoBacktest.ts'
+import { autoStrategy } from '../src/core/autoStrategies.ts'
 import { adviceWindows, type BtStats } from '../src/core/backtest.ts'
 import { tradeResult } from '../src/core/pnl.ts'
 import { strategyById } from '../src/core/strategies.ts'
@@ -49,6 +51,41 @@ export interface TestResult {
   symbols: number
   before: BtStats
   after: BtStats
+  /** An auto-bot replay: on the same days the model read, not a stretch it wasn't shown */
+  seen?: boolean
+}
+/** What the advisor needs of the auto-bots: their kept 1-minute history, and the one way their settings change. */
+export interface AdvisorAuto {
+  keptRuns: (botId: string, period?: number) => { runs: AutoTestRun[]; from: string; to: string; symbols: number }
+  update: (patch: Record<string, unknown>) => unknown
+}
+
+/** A replay's trades as backtest totals, so an auto-bot's test reads like the others. */
+export function autoStats(list: AutoTestTrade[]): BtStats {
+  const trades = [...list].sort((x, y) => x.tOut - y.tOut)
+  const total = trades.reduce((n, t) => n + t.net, 0)
+  const won = trades.filter((t) => t.net > 0)
+  const lost = -trades.filter((t) => t.net < 0).reduce((n, t) => n + t.net, 0)
+  let run = 0
+  let high = 0
+  let fall = 0
+  for (const t of trades) {
+    run += t.net
+    high = Math.max(high, run)
+    fall = Math.max(fall, high - run)
+  }
+  return {
+    trades: trades.length,
+    winRate: trades.length ? won.length / trades.length : 0,
+    avgR: 0,
+    expectancy: trades.length ? total / trades.length : 0,
+    total,
+    profitFactor: lost > 0 ? won.reduce((n, t) => n + t.net, 0) / lost : null,
+    maxDrawdown: fall,
+    avgHoldBars: trades.length ? trades.reduce((n, t) => n + (t.tOut - t.t) / 60_000, 0) / trades.length : 0,
+    from: trades.length ? trades[0].t : null,
+    to: trades.length ? trades[trades.length - 1].tOut : null,
+  }
 }
 export interface StoredSuggestion extends Suggestion {
   change: { who: string; what: string; from: string; to: string }
@@ -245,7 +282,7 @@ export function createAdvisor(
   db: Db,
   engine: Engine,
   news: News,
-  opts: { ask?: (r: AskRequest) => Promise<AskReply>; models?: (p: Provider, key: string) => Promise<ModelOption[] | null>; timeoutMs?: number } = {},
+  opts: { ask?: (r: AskRequest) => Promise<AskReply>; models?: (p: Provider, key: string) => Promise<ModelOption[] | null>; timeoutMs?: number; auto?: AdvisorAuto } = {},
 ) {
   const keys = (): Partial<Record<Provider, string>> => db.getSetting<Partial<Record<Provider, string>>>('advisorKeys') ?? {}
   // Keys for services no longer offered are deleted, not kept on this PC unused.
@@ -315,7 +352,7 @@ export function createAdvisor(
       if (t.status !== 'closed') return []
       const r = tradeResult(fills.get(t.id) ?? [])
       if (r.realized == null) return []
-      return [{ bot: t.bot, at: r.exitedAt ?? t.closedAt ?? t.openedAt, pnl: r.realized, reason: t.exitNote ?? 'Closed' }]
+      return [{ bot: t.bot, auto: t.mode === 'auto', at: r.exitedAt ?? t.closedAt ?? t.openedAt, pnl: r.realized, reason: t.exitNote ?? 'Closed' }]
     })
     const open = trades.filter((t) => t.status === 'open' || t.status === 'working')
     return { closed: closed.filter((t) => t.at >= now - 90 * DAY), open }
@@ -350,6 +387,19 @@ export function createAdvisor(
       const periods = (span === INTRADAY_DAYS ? [7, INTRADAY_DAYS] : [7, 30, 90]).map((days) => ({ days, r: summarize(mine.filter((t) => t.at >= now - days * DAY)) }))
       results[id] = { periods, open: open.filter((t) => t.bot === id).length }
     }
+    // Auto-bots: nothing is held back for them (their replays use the days shown), so 30 days of live results are read.
+    for (const id of Object.keys(s.auto.bots)) {
+      const mine = closed.filter((t) => t.bot === id)
+      results[id] = { periods: [7, 30].map((days) => ({ days, r: summarize(mine.filter((t) => t.at >= now - days * DAY)) })), open: open.filter((t) => t.bot === id).length }
+    }
+    const autoTests: AutoTestSummary[] = []
+    for (const row of db.listAutoTests()) {
+      // Newest first: each bot's latest 20-day test of its saved numbers on its own list.
+      if (row.period !== 20 || row.draft || row.mode !== 'own' || !Object.hasOwn(s.auto.bots, row.bot) || autoTests.some((t) => t.bot === row.bot)) continue
+      const d = db.autoTestDetail(row.id)
+      const { at, bot, from, to, symbols, net, fees, trades, wins, worstDay, maxDrawdown, params } = row
+      autoTests.push({ at, bot, from, to, symbols, net, fees, trades, wins, worstDay, maxDrawdown, params, exits: exitTotals(d?.tradeList ?? []), holds: d?.holds ?? null })
+    }
     const proposals: AdviceContext['proposals'] = {}
     for (const p of db.listProposals(2000)) {
       const days = Object.hasOwn(s.bots, p.bot) ? shownDays(s, p.bot) : INTRADAY_DAYS
@@ -372,7 +422,8 @@ export function createAdvisor(
       suggestions: a.suggestions
         .filter((x) => x.status !== 'invalid')
         .map((x) => {
-          const since = x.status === 'applied' && x.decidedAt ? closed.filter((t) => t.at >= x.decidedAt! && (x.kind === 'limit' || t.bot === x.bot)) : null
+          const mine = (t: (typeof closed)[number]) => (x.kind === 'limit' ? !t.auto : x.kind === 'autoLimit' ? t.auto : t.bot === x.bot)
+          const since = x.status === 'applied' && x.decidedAt ? closed.filter((t) => t.at >= x.decidedAt! && mine(t)) : null
           return { text: `${x.change.who}: ${x.change.what} ${x.change.from} → ${x.change.to}`, status: x.status, since: since ? { trades: since.length, pnl: Math.round(since.reduce((q, t) => q + t.pnl, 0) * 100) / 100 } : undefined }
         }),
     }))
@@ -388,11 +439,40 @@ export function createAdvisor(
       outlook: { level: nv.outlook.level, score: nv.score.score, history: nv.history.map((h) => ({ at: h.at, level: h.level, by: h.by })) },
       headlines: nv.headlines.filter((h) => h.score !== 0 && h.at >= now - DAY).map((h) => ({ at: h.at, symbol: h.symbol, title: h.title, score: h.score })),
       earlier,
+      auto: { tests: autoTests },
     }
-    return { ctx, evidence: closed.length + tests.reduce((a, t) => a + t.overall.trades, 0), shownFrom }
+    return { ctx, evidence: closed.length + tests.reduce((a, t) => a + t.overall.trades, 0) + autoTests.reduce((a, t) => a + t.trades, 0), shownFrom }
   }
 
   // ---- Testing suggestions on the held-out stretch
+
+  /**
+   * An auto suggestion replayed on the kept 1-minute history of the last 20 trading days, next to the settings as they
+   * are: the one bot for a change to its numbers, every auto-bot for an auto limit. These are the days the model read.
+   */
+  function testAuto(sg: StoredSuggestion, s: Settings, next: Settings) {
+    if (!opts.auto) return void (sg.testNote = 'Not tested: the auto-bots are not running here.')
+    const ids = sg.kind === 'autoParam' ? [sg.bot] : Object.keys(s.auto.bots)
+    const before: AutoTestTrade[] = []
+    const after: AutoTestTrade[] = []
+    const symbols = new Set<string>()
+    let from = ''
+    let to = ''
+    for (const id of ids) {
+      const bot = s.auto.bots[id]
+      const strat = autoStrategy(bot.strategy)
+      const kept = opts.auto.keptRuns(id, 20)
+      if (!strat || !kept.runs.length) continue
+      for (const r of kept.runs) symbols.add(r.symbol)
+      if (!from || kept.from < from) from = kept.from
+      if (kept.to > to) to = kept.to
+      before.push(...backtestAutoDetail(kept.runs, strat, bot.params, s.auto, bot.list).tradeList)
+      after.push(...backtestAutoDetail(kept.runs, strat, next.auto.bots[id].params, next.auto, bot.list).tradeList)
+    }
+    if (!symbols.size) return void (sg.testNote = "Couldn't replay: no 1-minute history is kept for the last 20 days. Run a 20-day test under Auto → Backtest first.")
+    // Noon UTC of each day, so the dates read the same in New York.
+    sg.test = { from: Date.parse(`${from}T12:00:00Z`), to: Date.parse(`${to}T12:00:00Z`), symbols: symbols.size, before: autoStats(before), after: autoStats(after), seen: true }
+  }
 
   async function testAll(record: AdviceRecord, s: Settings, now: number, shownFrom: Record<'intraday' | 'swing', number>, signal: AbortSignal) {
     const cache = new Map<string, Promise<BotData>>()
@@ -407,6 +487,15 @@ export function createAdvisor(
       if (sg.status !== 'open') continue
       if (!testable(sg)) {
         sg.testNote = 'Not tested: this change does not alter how a bot trades on past prices.'
+        continue
+      }
+      if (forAuto(sg)) {
+        const next = applySuggestion(s, sg, groups)
+        try {
+          if (typeof next !== 'string') testAuto(sg, s, next)
+        } catch (e) {
+          sg.testNote = `Couldn't replay: ${(e as Error).message}`
+        }
         continue
       }
       const bs = s.bots[sg.bot]
@@ -510,7 +599,16 @@ export function createAdvisor(
     if (typeof next === 'string') throw userError(`This can't be applied now: ${next}`, 409)
     const loose = loosens(s, next, sg)
     if (loose && !confirm) throw userError(`${loose} Apply again to confirm.`, 409)
-    await engine.updateSettings(next)
+    // Auto settings change only the way the Auto tab changes them, with its checks (a live account, a bot's list).
+    const patch = autoPatch(sg)
+    if (patch) {
+      if (!opts.auto) throw userError('The auto-bots are not running here, so this can’t be applied.', 409)
+      try {
+        opts.auto.update(patch)
+      } catch (e) {
+        throw userError(`This can't be applied now: ${(e as Error).message}`, 409)
+      }
+    } else await engine.updateSettings(next)
     sg.status = 'applied'
     sg.decidedAt = Date.now()
     sg.note = loose

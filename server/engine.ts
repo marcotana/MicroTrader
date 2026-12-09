@@ -1828,6 +1828,9 @@ export function createEngine(
   /** When the scanner next runs on its own, epoch ms; null while it is off or trading is halted. */
   const nextScan = (now = Date.now()) => (settings.scanner && !settings.halted ? nextScanAt(now, settings.scanEveryMin, lastScanSlot) : null)
 
-  return { portfolio, unprotected, protectTrade, ownUnprotected, dismissOwn, ownShares, ownWatch, setOwnWatch, ownExits, protectOwn, cancelOwnOrder, closeOne, nextScan, poolDayPnl, timeExits, watchedSymbols, historyBars, reversalExits, rebuildTop, checkRules, updateSettings, limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, rejectMany, halt, resume, flatten, syncTrades, tick, start, stop }
+  /** The slow list builds running now, for the header. */
+  const working = () => ({ shortlist: building, topGroups: topBuilding })
+
+  return { working, portfolio, unprotected, protectTrade, ownUnprotected, dismissOwn, ownShares, ownWatch, setOwnWatch, ownExits, protectOwn, cancelOwnOrder, closeOne, nextScan, poolDayPnl, timeExits, watchedSymbols, historyBars, reversalExits, rebuildTop, checkRules, updateSettings, limitsView, blockedSymbols, recordFills, pnl, snapshotPnl, swingExits, getSettings, saveSettings, groupMap, shortlist, buildShortlist, createGroup, updateGroup, deleteGroup, refreshGroup, status, bars, scan, rebuildDaily, approve, reject, rejectMany, halt, resume, flatten, syncTrades, tick, start, stop }
 }
 export type Engine = ReturnType<typeof createEngine>

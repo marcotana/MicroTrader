@@ -88,9 +88,50 @@ export interface AutoTestRow {
   /** It counted towards going live (20 days, saved numbers, own list) */
   counts: boolean
 }
-export type AutoTestDetail = Pick<AutoBacktestDetail, 'tradeList' | 'days'>
+/** One hold limit's result on a run's days: what the same test would have made with positions held this long at most. */
+export interface HoldRow {
+  holdMin: number
+  /** The hold limit the run itself used */
+  current: boolean
+  net: number
+  trades: number
+  wins: number
+  exits: Partial<Record<AutoTestExit, { count: number; net: number }>>
+}
+/**
+ * `holds` and `universe` are missing on runs saved before hold limits were compared. `universe` is every symbol-day
+ * the run replayed ([symbol, day], traded or not), so a suggested change can be replayed on exactly the same history.
+ */
+export type AutoTestDetail = Pick<AutoBacktestDetail, 'tradeList' | 'days'> & { holds?: HoldRow[]; universe?: [string, string][] }
+/** The hold limits a test is replayed at, in minutes. */
+export const HOLD_CHOICES = [5, 10, 15, 20, 30, 45, 60] as const
 
 const CLOSE_ALL_MIN = 15 * 60 + 55
+const cents = (v: number) => Math.round(v * 100) / 100
+
+/** A replay's trades counted by why they were sold, with each exit's net after fees. */
+export function exitTotals(trades: Pick<AutoTestTrade, 'exit' | 'net'>[]): HoldRow['exits'] {
+  const out: HoldRow['exits'] = {}
+  for (const t of trades) {
+    const x = (out[t.exit] ??= { count: 0, net: 0 })
+    x.count++
+    x.net += t.net
+  }
+  for (const x of Object.values(out)) x.net = cents(x.net)
+  return out
+}
+
+/**
+ * The same replay at each hold limit (HOLD_CHOICES, plus the one in use), everything else unchanged: what the hold
+ * limit alone does to the result, and where the trades it no longer sells end up (their stop, their target, 3:55 pm).
+ */
+export function holdSweep(runs: AutoTestRun[], s: AutoStrategy, p: Record<string, number>, a: AutoSettings, list: AutoListId): HoldRow[] {
+  const mins = [...new Set([...HOLD_CHOICES, a.limits.holdMin])].sort((x, y) => x - y)
+  return mins.map((holdMin) => {
+    const r = backtestAutoDetail(runs, s, p, { ...a, limits: { ...a.limits, holdMin } }, list)
+    return { holdMin, current: holdMin === a.limits.holdMin, net: cents(r.net), trades: r.trades, wins: r.wins, exits: exitTotals(r.tradeList) }
+  })
+}
 
 /** The totals only, for callers that have plain days of bars. */
 export function backtestAuto(barsByDay: Bar[][], s: AutoStrategy, p: Record<string, number>, a: AutoSettings, list: AutoListId): AutoBacktestResult {

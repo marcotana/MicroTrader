@@ -444,7 +444,9 @@ describe('auto engine: test batches', () => {
     expect(s.db.autoBars('AAA', '2026-11-27')).toEqual([]) // asked for, none came: not asked again
     expect(s.db.autoBacktest(MID)).toMatchObject({ trades: 0, fallbackDays: 20 })
     expect(s.db.listAutoTests().map((r) => r.id).sort()).toEqual(rows.map((r) => r.id).sort())
-    expect(s.db.autoTestDetail(rows[0].id)).toEqual({ tradeList: [], days: [] })
+    const detail = s.db.autoTestDetail(rows[0].id)!
+    expect(detail).toMatchObject({ tradeList: [], days: [], universe: [['AAA', NOV30]] })
+    expect(detail.holds!.map((h) => [h.holdMin, h.trades, h.current])).toEqual([[5, 0, false], [10, 0, false], [15, 0, false], [20, 0, true], [30, 0, false], [45, 0, false], [60, 0, false]])
     expect(s.auto.testProgress()).toBeNull()
   })
 
@@ -785,5 +787,98 @@ describe('auto API: lists', () => {
     expect(updateAuto(s.db, s.ib, e, { bots: { [MID]: { list: 'a-mine' } } }, ET(10)).auto.bots[MID].list).toBe('a-mine')
     expect(() => updateAuto(s.db, s.ib, e, { bots: { [MID]: { list: 'nope' } } }, ET(10))).toThrow(/No such list/)
     expect(s.settings().auto.bots[MID]).toBeDefined()
+  })
+})
+
+describe('auto engine: backup stop', () => {
+  const open = (s: ReturnType<typeof setup>) => {
+    const t = autoTrade(s.db, { symbol: 'BBB', openedAt: ET(10), stop: 9.8 })
+    ;(s.ib.state as { positions: unknown[] }).positions = [held('BBB', 100)]
+    ;(s.ib.state as { orders: unknown[] }).orders = [{ orderId: 93, symbol: 'BBB', action: 'SELL', type: 'STP', status: 'PreSubmitted', ref: `mt:auto:${t.id.slice(0, 8)}` }]
+    return t
+  }
+
+  it('sells at market when the price stays under the stop and TWS has not sold', async () => {
+    const s = setup()
+    const t = open(s)
+    s.clock.t = ET(10, 5)
+    s.auto.onQuote('BBB', { bid: 9.69, ask: 9.71, last: 9.7 })
+    await s.auto.tick()
+    expect(s.ib.sold).toEqual([]) // TWS's own stop gets a moment to fill first
+    s.clock.t = ET(10, 5, 16)
+    await s.auto.tick()
+    expect(s.ib.sold).toEqual([['BBB', 100, `mt:auto:${t.id.slice(0, 8)}:close`]])
+    expect(s.ib.cancelled).toEqual(expect.arrayContaining([92, 93]))
+    expect(s.db.activeTrades('auto')[0].exitNote).toBe('Backup stop: TWS did not sell at $9.80')
+    expect(s.db.listLog().map((l) => l.msg).join('\n')).toMatch(/BBB traded at \$9\.70, under its \$9\.80 stop.*PreSubmitted/)
+    await s.auto.tick()
+    expect(s.ib.sold).toHaveLength(1)
+  })
+
+  it('leaves a trade alone when the price is at the stop, came back, or is from before the buy', async () => {
+    const at = setup()
+    open(at)
+    at.clock.t = ET(10, 5)
+    at.auto.onQuote('BBB', { bid: 9.79, ask: 9.81, last: 9.8 })
+    await at.auto.tick()
+    at.clock.t = ET(10, 6)
+    await at.auto.tick()
+    expect(at.ib.sold).toEqual([])
+
+    const back = setup()
+    open(back)
+    back.clock.t = ET(10, 5)
+    back.auto.onQuote('BBB', { bid: 9.69, ask: 9.71, last: 9.7 })
+    await back.auto.tick()
+    back.clock.t = ET(10, 5, 8)
+    back.auto.onQuote('BBB', { bid: 9.89, ask: 9.91, last: 9.9 })
+    await back.auto.tick()
+    back.clock.t = ET(10, 5, 30)
+    await back.auto.tick()
+    expect(back.ib.sold).toEqual([])
+
+    const old = setup()
+    old.clock.t = ET(9, 59)
+    old.auto.onQuote('BBB', { bid: 9.69, ask: 9.71, last: 9.7 })
+    open(old)
+    old.clock.t = ET(10, 1)
+    await old.auto.tick()
+    old.clock.t = ET(10, 2)
+    await old.auto.tick()
+    expect(old.ib.sold).toEqual([])
+  })
+
+  it('uses the 5-second bars too, and does nothing once the shares are gone', async () => {
+    const s = setup()
+    open(s)
+    s.clock.t = ET(10, 5)
+    s.auto.onBar5('BBB', { t: ET(10, 4, 55), o: 9.75, h: 9.76, l: 9.7, c: 9.72, v: 500 })
+    await s.auto.tick()
+    ;(s.ib.state as { positions: unknown[] }).positions = [] // TWS's stop filled meanwhile
+    s.clock.t = ET(10, 5, 20)
+    await s.auto.tick()
+    expect(s.ib.sold).toEqual([])
+    expect(s.db.listLog().map((l) => l.msg).join('\n')).not.toMatch(/Backup stop/)
+  })
+})
+
+describe('auto engine: kept history for replays', () => {
+  it('gives a bot its kept symbol-days, oldest first, without asking TWS', async () => {
+    const s = setup({ lists: { 'a-mid': ['AAA'] } })
+    const bar = { t: ET(10) - 864e5, o: 10, h: 10.1, l: 9.9, c: 10, v: 500 }
+    let asks = 0
+    history(s, async (sym, end) => (asks++, sym === 'AAA' && end === ET(17) ? [bar] : []))
+    s.clock.t = ET(17)
+    expect(s.auto.keptRuns(MID)).toEqual({ runs: [], from: '', to: '', symbols: 0 })
+    await s.auto.runTests({ bots: [MID], symbols: OWN, periods: [20] }, { wait: async () => {} })
+    const before = asks
+    expect(s.auto.keptRuns(MID)).toEqual({ runs: [{ symbol: 'AAA', day: NOV30, bars: [bar] }], from: NOV30, to: NOV30, symbols: 1 })
+    expect(s.auto.keptRuns('nope')).toEqual({ runs: [], from: '', to: '', symbols: 0 })
+    // The list changing afterwards doesn't move the replay: it covers what the bot's latest 20-day test covered.
+    s.db.saveAutoList(DAY, 'a-mid', ['ZZZ'])
+    s.db.saveAutoList(NOV30, 'a-mid', ['ZZZ'])
+    expect(s.auto.keptRuns(MID).runs.map((r) => r.symbol)).toEqual(['AAA'])
+    expect(s.auto.keptRuns(MID, 5).runs).toEqual([]) // another period goes by the lists, and ZZZ has no history kept
+    expect(asks).toBe(before)
   })
 })

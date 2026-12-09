@@ -47,6 +47,11 @@ host check).
 
 ## How it works
 
+- The header shows the background work running on the server (`src/core/tasks.ts`, `src/components/TaskPills.vue`):
+  auto-bot tests with their progress, backtests, the advisor, most-traded group rebuilds, the swing shortlist, the
+  scanner and news reads. Tests, backtests, the advisor and group rebuilds leave a "finished" pill (and a mark in the
+  browser tab's title) until you open their page; a pill opens that page. Backtest results stay while you look at
+  other tabs.
 - `src/core/strategies.ts`: every strategy, long only. `src/core/bots.ts` holds the first five (opening-range
   breakout, VWAP reclaim, intraday trend pullback, RSI-2 snap-back, rebound after a deep decline);
   `src/core/bots-more.ts` the next five:
@@ -189,12 +194,18 @@ host check).
     size use that limit. Unfilled after 30 s, the entry is cancelled, and the trade is settled from the entry's final
     fill once TWS confirms the cancel: none cancels it; some keeps those shares with the stop and target resized (sold
     at market when they can't be). A position is sold at market after the hold limit (20 min by default) and at
-    3:55 pm ET; the auto engine alone sends these exits, each once. Nothing is closed until TWS has sent positions and
+    3:55 pm ET; the auto engine alone sends these exits, each once. Backup stop: when a held stock has traded under
+    its stop for 15 s and TWS has not sold (seen on a paper account: a stop that never triggered while the price fell
+    13% under it), the app cancels the bracket and sells at market, and logs the stop order's TWS status. Nothing is closed until TWS has sent positions and
     orders after a (re)connect, and an open trade TWS shows no shares for keeps its stop. Exits act only on trades of
     the connected account. A minute read more than 10 s late, or from before a reconnect, is not traded.
   - Limits (Auto → Limits): money in positions, most in one, risk per trade, daily loss stop, trades an hour and a day,
     open positions, the pause after a loss, the minimum net profit, the hold limit, and the fee plan. When the daily
     loss stop is reached every auto position is sold and the auto-bots stay off until the next day, restarts included.
+  - Hold limits compared (Auto → Backtest, open a run): each test also replays the same days at 5, 10, 15, 20, 30, 45
+    and 60 minutes (`holdSweep` in `src/core/autoBacktest.ts`) and shows each one's result and where its trades
+    ended, so you can see whether the hold limit is what loses money or the trades just move to their stops. Runs
+    saved before this show it after the test is run again.
   - Two pools: approval bots and auto-bots are judged only on their own trades (`trades.mode`). The approval daily
     loss stop, money total, caps, loss rules, wash-sale blocks, trades a day and day-trade count leave auto trades out,
     and the approval daily loss stop now uses the approval trades' own P&L instead of TWS's whole-account figure.
@@ -233,6 +244,11 @@ host check).
   on an older stretch the AI wasn't shown (intraday: 60 to 10 days ago; swing: 5 to 2 years ago). Nothing changes
   until you press Apply; a change that loosens risk (a bigger limit or cap, a larger risk share, a bot turned on,
   stocks let back in or added, a protective exit turned off) asks once more and says by how much.
+  It reads the auto-bots too: their numbers and limits, their closed trades by exit (30 days), and each one's latest
+  20-day test with its exits and the hold limits compared. It can suggest an auto-bot's number, its on/off switch or
+  an auto limit (never the master switch or live trading); these are applied the way the Auto tab applies them. No
+  older 1-minute history is kept, so such a change is replayed on the same stock-days as the bot's latest 20-day
+  test, the days the AI read, and the card says so: it shows what the change does there, not that it holds up.
 - `server/ib.ts`: TWS socket API via `@stoqey/ib`. `server/yahoo.ts`: Yahoo Finance bars (unofficial) for backtests
   and as the fallback when TWS isn't connected, and dividends: income bots read each symbol's last two years of
   dividends from Yahoo once a day, and skip a symbol whose dividends can't be read.

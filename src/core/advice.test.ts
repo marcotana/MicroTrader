@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { defaultSettings } from './settings'
-import { applySuggestion, buildPrompt, describeChange, loosens, parseAdvice, testable, type AdviceContext, type Suggestion } from './advice'
+import { INSTRUCTIONS, applySuggestion, autoPatch, buildPrompt, describeChange, loosens, parseAdvice, testable, type AdviceContext, type Suggestion } from './advice'
 
 const S = () => {
   const s = defaultSettings()
@@ -143,5 +143,89 @@ describe('buildPrompt', () => {
     expect(p).toContain('PAPER')
     expect(p).toContain('No backtests from the recent stretch')
     expect(p).toContain('This is the first time you are asked.')
+  })
+})
+
+describe('auto-bots in the advice', () => {
+  const PENNY = 'a-vwapreclaim-penny'
+
+  it('changes an auto limit, an auto-bot’s number or its switch, within range only', () => {
+    const s = S()
+    expect(ok(applySuggestion(s, sg({ kind: 'autoLimit', bot: '', key: 'holdMin', value: '30' }), GROUPS)).auto.limits.holdMin).toBe(30)
+    expect(applySuggestion(s, sg({ kind: 'autoLimit', bot: '', key: 'holdMin', value: '90' }), GROUPS)).toBe('That is outside the allowed range for the hold limit (1 to 60).')
+    expect(applySuggestion(s, sg({ kind: 'autoLimit', bot: '', key: 'holdMin', value: '12.5' }), GROUPS)).toMatch(/outside the allowed range/)
+    expect(applySuggestion(s, sg({ kind: 'autoLimit', bot: '', key: 'live', value: '1' }), GROUPS)).toBe('"live" is not an auto limit the advisor may change.')
+    expect(applySuggestion(s, sg({ kind: 'autoLimit', bot: '', key: 'constructor', value: '1' }), GROUPS)).toMatch(/not an auto limit/)
+    expect(ok(applySuggestion(s, sg({ kind: 'autoParam', bot: PENNY, key: 'rr', value: '2' }), GROUPS)).auto.bots[PENNY].params.rr).toBe(2)
+    expect(applySuggestion(s, sg({ kind: 'autoParam', bot: PENNY, key: 'rr', value: '9' }), GROUPS)).toBe('That is outside the range of target, × risk (0.5 to 5).')
+    expect(applySuggestion(s, sg({ kind: 'autoParam', bot: PENNY, key: 'nope', value: '2' }), GROUPS)).toMatch(/has no number called "nope"/)
+    expect(applySuggestion(s, sg({ kind: 'autoParam', bot: 'orb', key: 'rr', value: '2' }), GROUPS)).toBe('There is no auto-bot "orb".')
+    expect(ok(applySuggestion(s, sg({ kind: 'autoEnabled', bot: PENNY, value: 'true' }), GROUPS)).auto.bots[PENNY].enabled).toBe(true)
+    // Nothing else moves: the live switch and the master switch are not the advisor's.
+    const next = ok(applySuggestion(s, sg({ kind: 'autoLimit', bot: '', key: 'holdMin', value: '30' }), GROUPS))
+    expect({ ...next.auto, limits: 0 }).toEqual({ ...s.auto, limits: 0 })
+    expect(s.auto.limits.holdMin).toBe(20)
+  })
+
+  it('gives the change as the auto settings take it', () => {
+    expect(autoPatch(sg({ kind: 'autoLimit', bot: '', key: 'holdMin', value: '30' }))).toEqual({ limits: { holdMin: 30 } })
+    expect(autoPatch(sg({ kind: 'autoParam', bot: PENNY, key: 'rr', value: ' 2 ' }))).toEqual({ bots: { [PENNY]: { params: { rr: 2 } } } })
+    expect(autoPatch(sg({ kind: 'autoEnabled', bot: PENNY, value: 'False' }))).toEqual({ bots: { [PENNY]: { enabled: false } } })
+    expect(autoPatch(sg({ kind: 'limit', key: 'dailyLoss', value: '5' }))).toBeNull()
+  })
+
+  it('says what a looser auto setting allows', () => {
+    const s = S()
+    const go = (o: Partial<Suggestion>) => loosens(s, ok(applySuggestion(s, sg(o), GROUPS)), sg(o))
+    expect(go({ kind: 'autoLimit', key: 'riskPerTrade', value: '30' })).toBe('This raises the most an auto trade may lose from $15 to $30.')
+    expect(go({ kind: 'autoLimit', key: 'maxOpen', value: '5' })).toBe('This raises the most open auto positions from 3 to 5.')
+    expect(go({ kind: 'autoLimit', key: 'pauseMin', value: '5' })).toBe('This lowers the pause after a losing auto trade from 15 to 5 minutes.')
+    expect(go({ kind: 'autoLimit', key: 'minNet', value: '0.5' })).toBe('This lowers the smallest profit an auto trade must aim for from $1 to $0.5.')
+    expect(go({ kind: 'autoLimit', key: 'riskPerTrade', value: '10' })).toBeNull()
+    expect(go({ kind: 'autoLimit', key: 'holdMin', value: '45' })).toBeNull()
+    expect(go({ kind: 'autoEnabled', bot: PENNY, value: 'true' })).toBe('This switches VWAP reclaim, busy $1 to $5 on: it buys and sells on its own, with no approval step.')
+    expect(go({ kind: 'autoEnabled', bot: PENNY, value: 'false' })).toBeNull()
+  })
+
+  it('names the change, and says which ones a replay can check', () => {
+    const s = S()
+    expect(describeChange(s, sg({ kind: 'autoLimit', bot: '', key: 'holdMin', value: '30' }))).toEqual({ who: 'Auto-bots', what: 'Hold limit, minutes', from: '20', to: '30' })
+    expect(describeChange(s, sg({ kind: 'autoLimit', bot: '', key: 'dailyLoss', value: '50' }))).toEqual({ who: 'Auto-bots', what: 'Auto daily loss stop', from: '$100', to: '$50' })
+    expect(describeChange(s, sg({ kind: 'autoParam', bot: PENNY, key: 'rr', value: '2' }))).toEqual({ who: 'VWAP reclaim, busy $1 to $5', what: 'Target, × risk', from: '1.5', to: '2' })
+    expect(describeChange(s, sg({ kind: 'autoEnabled', bot: PENNY, value: 'true' }))).toEqual({ who: 'VWAP reclaim, busy $1 to $5', what: 'On or off', from: 'off', to: 'on' })
+    const t = (o: Partial<Suggestion>) => testable(sg(o))
+    expect([t({ kind: 'autoParam' }), t({ kind: 'autoEnabled' }), t({ kind: 'autoLimit', key: 'holdMin' }), t({ kind: 'autoLimit', key: 'minNet' }), t({ kind: 'autoLimit', key: 'perDay' }), t({ kind: 'autoLimit', key: 'dailyLoss' })]).toEqual([true, false, true, true, false, false])
+  })
+
+  it('the prompt carries the auto-bots: their numbers, limits, results and tests with the hold limits compared', () => {
+    const s = S()
+    const ctx: AdviceContext = {
+      now: Date.parse('2026-12-08T15:00:00Z'), paper: true, settings: s, groups: [], proposals: {}, backtests: [], outlook: { level: 'neutral', score: 0, history: [] }, headlines: [], earlier: [],
+      results: { [PENNY]: { periods: [{ days: 30, r: { trades: 2, wins: 0, pnl: -46.69, reasons: { 'Time stop: held 20 min': { n: 2, pnl: -46.69 } } } }], open: 0 } },
+      auto: {
+        tests: [{
+          at: Date.parse('2026-12-04T15:00:00Z'), bot: PENNY, from: '2026-11-06', to: '2026-12-03', symbols: 40, net: -3314.09, fees: 700, trades: 326, wins: 61, worstDay: -313, maxDrawdown: 3400, params: { lookback: 10, volMult: 1.5, rr: 1.5 },
+          exits: { stop: { count: 74, net: -1663 }, hold: { count: 224, net: -1925 } },
+          holds: [{ holdMin: 20, current: true, net: -3314.09, trades: 326, wins: 61, exits: { hold: { count: 224, net: -1925 } } }, { holdMin: 60, current: false, net: -2977, trades: 285, wins: 61, exits: { hold: { count: 124, net: -896 } } }],
+        }],
+      },
+    }
+    const p = buildPrompt(ctx)
+    for (const b of Object.values(s.auto.bots)) expect(p).toContain(b.name)
+    expect(p).toContain('AUTO LIMITS')
+    expect(p).toContain('holdMin 20 (1 to 60)')
+    expect(p).toContain('rr "Target, × risk" 0.5 to 5 step 0.1')
+    expect(p).toContain(`- ${PENNY}: last 30 days 2 closed, 0 won, -$46.69; by exit: Time stop: held 20 min 2 (-$46.69)`)
+    expect(p).toContain('326 trades, 61 won, net -$3314.09')
+    expect(p).toContain('hold limit 224 (-$1925.00)')
+    expect(p).toContain('60 min -$2977.00 (285 trades, 124 sold at the limit)')
+    expect(p).toContain('20 min (in use)')
+    expect(p).toContain('no 20-day test')
+    // Without the auto part (an older caller) the prompt is still whole.
+    expect(buildPrompt({ ...ctx, auto: undefined })).toContain('Please advise.')
+  })
+
+  it('the instructions name the auto kinds', () => {
+    for (const k of ['autoParam', 'autoEnabled', 'autoLimit']) expect(INSTRUCTIONS).toContain(`kind "${k}"`)
   })
 })
