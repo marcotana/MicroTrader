@@ -1,9 +1,10 @@
 <script setup lang="ts">
 // One advisor answer: its summary, and each suggestion with its test (a held-out backtest, or for an auto-bot a replay
-// of the days the AI read) and Apply / Dismiss.
+// of the days the AI read) and Apply / Dismiss. The auto-bots' hold limit has its own section: the app works it out.
 import { computed, ref } from 'vue'
 import { signed, usd, type AdviceRecord, type AdviceSuggestion } from '../api'
 import type { BtStats } from '../core/backtest'
+import { holdWords } from '../core/holdAdvice'
 
 const props = defineProps<{ rec: AdviceRecord; decide: (id: string, i: number, what: 'apply' | 'dismiss', confirm?: boolean) => Promise<string | null> }>()
 /** Index → the loosening message waiting for "Apply anyway". */
@@ -11,7 +12,10 @@ const confirming = ref<Record<number, string>>({})
 const busy = ref<number | null>(null)
 
 const items = computed(() => props.rec.suggestions.map((s, i) => ({ s, i })))
-const usable = computed(() => items.value.filter((x) => x.s.status !== 'invalid'))
+const hold = computed(() => props.rec.hold)
+/** The hold limit's change, when one is recommended: shown in its own section, not in the list. */
+const holdItem = computed(() => (hold.value?.suggestion == null ? null : (items.value[hold.value.suggestion] ?? null)))
+const usable = computed(() => items.value.filter((x) => x.s.status !== 'invalid' && x.i !== holdItem.value?.i))
 const invalid = computed(() => items.value.filter((x) => x.s.status === 'invalid'))
 
 async function act(i: number, what: 'apply' | 'dismiss', confirm = false) {
@@ -26,6 +30,9 @@ async function act(i: number, what: 'apply' | 'dismiss', confirm = false) {
     busy.value = null
   }
 }
+/** A day kept as 2026-12-01: read at noon UTC, so it is the same day in New York. */
+const isoDay = (d: string) => day(Date.parse(`${d}T12:00:00Z`))
+const tone = (v: number) => (v > 0 ? 'gain' : v < 0 ? 'loss' : '')
 const day = (t: number) => new Date(t).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'America/New_York' })
 const when = (t: number) => new Date(t).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
 const pf = (v: number | null) => (v == null ? '∞' : v.toFixed(2))
@@ -55,7 +62,50 @@ const CONF: Record<string, string> = { low: 'Low confidence', medium: 'Medium co
     <p class="summary">{{ rec.summary }}</p>
     <p v-if="rec.unknowns" class="small"><strong>What can’t be told yet:</strong> {{ rec.unknowns }}</p>
 
-    <p v-if="!usable.length" class="small muted">No changes suggested.</p>
+    <section v-if="hold" class="sg stack" :class="{ done: holdItem && holdItem.s.status !== 'open' }" :aria-labelledby="`hold-${rec.id}`">
+      <div class="sg-top">
+        <h3 :id="`hold-${rec.id}`">
+          Auto-bots: Hold limit
+          <span class="num change">{{ hold.verdict === 'change' ? `${hold.current} → ${hold.recommended} min` : hold.verdict === 'none' ? `${hold.current} min` : `keep ${hold.current} min` }}</span>
+        </h3>
+        <span class="pills">
+          <span class="pill">Worked out by the app</span>
+          <span v-if="holdItem?.s.status === 'applied'" class="pill pill--gain">Applied</span>
+          <span v-if="holdItem?.s.status === 'dismissed'" class="pill">Dismissed</span>
+        </span>
+      </div>
+      <p class="small">{{ holdWords(hold) }}</p>
+      <div v-if="hold.rows.length" class="test">
+        <p :id="`hold-cap-${rec.id}`" class="small muted cap">
+          {{ hold.bots }} auto-bot{{ hold.bots === 1 ? '' : 's' }}{{ hold.onOnly ? ' switched on' : '' }}, replayed on 1-minute bars, {{ isoDay(hold.from) }} – {{ isoDay(hold.to) }}. Net after fees; the newer half starts {{ isoDay(hold.newerFrom) }}.
+        </p>
+        <div class="scroll">
+          <table :aria-describedby="`hold-cap-${rec.id}`">
+            <thead>
+              <tr><th>Hold limit</th><th class="r">Trades</th><th class="r">Net</th><th class="r">Older half</th><th class="r">Newer half</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="r in hold.rows" :key="r.holdMin">
+                <th scope="row" class="small">
+                  {{ r.holdMin }} min<span v-if="r.holdMin === hold.current" class="muted"> (in use)</span><strong v-else-if="r.holdMin === hold.recommended"> (recommended)</strong>
+                </th>
+                <td class="r num">{{ r.trades }}</td>
+                <td class="r num" :class="tone(r.net)">{{ signed(r.net) }}</td>
+                <td class="r num" :class="tone(r.older)">{{ signed(r.older) }}</td>
+                <td class="r num" :class="tone(r.newer)">{{ signed(r.newer) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="small muted">The replay takes every trade. Live, a longer limit keeps your open-position slots filled for longer, so fewer new trades fit.</p>
+      </div>
+      <div v-if="holdItem?.s.status === 'open'" class="btns">
+        <button class="btn btn--sm btn--primary" :disabled="busy === holdItem.i" @click="act(holdItem.i, 'apply')">Apply {{ hold.recommended }} minutes</button>
+        <button class="btn btn--sm" :disabled="busy === holdItem.i" @click="act(holdItem.i, 'dismiss')">Dismiss</button>
+      </div>
+    </section>
+
+    <p v-if="!usable.length" class="small muted">{{ holdItem ? 'No other changes suggested.' : 'No changes suggested.' }}</p>
     <div v-for="{ s, i } in usable" :key="i" class="sg stack" :class="{ done: s.status !== 'open' }">
       <div class="sg-top">
         <h3>
@@ -181,7 +231,8 @@ const CONF: Record<string, string> = { low: 'Low confidence', medium: 'Medium co
   font-weight: 500;
   color: var(--text-2);
 }
-.r {
+.r,
+.test th.r {
   text-align: right;
 }
 </style>

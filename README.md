@@ -249,6 +249,11 @@ host check).
   an auto limit (never the master switch or live trading); these are applied the way the Auto tab applies them. No
   older 1-minute history is kept, so such a change is replayed on the same stock-days as the bot's latest 20-day
   test, the days the AI read, and the card says so: it shows what the change does there, not that it holds up.
+  Every answer has a Hold limit section the app works out itself (`src/core/holdAdvice.ts`), so the AI can't skip it:
+  the auto-bots switched on (all of them when none is) replayed together at each hold limit on those same stock-days.
+  It recommends another limit only when that one did better in both the older and the newer half of the days, with an
+  Apply button, and says so when the bots still lose at it. Under 20 trades or 4 days it judges nothing. The replay
+  ignores the most open positions, which longer holds keep filled for longer.
 - `server/ib.ts`: TWS socket API via `@stoqey/ib`. `server/yahoo.ts`: Yahoo Finance bars (unofficial) for backtests
   and as the fallback when TWS isn't connected, and dividends: income bots read each symbol's last two years of
   dividends from Yahoo once a day, and skip a symbol whose dividends can't be read.

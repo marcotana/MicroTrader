@@ -83,7 +83,8 @@ const earlier = computed(() => st.value?.history.slice(1) ?? [])
         <p class="small muted">
           The advisor reads each bot’s settings, its trades and proposals, your recent backtests, the limits, the outlook and the day’s headlines, and its own earlier advice.
           Each change it suggests to how a bot trades is then backtested on an older stretch it wasn’t shown, next to the bot as it is.
-          It also reads the auto-bots: their numbers and limits, their trades, and each one’s latest 20-day test with the hold limits compared.
+          It also reads the auto-bots: their numbers and limits, their trades, and each one’s latest 20-day test.
+          Each answer says whether to change their hold limit: the app works that out from the tests, and recommends a change only when it did better in both halves of the days.
           A change to an auto-bot is replayed on those same 20 days, since no older 1-minute history is kept. Nothing changes until you press Apply.
         </p>
         <div class="row">

@@ -3,6 +3,7 @@ import Anthropic from '@anthropic-ai/sdk'
 import { ADVICE_SCHEMA, INSTRUCTIONS, applySuggestion, autoPatch, buildPrompt, describeChange, forAuto, loosens, parseAdvice, testable, type AdviceContext, type AutoTestSummary, type LiveResult, type Suggestion } from '../src/core/advice.ts'
 import { backtestAutoDetail, exitTotals, type AutoTestRun, type AutoTestTrade } from '../src/core/autoBacktest.ts'
 import { autoStrategy } from '../src/core/autoStrategies.ts'
+import { holdAdvice, holdChoices, holdWords, type HoldAdvice } from '../src/core/holdAdvice.ts'
 import { adviceWindows, type BtStats } from '../src/core/backtest.ts'
 import { tradeResult } from '../src/core/pnl.ts'
 import { strategyById } from '../src/core/strategies.ts'
@@ -112,6 +113,8 @@ export interface AdviceRecord {
   inputTokens: number
   outputTokens: number
   suggestions: StoredSuggestion[]
+  /** The app's own answer on the auto-bots' hold limit; missing on answers saved before it, or without auto-bots */
+  hold?: HoldAdvice
 }
 
 const DAY = 864e5
@@ -378,7 +381,7 @@ export function createAdvisor(
     })
   }
 
-  function context(s: Settings, now: number): { ctx: AdviceContext; evidence: number; shownFrom: Record<'intraday' | 'swing', number> } {
+  function context(s: Settings, now: number, hold?: HoldAdvice): { ctx: AdviceContext; evidence: number; shownFrom: Record<'intraday' | 'swing', number> } {
     const { closed, open } = closedTrades(now)
     const results: AdviceContext['results'] = {}
     for (const id of Object.keys(s.bots)) {
@@ -439,9 +442,37 @@ export function createAdvisor(
       outlook: { level: nv.outlook.level, score: nv.score.score, history: nv.history.map((h) => ({ at: h.at, level: h.level, by: h.by })) },
       headlines: nv.headlines.filter((h) => h.score !== 0 && h.at >= now - DAY).map((h) => ({ at: h.at, symbol: h.symbol, title: h.title, score: h.score })),
       earlier,
-      auto: { tests: autoTests },
+      auto: { tests: autoTests, hold },
     }
     return { ctx, evidence: closed.length + tests.reduce((a, t) => a + t.overall.trades, 0) + autoTests.reduce((a, t) => a + t.trades, 0), shownFrom }
+  }
+
+  /**
+   * The hold limit the kept 1-minute days speak for: every auto-bot switched on (all of them when none is) replayed
+   * together at each limit, as one limit applies to them all. Yields between replays, so live trading isn't held up.
+   */
+  async function judgeHold(s: Settings, signal: AbortSignal): Promise<HoldAdvice | undefined> {
+    if (!opts.auto) return undefined
+    const ids = Object.keys(s.auto.bots)
+    const on = ids.filter((id) => s.auto.bots[id].enabled)
+    const current = s.auto.limits.holdMin
+    const byHold = new Map<number, AutoTestTrade[]>(holdChoices(current).map((m) => [m, []]))
+    const days = new Set<string>()
+    let bots = 0
+    for (const id of on.length ? on : ids) {
+      const bot = s.auto.bots[id]
+      const strat = autoStrategy(bot.strategy)
+      const { runs } = opts.auto.keptRuns(id, 20)
+      if (!strat || !runs.length) continue
+      bots++
+      for (const r of runs) days.add(r.day)
+      for (const [holdMin, list] of byHold) {
+        await new Promise((r) => setImmediate(r))
+        signal.throwIfAborted()
+        for (const t of backtestAutoDetail(runs, strat, bot.params, { ...s.auto, limits: { ...s.auto.limits, holdMin } }, bot.list).tradeList) list.push(t)
+      }
+    }
+    return holdAdvice(byHold, days, current, { bots, onOnly: on.length > 0 })
   }
 
   // ---- Testing suggestions on the held-out stretch
@@ -521,7 +552,8 @@ export function createAdvisor(
   async function run(p: Provider, model: string, key: string, signal: AbortSignal) {
     const now = Date.now()
     const s = engine.getSettings()
-    const { ctx, evidence, shownFrom } = context(s, now)
+    const hold = await judgeHold(s, signal)
+    const { ctx, evidence, shownFrom } = context(s, now, hold)
     const reply = await (opts.ask ?? ((r: AskRequest) => (r.provider === 'claude' ? askClaude(r) : askCompat(r))))({ provider: p, model, key, system: INSTRUCTIONS, prompt: buildPrompt(ctx), signal })
     signal.throwIfAborted()
     const answer = parseAdvice(extractJson(reply.text))
@@ -545,10 +577,18 @@ export function createAdvisor(
         } catch {
           next = 'This change could not be read.'
         }
+        // One answer on the hold limit: the app's, when it could judge it.
+        if (typeof next !== 'string' && sg.kind === 'autoLimit' && sg.key === 'holdMin' && (hold?.verdict === 'change' || hold?.verdict === 'keep')) next = 'The app works out the hold limit itself: see Hold limit above.'
         return { ...sg, change: describeChange(s, sg), status: typeof next === 'string' ? 'invalid' : 'open', note: typeof next === 'string' ? next : null, test: null, testNote: null, decidedAt: null }
       }),
+      hold,
     }
     await testAll(record, s, now, shownFrom, signal)
+    // Added after the tests: the hold limit's own table already shows its replay.
+    if (hold?.verdict === 'change') {
+      const sg: Suggestion = { kind: 'autoLimit', bot: '', key: 'holdMin', value: String(hold.recommended), reason: holdWords(hold), confidence: 'medium' }
+      hold.suggestion = record.suggestions.push({ ...sg, change: describeChange(s, sg), status: 'open', note: null, test: null, testNote: null, decidedAt: null }) - 1
+    }
     signal.throwIfAborted()
     db.putAdvice(record.id, record.at, record)
     db.log('info', `AI advisor answered (${record.model}): ${record.suggestions.filter((x) => x.status === 'open').length} suggestions`)

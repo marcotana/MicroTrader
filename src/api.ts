@@ -6,6 +6,7 @@ import type { LossRule, Settings } from './core/settings'
 import type { BotPnl, TradeResult } from './core/pnl'
 import type { CryptoMood, Headline, Outlook } from './core/news'
 import type { Suggestion } from './core/advice'
+import type { HoldAdvice } from './core/holdAdvice'
 import type { BgTask } from './core/tasks'
 
 export type { Group }
@@ -195,6 +196,8 @@ export interface AdviceRecord {
   inputTokens: number
   outputTokens: number
   suggestions: AdviceSuggestion[]
+  /** The app's own answer on the auto-bots' hold limit; missing on older answers */
+  hold?: HoldAdvice
 }
 export interface AdvisorStatus {
   provider: Provider
