@@ -431,6 +431,41 @@ describe('advisor: auto-bots', () => {
     expect(s).toMatchObject({ status: 'open', test: null, testNote: "Couldn't replay: no 1-minute history is kept for the last 20 days. Run a 20-day test under Auto → Backtest first." })
   })
 
+  /** The same kind of day, but the price reaches the target 35 minutes after the buy: a 20-minute limit sells too early. */
+  const late = (day: number): Bar[] => [...bars.slice(0, 60), { ...bars[60], h: 11, c: 10.9 }].map((b) => ({ ...b, t: b.t + day * 864e5 }))
+  const manyDays = (make: (day: number) => Bar[]) => (id: string) => {
+    const runs = id === MID ? [0, 1, 2, 3].flatMap((d) => ['A', 'B', 'C', 'D', 'E'].map((symbol) => ({ symbol, day: `2026-12-0${d + 1}`, bars: make(d) }))) : []
+    return { runs, from: runs[0]?.day ?? '', to: runs[runs.length - 1]?.day ?? '', symbols: 5 }
+  }
+
+  it('every answer says whether to change the hold limit, even when the AI suggests nothing', async () => {
+    const { a, e, asked, patches } = withAuto([], manyDays(late))
+    const [rec] = (await ask(a)).history as AdviceRecord[]
+    expect(rec.hold).toMatchObject({ verdict: 'change', current: 20, recommended: 45, bots: 1, onOnly: false, from: '2026-12-01', to: '2026-12-04', newerFrom: '2026-12-03', atLimit: { count: 20, wins: 0 }, suggestion: 0 })
+    expect(rec.suggestions[0]).toMatchObject({ kind: 'autoLimit', key: 'holdMin', value: '45', status: 'open', change: { from: '20', to: '45' } })
+    expect(asked[0].prompt).toContain('HOLD LIMIT, WORKED OUT BY THE APP (1 auto-bots, all of them')
+    expect(asked[0].prompt).toContain('45 minutes did better than 20 in both halves')
+    await a.apply(rec.id, 0)
+    expect(patches).toEqual([{ limits: { holdMin: 45 } }])
+    expect(e.getSettings().auto.limits.holdMin).toBe(45)
+  })
+
+  it('keeps the hold limit when no other does better, and the AI can’t contradict it', async () => {
+    const flat = (d: number) => bars.map((b) => ({ ...b, t: b.t + d * 864e5 }))
+    const { a } = withAuto([{ kind: 'autoLimit', bot: '', key: 'holdMin', value: '60', reason: 'r', confidence: 'low' }], manyDays(flat))
+    const [rec] = (await ask(a)).history as AdviceRecord[]
+    expect(rec.hold).toMatchObject({ verdict: 'keep', recommended: 20, suggestion: null })
+    expect(rec.suggestions).toHaveLength(1)
+    expect(rec.suggestions[0]).toMatchObject({ status: 'invalid', note: 'The app works out the hold limit itself: see Hold limit above.' })
+  })
+
+  it('replays only the bots switched on, when some are', async () => {
+    const { a, e, db } = withAuto([], manyDays(late))
+    updateAuto(db, fakeIb(), e, { bots: { 'a-vwapreclaim-mid': { enabled: true } } })
+    const [rec] = (await ask(a)).history as AdviceRecord[]
+    expect(rec.hold).toMatchObject({ verdict: 'none', onOnly: true, bots: 0, rows: [], suggestion: null })
+  })
+
   it('applies an auto change through the auto settings; switching a bot on asks first', async () => {
     const base = { bot: '', key: 'holdMin', value: '30', reason: 'r', confidence: 'low' }
     const { a, e, patches } = withAuto([{ ...base, kind: 'autoLimit' }, { ...base, kind: 'autoEnabled', bot: MID, key: '', value: 'true' }])

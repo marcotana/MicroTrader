@@ -6,6 +6,7 @@ import type { BtStats } from './backtest'
 import type { Limits, Profile } from './types'
 import { AUTO_LIMIT_RANGES, AUTO_STRATEGY_INFO, autoStrategyInfo, type AutoLimits } from './auto'
 import type { AutoTestExit, HoldRow } from './autoBacktest'
+import { holdWords, type HoldAdvice } from './holdAdvice'
 
 /**
  * The AI advisor's side that needs no network: the answer format, what each suggestion changes, whether a change
@@ -454,7 +455,7 @@ export interface AdviceContext {
   headlines: { at: number; symbol: string | null; title: string; score: number }[]
   earlier: { at: number; summary: string; suggestions: { text: string; status: string; since?: { trades: number; pnl: number } }[] }[]
   /** The auto-bots' tests; their live results are in `results` under their own ids */
-  auto?: { tests: AutoTestSummary[] }
+  auto?: { tests: AutoTestSummary[]; hold?: HoldAdvice }
 }
 
 export const INSTRUCTIONS = `You are advising the owner of a small, self-hosted stock trading app connected to Interactive Brokers. The owner is
@@ -485,6 +486,10 @@ How the auto-bots trade:
 - A test replays a bot's saved numbers on its own list over the last 20 trading days, with fees and half the spread
   limit taken off. Each test also shows the same days replayed at other hold limits: when a longer limit only moves
   trades from "hold limit" to "stop", the hold limit is not the problem, and you should say so.
+- The app works out the hold limit itself (HOLD LIMIT, WORKED OUT BY THE APP) and shows the owner its answer, with a
+  button when it recommends a change. Do not suggest holdMin yourself when it says to change or to keep. Say in the
+  summary, in one sentence, what its answer means for the bots, and still suggest switching off bots that lose at
+  every limit.
 - Unlike the bots above, there is no unseen stretch for the auto-bots: a suggested change is replayed on the same 20
   days you are shown, and the owner is told that. Be more careful for it: a number tuned to those 20 days proves
   nothing. When every bot loses at every setting, say that plainly instead of suggesting a tweak, and consider
@@ -616,6 +621,11 @@ export function buildPrompt(c: AdviceContext): string {
     if (t.holds)
       add(`    the same days at other hold limits: ${t.holds.map((h) => `${h.holdMin} min${h.current ? ' (in use)' : ''} ${money(h.net)} (${h.trades} trades, ${h.exits.hold?.count ?? 0} sold at the limit)`).join('; ')}`)
     else add('    (run before hold limits were compared)')
+  }
+  const h = c.auto?.hold
+  if (h) {
+    add(`HOLD LIMIT, WORKED OUT BY THE APP (${h.bots} auto-bots${h.onOnly ? ', the ones switched on' : ', all of them'}, replayed together)`, holdWords(h))
+    for (const r of h.rows) add(`- ${r.holdMin} min${r.holdMin === h.current ? ' (in use)' : ''}: ${r.trades} trades, net ${money(r.net)}; older half of the days ${money(r.older)}, newer half ${money(r.newer)}`)
   }
   add('')
 
